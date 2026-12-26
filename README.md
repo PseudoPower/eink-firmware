@@ -6,6 +6,8 @@
 
 [中文](README_zn.md) | **English**
 
+[WeRead 470 build notes and submodule setup (中文)](docs/weread-470.md)
+
 **Quick links**
 
 - ESP-IDF docs: [ESP32-S31 Get Started](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s31/get-started/index.html)

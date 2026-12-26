@@ -6,6 +6,8 @@
 
 **中文** | [English](README.md)
 
+[WeRead 470 构建与子模块说明](docs/weread-470.md)
+
 **快速链接**
 
 - ESP-IDF 官方文档：[ESP32-S31 快速入门](https://docs.espressif.com/projects/esp-idf/zh_CN/v6.1/esp32s31/get-started/index.html)
