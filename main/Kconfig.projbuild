@@ -30,6 +30,14 @@ choice PRODUCT_VARIANT
         bool "International / 国际版"
 endchoice
 
+config METALIO_READER
+    bool "470 Reader / 470 阅读版"
+    depends on BOARD_TYPE_METALIO_E_INK4_PLUS && PRODUCT_DOMESTIC
+    default n
+    help
+        Use the 470-reader profile to build the Wi-Fi only, silent reader.
+        This profile also disables the ESP-IDF Bluetooth stack.
+
 # 兼容已有代码使用的国际版板型符号，不再作为独立硬件选项。
 config BOARD_TYPE_METALIO_E_INK4_PLUS_GLOBAL
     bool

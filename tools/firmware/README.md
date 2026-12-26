@@ -8,10 +8,13 @@ This directory owns firmware builds, merging, resource conversion and release to
 
 ```sh
 python tools/firmware/build_board.py 470
+python tools/firmware/build_board.py 470-reader
 python tools/firmware/build_board.py 397
 python tools/firmware/build_board.py 470-global
 python tools/firmware/build_board.py 397-global
 ```
+
+After building the domestic `470` and `470-reader` profiles in sequence, run `python tools/firmware/verify_470.py` to compare the images, partition tables and linked features. See the [470 reader notes](../../docs/weread-470.md).
 
 `build_board.py` chooses board defaults and invokes IDF, writing to `build/<profile>/`. Append `menuconfig` or `reconfigure`; use `--build-dir` to override the directory. Root discovery follows the script location; examples consistently start at the repository root. See [multi-board documentation](../../docs/hardware-adaptation.md#build-and-flash) for configuration, concurrency restrictions and flashing.
 

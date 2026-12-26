@@ -13,14 +13,19 @@
 #include <sys/stat.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <sdkconfig.h>
 #include "aging_test.h"
+#if !CONFIG_METALIO_READER
 #include "assets/factory_test_assets.h"
-#include "assets/lang_config.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
+#include "sysmgmt/audio/audio_runtime.h"
+#endif
+#include "assets/lang_config.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/storage/sd_access.h"
 #include "config.h"
-#include "sysmgmt/audio/audio_runtime.h"
 #include "infra/storage/sd_paths.h"
 #include "infra/storage/settings.h"
 #include "sysmgmt/power/policy/power_policy.h"
@@ -28,7 +33,7 @@
 #include "sysmgmt/tasks/task_executor.h"
 
 static constexpr const char* TAG = "AgingTest";
-static constexpr int64_t kAudioReplayUs = 7500000; // 约2.5秒播放及5秒间隔，SD读取完成后开始计时
+static constexpr int64_t kTestCycleUs = 7500000; // 约2.5秒播放及5秒间隔，SD读取完成后开始计时
 static constexpr int64_t kVibeCycleUs = 10500000; // 0.5秒输出与10秒间隔
 static_assert(BOARD_AGING_RESTART_SECONDS > 0);
 static constexpr int64_t kRestartIntervalUs = int64_t(BOARD_AGING_RESTART_SECONDS) * 1000000;
@@ -42,18 +47,24 @@ static uint32_t s_cycles = 0;
 static int s_preview_side = 0;
 static esp_timer_handle_t s_timer = nullptr;
 static bool s_timer_running = false;
+#if !CONFIG_METALIO_READER
 static bool s_audio_ready = false;
-static bool s_audio_pending = false;
+#endif
+static bool s_cycle_pending = false;
 static bool s_save_pending = false;
 static bool s_save_failed = false;
 static bool s_reboot_requested = false;
-static int64_t s_audio_at = 0;
+static int64_t s_cycle_at = 0;
+#if !CONFIG_METALIO_READER
 static int64_t s_audio_init_at = 0;
+#endif
 static int64_t s_vibe_at = 0;
 static int64_t s_save_at = 0;
 static int64_t s_restart_at = 0;
 static uint32_t s_vibe_pulse = 0;
+#if !CONFIG_METALIO_READER
 static std::optional<PowerNeedHold> s_test_hold;
+#endif
 static std::optional<PowerNeedHold> s_inhibit_hold;
 static std::atomic<uint32_t> s_sd_pending{0};
 static std::atomic<unsigned> s_reading{0};
@@ -178,18 +189,18 @@ static bool Running(uint32_t generation) {
     return s_phase == AgingTestPhase::Running && s_generation.load() == generation;
 }
 
-static void FinishAudioCycle(uint32_t generation) {
+static void FinishTestCycle(uint32_t generation) {
     std::lock_guard<std::mutex> lock(s_mutex);
     if (s_generation.load() == generation && s_phase == AgingTestPhase::Running) {
-        s_audio_pending = false;
-        s_audio_at = esp_timer_get_time() + kAudioReplayUs;
+        s_cycle_pending = false;
+        s_cycle_at = esp_timer_get_time() + kTestCycleUs;
     }
 }
 
 static void ReadSdCycle(uint32_t generation, int side) try {
     uint32_t idle = 0;
     if (!s_sd_pending.compare_exchange_strong(idle, generation)) {
-        FinishAudioCycle(generation);
+        FinishTestCycle(generation);
         return;
     }
     struct SubmitGuard {
@@ -199,7 +210,7 @@ static void ReadSdCycle(uint32_t generation, int side) try {
             if (!accepted) {
                 uint32_t expected = generation;
                 s_sd_pending.compare_exchange_strong(expected, 0);
-                FinishAudioCycle(generation);
+                FinishTestCycle(generation);
             }
         }
     } guard{generation};
@@ -238,7 +249,7 @@ static void ReadSdCycle(uint32_t generation, int side) try {
         }
         uint32_t expected = result->generation;
         s_sd_pending.compare_exchange_strong(expected, 0);
-        FinishAudioCycle(result->generation);
+        FinishTestCycle(result->generation);
     }, TaskDomain::Image)) {
         guard.accepted = true;
         return;
@@ -252,9 +263,10 @@ static void ReadSdCycle(uint32_t generation, int side) try {
     }
 } catch (const std::bad_alloc&) {
     ESP_LOGE(TAG, "operation=sd_cycle stage=allocate result=no_memory");
-    FinishAudioCycle(generation);
+    FinishTestCycle(generation);
 }
 
+#if !CONFIG_METALIO_READER
 static void InitializeAudio(uint32_t generation) {
     bool ready = false;
     try {
@@ -267,28 +279,31 @@ static void InitializeAudio(uint32_t generation) {
     std::lock_guard<std::mutex> lock(s_mutex);
     if (s_generation.load() == generation && s_phase == AgingTestPhase::Running) {
         s_audio_ready = ready;
-        s_audio_pending = false;
+        s_cycle_pending = false;
         s_audio_init_at = esp_timer_get_time() + 5000000;
-        s_audio_at = esp_timer_get_time();
+        s_cycle_at = esp_timer_get_time();
     }
 }
+#endif
 
-static void PlayAudioCycle(uint32_t generation, int side) {
+static void RunTestCycle(uint32_t generation, int side) {
     if (!Running(generation)) {
         return;
     }
     try {
+#if !CONFIG_METALIO_READER
         auto& audio = AudioRuntime::GetInstance().Service();
         if (!audio.IsStarted()) {
             std::lock_guard<std::mutex> lock(s_mutex);
             if (s_generation.load() == generation) {
                 s_audio_ready = false;
-                s_audio_pending = false;
+                s_cycle_pending = false;
                 s_audio_init_at = esp_timer_get_time() + 5000000;
             }
             return;
         }
         audio.PlaySound(FactoryTestAssets_OGG_FACTORY_TEST_AUDIO);
+#endif
         {
             std::lock_guard<std::mutex> lock(s_mutex);
             if (s_generation.load() != generation || s_phase != AgingTestPhase::Running) {
@@ -298,8 +313,8 @@ static void PlayAudioCycle(uint32_t generation, int side) {
         }
         ReadSdCycle(generation, side);
     } catch (const std::bad_alloc&) {
-        ESP_LOGE(TAG, "operation=audio_cycle result=no_memory");
-        FinishAudioCycle(generation);
+        ESP_LOGE(TAG, "operation=test_cycle result=no_memory");
+        FinishTestCycle(generation);
     }
 }
 
@@ -335,15 +350,21 @@ static void StopRuntimeLocked(bool retain_inhibit) {
     s_generation.fetch_add(1);
     Vibration_CancelPulse(s_vibe_pulse);
     s_vibe_pulse = 0;
+#if !CONFIG_METALIO_READER
     s_audio_ready = false;
-    s_audio_pending = false;
+#endif
+    s_cycle_pending = false;
     s_preview.reset();
+#if !CONFIG_METALIO_READER
     s_test_hold.reset();
+#endif
     if (!retain_inhibit) {
         s_inhibit_hold.reset();
     }
     // 音频释放入口保留队列拥塞时的清理责任，不在调用线程等待codec。
+#if !CONFIG_METALIO_READER
     AudioRuntime::GetInstance().RequestRelease(AudioClient::AgingTest);
+#endif
 }
 
 void AgingTestPoll() {
@@ -379,18 +400,26 @@ void AgingTestPoll() {
             s_vibe_pulse = Vibration_PulseFor(500);
             s_vibe_at = now + kVibeCycleUs;
         }
-        if (!s_audio_pending && !s_audio_ready && now >= s_audio_init_at) {
-            s_audio_pending = true;
+#if !CONFIG_METALIO_READER
+        if (!s_cycle_pending && !s_audio_ready && now >= s_audio_init_at) {
+            s_cycle_pending = true;
             s_audio_init_at = now + 5000000;
             if (!TaskExecutor::Schedule([generation] { InitializeAudio(generation); }, TaskDomain::Audio)) {
-                s_audio_pending = false;
+                s_cycle_pending = false;
             }
-        } else if (!s_audio_pending && s_audio_ready && now >= s_audio_at) {
-            s_audio_pending = true;
+        } else if (!s_cycle_pending && s_audio_ready && now >= s_cycle_at) {
+#else
+        if (!s_cycle_pending && now >= s_cycle_at) {
+#endif
+            s_cycle_pending = true;
             const int side = s_preview_side;
-            if (!TaskExecutor::Schedule([generation, side] { PlayAudioCycle(generation, side); }, TaskDomain::Audio)) {
-                s_audio_pending = false;
-                s_audio_at = now + 5000000;
+#if !CONFIG_METALIO_READER
+            if (!TaskExecutor::Schedule([generation, side] { RunTestCycle(generation, side); }, TaskDomain::Audio)) {
+#else
+            if (!TaskExecutor::Schedule([generation, side] { RunTestCycle(generation, side); }, TaskDomain::Image)) {
+#endif
+                s_cycle_pending = false;
+                s_cycle_at = now + 5000000;
             }
         }
     }
@@ -452,10 +481,17 @@ bool AgingTestStart(int preview_side) {
         s_cycles = 0;
         s_preview_side = preview_side;
         s_preview.reset();
-        s_save_at = s_audio_at = s_audio_init_at = s_vibe_at = 0;
-        s_audio_pending = s_audio_ready = s_reboot_requested = false;
+#if !CONFIG_METALIO_READER
+        s_save_at = s_cycle_at = s_audio_init_at = s_vibe_at = 0;
+        s_cycle_pending = s_audio_ready = s_reboot_requested = false;
+#else
+        s_save_at = s_cycle_at = s_vibe_at = 0;
+        s_cycle_pending = s_reboot_requested = false;
+#endif
         s_restart_at = esp_timer_get_time() + kRestartIntervalUs;
+#if !CONFIG_METALIO_READER
         s_test_hold.emplace(PowerNeed::AudioTesting);
+#endif
         s_inhibit_hold.emplace(PowerNeed::StandbyInhibit);
     }
     AgingTestPoll();

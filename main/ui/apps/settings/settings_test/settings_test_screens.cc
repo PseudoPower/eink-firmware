@@ -184,12 +184,16 @@ static uint8_t s_saved_warmth = 50;
 static lv_timer_t* s_auto_info_timer = nullptr;
 static lv_obj_t* s_vcom_value = nullptr;
 static lv_obj_t* s_vcom_query = nullptr;
+#if !CONFIG_METALIO_READER
 static lv_obj_t* s_bt_version = nullptr;
+#endif
 static lv_obj_t* s_sd_capacity = nullptr;
+#if !CONFIG_METALIO_READER
 static bool s_bt_query_sent = false;
 static bool s_bt_query_done = false;
 static int64_t s_bt_wait_deadline = 0;
 static int64_t s_bt_reply_deadline = 0;
+#endif
 
 struct SettingsTestCapacityResult {
     uint32_t generation;  // 所属自动测试会话
@@ -245,6 +249,7 @@ static void QuerySdCapacity() {
     }
 }
 
+#if !CONFIG_METALIO_READER
 static void RefreshBluetoothVersion() {
     if (s_bt_query_done || s_bt_version == nullptr) {
         return;
@@ -282,6 +287,7 @@ static void RefreshBluetoothVersion() {
         return;
     }
 }
+#endif
 
 static void RefreshAutoInfo(lv_timer_t*) {
 #if BOARD_HAS_VCOM
@@ -303,7 +309,9 @@ static void RefreshAutoInfo(lv_timer_t*) {
         }
     }
 #endif
+#if !CONFIG_METALIO_READER
     RefreshBluetoothVersion();
+#endif
 }
 
 #if BOARD_HAS_FRONTLIGHT
@@ -350,15 +358,19 @@ static void OnAutoDeleted(lv_event_t* e) {
     s_auto_info_timer = nullptr;
     s_vcom_value = nullptr;
     s_vcom_query = nullptr;
+#if !CONFIG_METALIO_READER
     s_bt_version = nullptr;
+#endif
     s_sd_capacity = nullptr;
     PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
     SettingsTest_BeginShutdown();
     SettingsTestCamera_Teardown();
     SettingsTestWifi_Teardown();
+#if !CONFIG_METALIO_READER
     SettingsTestCell_StopStartTimer();
     SettingsTestCell_StopRetryTimer();
     SettingsTestAudio_Teardown();
+#endif
     if (s_light_changed) {
         auto& light = Frontlight::GetInstance();
         light.SetBrightness(s_saved_brightness);
@@ -446,11 +458,13 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
             RefreshAutoInfo(nullptr);
         });
 #endif
+#if !CONFIG_METALIO_READER
     s_bt_version = AddStatusRow(body, LangString_SETTINGS_TEST_BT_VERSION, LangString_SETTINGS_TEST_SIGNAL_READING);
     s_bt_query_sent = false;
     s_bt_query_done = false;
     s_bt_wait_deadline = esp_timer_get_time() + 20000000;
     s_bt_reply_deadline = 0;
+#endif
     RefreshAutoInfo(nullptr);
     s_auto_info_timer = lv_timer_create(RefreshAutoInfo, 250, nullptr);
 
@@ -484,7 +498,9 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
     HapticAttachClick(light_row);
     lv_obj_add_event_cb(light_row, OnLightTestClicked, LV_EVENT_CLICKED, light_value);
 #endif
+#if !CONFIG_METALIO_READER
     SettingsTestAudio_BuildRow(body, scr);
+#endif
 
     auto& test_ui = SettingsTest_Ui();
     SettingsTest_BeginSession();
@@ -493,6 +509,7 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
     }
     test_ui.cell_busy = false;
     test_ui.root_scr = scr;
+#if !CONFIG_METALIO_READER
     test_ui.cell_state = SettingsTestCellState::Idle;
     if (NetworkSettingsSupportsCellular()) {
         test_ui.sim_int = SettingsTest_CreateRow(body, LangString_SETTINGS_TEST_CELL_INT, nullptr);
@@ -501,6 +518,7 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
 #endif
         SettingsTestCell_StartAutoSequence();
     }
+#endif
     SettingsTestWifi_BuildRow(body);
     SettingsTestCamera_BuildRow(body);
     LayoutAutoTestRows(body);
@@ -508,7 +526,9 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
     lv_obj_set_scroll_dir(container, LV_DIR_VER);
 
     VkKey_AttachScreen(scr, kAutoScreenId, VkKeyScreenDesc{SettingsTestAutoScreen::Create});
+#if !CONFIG_METALIO_READER
     SettingsTestAudio_OnLoad();
+#endif
     SettingsTestCamera_OnLoad();
     return scr;
 }

@@ -57,17 +57,19 @@ struct UiApplicationEntry {
     lv_obj_t* (*create)(); // 创建应用首屏
 };
 
-#if !CONFIG_PRODUCT_GLOBAL
+#if !CONFIG_PRODUCT_GLOBAL && !CONFIG_METALIO_READER
 static const char* kWorkBuddyName = "workbuddy";
 #endif
 static const UiApplicationEntry kApplications[] = {
     {UiAppId::Checklist, "A:ic_app_home_task.spng", &LangString_HOME_APP_TASK, ChecklistScreen::Create},
+#if !CONFIG_METALIO_READER
     {UiAppId::Assistant, "A:ic_app_home_teacher.spng", nullptr, AssistantScreen::Create},
+#endif
     {UiAppId::Book, "A:ic_app_home_book.spng", &LangString_HOME_APP_BOOK, BookScreen::Create},
     {UiAppId::Wallpaper, "A:ic_app_home_wallpaper.spng", &LangString_HOME_APP_WALLPAPER, WallpaperScreen::Create},
     {UiAppId::Cloud, "A:ic_app_home_cloud.spng", &LangString_HOME_APP_CLOUD, CloudScreen::Create},
     {UiAppId::Settings, "A:ic_app_home_setting.spng", &LangString_HOME_APP_SETTINGS, SettingsScreen::Create},
-    #if !CONFIG_PRODUCT_GLOBAL
+    #if !CONFIG_PRODUCT_GLOBAL && !CONFIG_METALIO_READER
     {UiAppId::WorkBuddy, "A:ic_app_home_workbuddy.spng", &kWorkBuddyName, WorkBuddyScreen::Create},
     #endif
     {UiAppId::Store, "A:ic_app_home_cloud.spng", &LangString_STORE_TITLE, AppStoreScreen::Create},
@@ -77,14 +79,18 @@ static const UiApplicationEntry kApplications[] = {
     {UiAppId::Sms, "A:ic_app_home_sms.spng", &LangString_HOME_APP_SMS, PhoneScreen::CreateSms},
     #endif
 };
+#if !CONFIG_METALIO_READER
 static bool s_cellular_hardware = false; // 首次建屏传入的硬件能力，运行期不变
+#endif
 static lv_obj_t* s_pending_origin = nullptr; // 请求来源，仅用于比较，不解引用
 static UiAppId s_pending_app = UiAppId::None; // 等待待机硬件及唤醒首帧完成的应用请求
 
 static const UiApplicationEntry* FindApplication(UiAppId id) {
+#if !CONFIG_METALIO_READER
     if ((id == UiAppId::Phone || id == UiAppId::Sms) && !s_cellular_hardware) {
         return nullptr;
     }
+#endif
     for (const auto& entry : kApplications) {
         if (entry.id == id) {
             return &entry;
@@ -105,7 +111,11 @@ UiAppInfo UiGetAppInfo(UiAppId id) {
     if (entry == nullptr) {
         return {};
     }
+#if !CONFIG_METALIO_READER
     const char* name = id == UiAppId::Assistant ? AssistantScreen::DisplayName(true) : *entry->name;
+#else
+    const char* name = *entry->name;
+#endif
     return {entry->icon_path, name};
 }
 
@@ -147,7 +157,9 @@ static lv_obj_t* CreateHomeOrGuide() {
 
 static lv_obj_t* CreateStartupPage(bool touch_ready, bool defer_restore, bool cellular_hardware,
                                    DisplayUiScreenFactory& pending) {
+#if !CONFIG_METALIO_READER
     s_cellular_hardware = cellular_hardware;
+#endif
     pending = nullptr;
     if (!touch_ready) {
         return TouchMissingScreen::Create();
@@ -167,7 +179,11 @@ static lv_obj_t* CreateStartupPage(bool touch_ready, bool defer_restore, bool ce
 }
 
 static bool IsPageWaveVisible() {
+#if !CONFIG_METALIO_READER
     return ConversationPresentation::IsPttWaveVisible() || WorkBuddyScreen::IsPttWaveVisible();
+#else
+    return false;
+#endif
 }
 
 static void PrepareApplicationNavigation() {
@@ -197,7 +213,9 @@ static void OnIncomingCall() {
 
 void UiInitializeApplications() {
     BookInstallMissingFontHint();
+#if !CONFIG_METALIO_READER
     BindingSetPageFactory(SettingsScreen::CreateBinding);
+#endif
     DisplayUiConfigure({CreateStartupPage, BookScreen::PreparePowerOff, IsPageWaveVisible});
     ScreenConfigureNavigation({CreateHomeOrGuide, PrepareApplicationNavigation, StandbyPresentation::IsActive,
                                OpenNetworkSettings, PollApplicationNavigation});
@@ -218,7 +236,9 @@ void UiLoadApplicationPreferences() {
     HapticIsEnabled();
     Wallpaper_HydrateFromNvsNow();
     BookHomeSnapshotHydrateFromNvs();
+#if !CONFIG_METALIO_READER
     BlePageTurnerInit(PagerKey_Receive);
+#endif
 }
 
 void UiRollbackPowerOff() {

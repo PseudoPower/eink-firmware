@@ -239,10 +239,17 @@ static void RefreshWifi(lv_timer_t*) {
     if (!s_ui.root) {
         return;
     }
+#if !CONFIG_METALIO_READER
     const bool cellular = !WifiNetworkSelected();
     auto* wifi = cellular ? nullptr : &WifiStation::GetInstance();
     const bool enabled = cellular ? NetworkCellularIsEnabled() : wifi->IsUserEnabled();
     const auto switch_state = cellular ? NetworkCellularGetSwitchState() : NetworkWifiGetSwitchState();
+#else
+    constexpr bool cellular = false;
+    auto* wifi = &WifiStation::GetInstance();
+    const bool enabled = wifi->IsUserEnabled();
+    const auto switch_state = NetworkWifiGetSwitchState();
+#endif
     ScreenFrontlightWifiState state = ScreenFrontlightWifiState::Off;
     if (NetworkSwitchBusy(switch_state)) {
         state = ScreenFrontlightWifiState::Switching;
@@ -304,11 +311,15 @@ static void RefreshWifi(lv_timer_t*) {
 }
 
 static void ToggleWifi(lv_event_t*) {
+#if !CONFIG_METALIO_READER
     if (WifiNetworkSelected()) {
         NetworkWifiToggle();
     } else if (!ScreenShowCellularBusy()) {
         NetworkCellularToggle();
     }
+#else
+    NetworkWifiToggle();
+#endif
     RefreshWifi(nullptr);
 }
 

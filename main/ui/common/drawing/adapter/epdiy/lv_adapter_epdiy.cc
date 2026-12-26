@@ -779,7 +779,9 @@ void LvAdapterEpdiy::Tick() {
         const int64_t round_start = esp_timer_get_time();
         if (!powering_off_) {
             VkKey_DrainTouch();
+#if !CONFIG_METALIO_READER
             PagerKey_Drain();
+#endif
             UiInputPoll();
             if (touch_input_has_pending_edges()) {
                 for (auto* input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {
@@ -885,12 +887,14 @@ bool LvAdapterEpdiy::TryGetResource(const char* name, const uint8_t** mem, size_
 
 void LvAdapterEpdiy::SetStatus(const char* status) {
     // 百问页：屏蔽聆听/说话文案（PTT 波形占顶栏）；Idle 须放行时钟（ApplyIdleStatusBar）
+#if !CONFIG_METALIO_READER
     if (ConversationPresentation::IsActive()) {
         const DeviceState state = SystemState::GetInstance().Device();
         if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
             return;
         }
     }
+#endif
     DisplayLockGuard lock(this);
     if (!lock) {
         return;
@@ -943,13 +947,16 @@ bool LvAdapterEpdiy::ShowLowBatteryShutdownNotice(bool low_voltage) {
 }
 
 void LvAdapterEpdiy::SetChatMessage(const char* role, const char* content) {
+#if !CONFIG_METALIO_READER
     if (!ConversationPresentation::IsActive()) {
         return;
     }
     ConversationPresentation::AddMessage(role, content);
+#endif
 }
 
 void LvAdapterEpdiy::SetEmotion(const char* emotion) {
+#if !CONFIG_METALIO_READER
     if (!ConversationPresentation::IsActive()) {
         return;
     }
@@ -958,6 +965,7 @@ void LvAdapterEpdiy::SetEmotion(const char* emotion) {
         return;
     }
     ConversationPresentation::SetEmotion(emotion);
+#endif
 }
 
 void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
@@ -971,7 +979,11 @@ void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
     char time_str[16] = {};
     bool set_time = false;
     const char* wifi_busy = UiNetworkBusyText(board.GetNetworkStatus());
+#if !CONFIG_METALIO_READER
     const bool assistant_page = ConversationPresentation::IsActive();
+#else
+    constexpr bool assistant_page = false;
+#endif
     const auto device_state = SystemState::GetInstance().Device();
     // 百问联网/启动中：顶栏保留「连接中…」等，勿用时钟盖住
     const bool assistant_net_hint =
@@ -1081,6 +1093,7 @@ void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
             lv_label_set_text(battery_pct_label_, "");
         }
     }
+#if !CONFIG_METALIO_READER
     if (mute_label_ != nullptr) {
         auto* codec = board.GetAudioCodec();
         const bool muted = (codec != nullptr && codec->output_volume() == 0);
@@ -1089,6 +1102,7 @@ void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
             lv_label_set_text(mute_label_, muted_ ? FONT_AWESOME_VOLUME_XMARK : "");
         }
     }
+#endif
 }
 
 void LvAdapterEpdiy::BindStatusBar(lv_obj_t* status_label, lv_obj_t* notification_label, lv_obj_t* network_label,

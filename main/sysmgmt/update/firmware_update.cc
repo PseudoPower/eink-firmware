@@ -313,8 +313,10 @@ bool FirmwareUpdate::TrySdCard() try {
     UiShowSystemAlert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
     vTaskDelay(pdMS_TO_TICKS(800));
 
+#if !CONFIG_METALIO_READER
     AudioRuntime::GetInstance().StopIfRunning();
     vTaskDelay(pdMS_TO_TICKS(500));
+#endif
 
     FirmwareImage image;
     const bool ok = image.StartUpgradeFromFile(
@@ -379,8 +381,10 @@ bool FirmwareUpdate::UpgradeFromUrl(const std::string& url, const std::string& c
     UiShowSystemAlert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
     vTaskDelay(pdMS_TO_TICKS(800));  // 给墨水首帧局刷时间
 
+#if !CONFIG_METALIO_READER
     AudioRuntime::GetInstance().StopIfRunning();
     vTaskDelay(pdMS_TO_TICKS(500));
+#endif
 
     if (!Board::GetInstance().EnsureNetworkReady()) {
         ESP_LOGE(TAG, "Firmware upgrade aborted: network not ready");
@@ -423,6 +427,7 @@ void FirmwareUpdate::PrepareBoot() {
 
 bool FirmwareUpdate::PrepareExecution() {
     restore_conversation_ = prepare_update_();
+#if !CONFIG_METALIO_READER
     auto& audio = AudioRuntime::GetInstance();
     audio.StopIfRunning();
     const auto deadline = esp_timer_get_time() + 30000000;
@@ -433,6 +438,7 @@ bool FirmwareUpdate::PrepareExecution() {
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+#endif
     if (!SystemState::GetInstance().BeginUpdate()) {
         ESP_LOGW(TAG, "operation=prepare_upgrade result=lifecycle_changed");
         return false;

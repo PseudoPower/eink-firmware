@@ -45,6 +45,7 @@ static std::atomic<bool> s_resuming{false};
 static std::atomic<uint32_t> s_resume_sequence{0};
 static std::atomic<uint32_t> s_resume_errors{0};
 
+#if !CONFIG_METALIO_READER
 static Nt26Board* CellularBoard() {
     auto* dual = dynamic_cast<DualNetworkBoard*>(&Board::GetInstance());
     return dual && dual->GetNetworkType() == NetworkType::CELLULAR ? dynamic_cast<Nt26Board*>(&dual->GetCurrentBoard())
@@ -65,10 +66,15 @@ static void NetworkPowerRestored(bool recover) {
         }
     }
 }
+#endif
 
 static bool SleepCancelled() {
+#if !CONFIG_METALIO_READER
     return SystemState::GetInstance().IsStartupBusy() || AudioRuntime::GetInstance().HasWork() ||
            StandbyPresentation::HasWakeRequest();
+#else
+    return SystemState::GetInstance().IsStartupBusy() || StandbyPresentation::HasWakeRequest();
+#endif
 }
 
 static void NotifyNetworkChanged() {
@@ -160,11 +166,16 @@ static void BatteryShutdownTask(void* arg) {
 }
 
 void PowerLifecycleInit() {
+#if !CONFIG_METALIO_READER
     const PowerHardwareCallbacks callbacks{PrepareNetworkPowerOff, NetworkPowerRestored, PowerLifecycleResumeCellular,
                                            SleepCancelled};
+#else
+    const PowerHardwareCallbacks callbacks{nullptr, nullptr, nullptr, SleepCancelled};
+#endif
     power_hw_configure(&callbacks);
 }
 
+#if !CONFIG_METALIO_READER
 void PowerLifecycleResumeCellular() {
     if (auto* cell = CellularBoard()) {
         // 手动切卡由切卡流程统一重连，避免先启动旧卡注册占用模组。
@@ -175,17 +186,20 @@ void PowerLifecycleResumeCellular() {
         cell->RecoverAfterPowerOnAsync();
     }
 }
+#endif
 
 esp_err_t PowerLifecyclePauseNetwork() {
     if (!WifiSetupIsClosed()) {
         WifiSetupCloseCurrent(false);
         return ESP_ERR_INVALID_STATE;
     }
+#if !CONFIG_METALIO_READER
     if (auto* cell = CellularBoard()) {
         const auto result = cell->PauseNetwork();
         NotifyNetworkChanged();
         return result;
     }
+#endif
     const auto result = WifiRadio::GetInstance().PauseForSleep(PowerLifecycleIsStandby());
     NotifyNetworkChanged();
     return result;
@@ -195,10 +209,12 @@ esp_err_t PowerLifecycleResumeNetwork() {
     if (!WifiSetupIsClosed()) {
         return ESP_ERR_INVALID_STATE;
     }
+#if !CONFIG_METALIO_READER
     if (CellularBoard()) {
         PowerLifecycleResumeCellular();
         return ESP_OK;
     }
+#endif
     const auto result = WifiRadio::GetInstance().ResumeFromSleep();
     NotifyNetworkChanged();
     return result;
@@ -244,7 +260,9 @@ void PowerLifecyclePrepareStandbyOverlay() {
 
 void PowerLifecyclePauseStandbyActivities() {
     UiPauseWallpaperDecode(true);
+#if !CONFIG_METALIO_READER
     BlePageTurnerSetStandby(true);
+#endif
     UiPauseStandbyApplications();
     // Stop the log producer before closing admission. Existing file handles and
     // the explicitly permitted standby decoder finish before SD is removed.
@@ -262,7 +280,9 @@ void PowerLifecycleResumeStandbyStorage() {
 void PowerLifecycleResumeStandbyActivities() {
     UiResumeStandbyCalibration();
     PowerPolicy::GetInstance().OnStandbyOverlayDismissed();
+#if !CONFIG_METALIO_READER
     BlePageTurnerSetStandby(false);
+#endif
     UiResumeStandbyApplications();
 
     BatteryGauge::GetInstance().ResumeFromStandby();
@@ -327,7 +347,11 @@ const char* PowerLifecyclePendingStandbyWork() {
     if (SystemState::GetInstance().IsStartupBusy()) {
         return "boot_work";
     }
+#if !CONFIG_METALIO_READER
     if (AudioRuntime::GetInstance().HasWork() || PowerPolicy::GetInstance().HasForegroundNetworkWork() ||
+#else
+    if (PowerPolicy::GetInstance().HasForegroundNetworkWork() ||
+#endif
         PowerPolicy::GetInstance().HasPendingHardwareWork()) {
         return "business_drain";
     }

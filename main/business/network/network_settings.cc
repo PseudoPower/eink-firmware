@@ -23,11 +23,14 @@
 #include "sysmgmt/tasks/task_executor.h"
 
 static constexpr const char* TAG = "NetworkSettings";
+#if !CONFIG_METALIO_READER
 static std::mutex s_mutex;
 static std::weak_ptr<NetworkSettingsResult> s_request;
 static constexpr int kDefaultSimSlot = BOARD_CELLULAR_HAS_EXTERNAL_SIM ? 0 : -1;
 static std::atomic<int> s_sim_slot{kDefaultSimSlot};
+#endif
 static std::atomic<NetworkSwitchState> s_wifi_state{NetworkSwitchState::kIdle};
+#if !CONFIG_METALIO_READER
 static std::atomic<bool> s_modem_busy{false};
 static std::atomic<NetworkSwitchState> s_cell_state{NetworkSwitchState::kIdle};
 
@@ -58,6 +61,10 @@ bool NetworkCellularIsEnabled() {
 NetworkSwitchState NetworkCellularGetSwitchState() {
     return s_cell_state.load();
 }
+#else
+bool NetworkSettingsSupportsCellular() { return false; }
+bool NetworkCellularIsEnabled() { return false; }
+#endif
 
 static bool BeginNetworkSwitch(std::atomic<NetworkSwitchState>& state, bool enabled) {
     auto current = state.load();
@@ -65,6 +72,7 @@ static bool BeginNetworkSwitch(std::atomic<NetworkSwitchState>& state, bool enab
     return !NetworkSwitchBusy(current) && state.compare_exchange_strong(current, target);
 }
 
+#if !CONFIG_METALIO_READER
 void NetworkCellularToggle() try {
     auto* board = SimBoard();
     if (!board) {
@@ -251,11 +259,18 @@ NetworkSettingsRequest NetworkSettingsCurrent() {
     const auto result = s_request.lock();
     return result && result->Pending() ? result : NetworkSettingsRequest{};
 }
+#else
+NetworkType NetworkSettingsCurrentType() { return NetworkType::WIFI; }
+bool NetworkSettingsSupportsSim() { return false; }
+int NetworkSettingsSimSlot() { return -1; }
+NetworkSettingsRequest NetworkSettingsCurrent() { return {}; }
+#endif
 
 std::shared_ptr<const NetworkSignalResult> NetworkSettingsSampleSignal(bool cellular_only) try {
     auto result = std::make_shared<NetworkSignalResult>();
     if (!TaskExecutor::Schedule([result, cellular_only] {
         try {
+#if !CONFIG_METALIO_READER
             auto* board = SimBoard();
             if (board && board->IsUserEnabled()) {
                 NetworkModemSession modem;
@@ -272,6 +287,9 @@ std::shared_ptr<const NetworkSignalResult> NetworkSettingsSampleSignal(bool cell
                 result->kind = NetworkSignalKind::CellUnavailable;
             } else if (dynamic_cast<WifiBoard*>(&Board::GetInstance()) ||
                        dynamic_cast<DualNetworkBoard*>(&Board::GetInstance())) {
+#else
+            if (!cellular_only) {
+#endif
                 auto& wifi = WifiStation::GetInstance();
                 if (!wifi.IsConnected()) {
                     result->kind = NetworkSignalKind::WifiDisconnected;

@@ -61,7 +61,9 @@ static void FinishReaderFirstPaintGate() {
     if (st.reader.read_scr != nullptr && lv_obj_is_valid(st.reader.read_scr)) {
         lv_obj_invalidate(st.reader.read_scr);
     }
+#if !CONFIG_METALIO_READER
     BookAudiobookMaybeResume();
+#endif
 }
 
 void OnReaderUnderlineDraw(lv_event_t* e) {

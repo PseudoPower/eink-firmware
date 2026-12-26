@@ -86,11 +86,13 @@ std::string Board::EncodeDeviceStatusJson(const char* network_type, const char* 
     if (!root) {
         return failed();
     }
+#if !CONFIG_METALIO_READER
     auto* speaker = cJSON_AddObjectToObject(root.get(), "audio_speaker");
     auto* codec = board.GetAudioCodec();
     if (!speaker || (codec && !cJSON_AddNumberToObject(speaker, "volume", codec->output_volume()))) {
         return failed();
     }
+#endif
     auto* screen = cJSON_AddObjectToObject(root.get(), "screen");
     auto* backlight = board.GetBacklight();
     if (!screen || (backlight && !cJSON_AddNumberToObject(screen, "brightness", backlight->brightness()))) {

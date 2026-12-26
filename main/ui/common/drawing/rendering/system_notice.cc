@@ -63,6 +63,7 @@ void UiDismissSystemAlert() {
     }
 }
 
+#if !CONFIG_METALIO_READER
 void UiPresentConversationState(DeviceState state) {
     auto* display = Board::GetInstance().GetDisplay();
     if (!display) {
@@ -95,6 +96,7 @@ void UiPresentConversationState(DeviceState state) {
         ConversationPresentation::SyncPttOverlay();
     }
 }
+#endif
 
 void UiRestoreProvisioningStatus() {
     const auto state = SystemState::GetInstance().Device();

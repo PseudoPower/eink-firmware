@@ -233,10 +233,16 @@ static void SleepAbort(const char* why, unsigned applied) {
 }
 
 esp_err_t power_hw_pa_set(bool on) {
+#if !CONFIG_METALIO_READER
     return BluetoothAudio_SetPa(on);
+#else
+    // The reader never enables the amplifier on the shared power rail.
+    return on ? ESP_ERR_NOT_SUPPORTED : epd_board_adapter_pa_set(false);
+#endif
 }
 
 esp_err_t power_hw_bt_power_reset(void) {
+#if !CONFIG_METALIO_READER
     std::lock_guard<std::recursive_timed_mutex> transaction(SimpleUart::getInstance().commandMutex());
     power_hw_network_prepare_off();
     esp_err_t err;
@@ -258,6 +264,9 @@ esp_err_t power_hw_bt_power_reset(void) {
         power_hw_network_restored(true);
     }
     return err;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 esp_err_t power_hw_main_rail_set(bool on) {
@@ -298,9 +307,11 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     if (!SdAccessIsQuiescing() || !SdAccessIsIdle() || power_hw_sleep_cancelled()) {
         return ESP_ERR_INVALID_STATE;
     }
+#if !CONFIG_METALIO_READER
     if (!BlePageTurnerPrepareSleep()) {
         return ESP_ERR_INVALID_STATE;
     }
+#endif
     SdAccessTransition transition;
     if (!transition) {
         return ESP_ERR_TIMEOUT;

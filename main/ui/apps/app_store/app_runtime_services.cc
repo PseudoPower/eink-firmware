@@ -15,8 +15,10 @@
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/sd_access.h"
+#if !CONFIG_METALIO_READER
 #include "business/app_store/app_audio_player.h"
 #include "business/app_store/app_audio_recorder.h"
+#endif
 #include "business/app_store/app_camera_preview.h"
 #include "business/haptics/haptic_preferences.h"
 #include "ui/common/drawing/adapter/epd_refresh.h"
@@ -126,8 +128,10 @@ static void UpdateForeground(AppRuntimeServicesState& state) {
             AppImagesPresent(state.images, state.camera_widget, AppCameraPreviewTake(state.camera));
         }
     }
+#if !CONFIG_METALIO_READER
     AppAudioSetForeground(state.audio, foreground);
     AppRecordForeground(state.recorder, foreground);
+#endif
     // 休眠会清除驱动订阅，恢复前台时重申请求，不能只依赖宿主缓存的状态边沿。
     const bool sampling = foreground && state.acceleration_requested;
     if (sampling || state.acceleration_running) {
@@ -732,6 +736,7 @@ static int Vibrate(void* host, uint32_t duration_ms) {
     return XZ_APP_OK;
 }
 
+#if !CONFIG_METALIO_READER
 static int AudioGetCaps(void* host, xz_app_audio_caps_t* result) {
     auto* state = Active(host);
     if (!state || state->closing) {
@@ -845,6 +850,7 @@ static int RecordStatus(void* host, xz_app_record_status_t* result) {
     }
     return AppRecordStatus(state->recorder, result);
 }
+#endif
 
 static int FullRefresh(void* host) {
     auto* state = Active(host);
@@ -963,7 +969,9 @@ void AppRuntimeServicesBind(AppRuntimeServicesState& state, xz_app_api_t& api, l
                             const AppStoreItem& item) {
     state.root = root;
     state.storage_key = AppStorageKey(item);
+#if !CONFIG_METALIO_READER
     state.audio = AppAudioCreate(item);
+#endif
     state.network = AppNetworkCreate();
     state.files = AppFilesCreate(item);
     state.open = true;
@@ -974,7 +982,11 @@ void AppRuntimeServicesBind(AppRuntimeServicesState& state, xz_app_api_t& api, l
     }
     api.capabilities = XZ_APP_CAP_TIME | XZ_APP_CAP_TIMER | XZ_APP_CAP_WIDGETS | XZ_APP_CAP_EXIT | XZ_APP_CAP_NOTICE |
                        XZ_APP_CAP_KEEP_AWAKE | XZ_APP_CAP_DRAWING | XZ_APP_CAP_ACCELERATION | XZ_APP_CAP_BACK |
+#if !CONFIG_METALIO_READER
                        XZ_APP_CAP_SCREEN_CHANGE | XZ_APP_CAP_VIBRATION | XZ_APP_CAP_AUDIO;
+#else
+                       XZ_APP_CAP_SCREEN_CHANGE | XZ_APP_CAP_VIBRATION;
+#endif
     api.capabilities |= XZ_APP_CAP_FULL_REFRESH;
     if (!state.storage_key.empty()) {
         api.capabilities |= XZ_APP_CAP_STORAGE;
@@ -1009,12 +1021,14 @@ void AppRuntimeServicesBind(AppRuntimeServicesState& state, xz_app_api_t& api, l
     api.set_on_back = SetOnBack;
     api.request_screen_change = RequestScreenChange;
     api.vibrate = Vibrate;
+#if !CONFIG_METALIO_READER
     api.audio_get_caps = AudioGetCaps;
     api.audio_play = AudioPlay;
     api.audio_pause = AudioPause;
     api.audio_stop = AudioStop;
     api.audio_set_volume = AudioSetVolume;
     api.audio_get_status = AudioGetStatus;
+#endif
     api.file_start = [](void* host, const xz_app_file_config_t* config, uint32_t* id) {
         auto* service = ActiveNetwork(host);
         return service ? AppFilesStart(service->files, config, id) : XZ_APP_ERR_NOT_READY;
@@ -1044,11 +1058,13 @@ void AppRuntimeServicesBind(AppRuntimeServicesState& state, xz_app_api_t& api, l
         if (overwrite != 0 && overwrite != 1) return XZ_APP_ERR_INVALID;
         return service ? AppNetworkDownload(service->network, service->files, config, path, overwrite != 0, id) : XZ_APP_ERR_NOT_READY;
     };
+#if !CONFIG_METALIO_READER
     api.record_get_caps = RecordCaps;
     api.record_start = RecordStart;
     api.record_pause = RecordPause;
     api.record_stop = RecordStop;
     api.record_get_status = RecordStatus;
+#endif
     api.request_full_refresh = FullRefresh;
     api.image = Image;
     api.image_load_asset = ImageLoad;
@@ -1111,9 +1127,11 @@ void AppRuntimeServicesBind(AppRuntimeServicesState& state, xz_app_api_t& api, l
     if (state.files && state.foreground_timer) {
         api.capabilities |= XZ_APP_CAP_FILES | XZ_APP_CAP_BOOKS;
     }
+#if !CONFIG_METALIO_READER
     if (state.foreground_timer && !state.storage_key.empty()) {
         api.capabilities |= XZ_APP_CAP_RECORDING;
     }
+#endif
     if (state.foreground_timer && state.images) {
         api.capabilities |= XZ_APP_CAP_IMAGE | XZ_APP_CAP_CAMERA | XZ_APP_CAP_IMAGE_TONE | XZ_APP_CAP_IMAGE_PIXELS;
     }
@@ -1142,11 +1160,13 @@ void AppRuntimeServicesClose(AppRuntimeServicesState& state) {
         state.acceleration_running = false;
         Accelerometer_SetAppTracking(false);
     }
+#if !CONFIG_METALIO_READER
     AppRecordClose(state.recorder);
     state.recorder.reset();
     AppAudioSetForeground(state.audio, false);
     AppAudioStop(state.audio);
     state.audio.reset();
+#endif
     for (auto& timer : state.timers) {
         if (timer.handle) {
             lv_timer_delete(timer.handle);

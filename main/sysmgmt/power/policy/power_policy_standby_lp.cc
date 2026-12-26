@@ -376,7 +376,9 @@ static void StandbyLpTask(void* /*arg*/) {
         if (wake_exit && !shutting_down) {
             // Also covers wake during draining, before light_sleep_once was called.
             power_hw_sd_restore();
+#if !CONFIG_METALIO_READER
             PowerLifecycleResumeCellular();
+#endif
             InputTakePowerClick();
             InputTakeShutdownRequest();
             // Do not depend on MainEventLoop, which may still be waiting for a

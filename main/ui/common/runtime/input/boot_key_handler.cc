@@ -111,10 +111,12 @@ void PowerKey_OnClick() {
         return;
     }
     // 通话期间策略保持 Full，待机界面会冻结刷新却等不到关屏；先挂断再待机
+#if !CONFIG_METALIO_READER
     if (PhoneCallGetSnapshot().phase != PhoneCallPhase::Idle) {
         ESP_LOGI(TAG, "power short during call -> hangup");
         PhoneCallHangup();
     }
+#endif
     ESP_LOGI(TAG, "power short -> standby");
     PowerPolicy::GetInstance().PreparePowerKeyStandby();
     if (!ScreenLvAsyncUrgent(EnterStandbyAsync)) {

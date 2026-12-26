@@ -47,9 +47,11 @@ static bool NeedsReconnect() {
     if (NetworkSettingsCurrent() || board.IsNetworkReady() || board.IsWifiConfigMode()) {
         return false;
     }
+#if !CONFIG_METALIO_READER
     if (SettingsNetworkTab_IsCellular()) {
         return NetworkCellularIsEnabled() && !NetworkSwitchBusy(NetworkCellularGetSwitchState());
     }
+#endif
     auto& wifi = WifiStation::GetInstance();
     return wifi.IsUserEnabled() && !NetworkSwitchBusy(NetworkWifiGetSwitchState()) &&
            !wifi.IsLinkInProgress();
@@ -66,11 +68,15 @@ static void RetryConnection() {
             if (!s_connection_active || !s_connection_page.IsCurrent(generation) || !NeedsReconnect()) {
                 return;
             }
+#if !CONFIG_METALIO_READER
             if (SettingsNetworkTab_IsCellular()) {
                 PowerLifecycleResumeCellular();
             } else {
                 Board::GetInstance().EnsureNetworkReady(500);
             }
+#else
+                Board::GetInstance().EnsureNetworkReady(500);
+#endif
         }, TaskDomain::Network)) {
         s_retry_queued = false;
         ESP_LOGW("SettingsNetwork", "Reconnect scheduling failed");
@@ -102,6 +108,7 @@ static void RefreshNetworkPower() {
     if (!s_ui.power_btn) {
         return;
     }
+#if !CONFIG_METALIO_READER
     const auto phase = s_ui.cellular_page ? NetworkCellularGetSwitchState() : NetworkWifiGetSwitchState();
     const bool changing_mode = s_request && s_request->operation == NetworkSettingsOperation::SwitchNetwork;
     const bool cellular = changing_mode ? s_request->target_type == NetworkType::CELLULAR : SettingsNetworkTab_IsCellular();
@@ -109,6 +116,12 @@ static void RefreshNetworkPower() {
     const bool enabled = selected && (changing_mode || (s_ui.cellular_page ? NetworkCellularIsEnabled()
                                                                          : WifiStation::GetInstance().IsUserEnabled()));
     const bool busy = changing_mode || (!s_ui.cellular_page && (NetworkSwitchBusy(phase) || s_request));
+#else
+    const auto phase = NetworkWifiGetSwitchState();
+    constexpr bool selected = true;
+    const bool enabled = WifiStation::GetInstance().IsUserEnabled();
+    const bool busy = NetworkSwitchBusy(phase);
+#endif
     const int state = static_cast<int>(phase) * 8 + selected * 4 + enabled * 2 + busy;
     if (state == s_ui.power_state) {
         return;
@@ -116,16 +129,19 @@ static void RefreshNetworkPower() {
     s_ui.power_state = state;
     lv_obj_set_state(s_ui.power_btn, LV_STATE_CHECKED, enabled);
     lv_obj_set_state(s_ui.power_btn, LV_STATE_DISABLED, busy);
+#if !CONFIG_METALIO_READER
     for (auto* button : {s_ui.sim_ext_btn, s_ui.sim_int_btn}) {
         if (button) {
             lv_obj_set_state(button, LV_STATE_DISABLED, busy);
         }
     }
+#endif
     if (phase == NetworkSwitchState::kFailed) {
         ScreenShowToast(LangString_QUICK_FAILED);
     }
 }
 
+#if !CONFIG_METALIO_READER
 static void RefreshNetworkOptions() {
     const int slot = NetworkSettingsSimSlot();
     SettingsSetListRowCurrent(s_ui.sim_ext_btn, slot == kSimSlotExternal);
@@ -159,10 +175,12 @@ static void ConfirmNetworkSwitch(NetworkType target) {
         lv_obj_null_on_delete(&s_ui.confirm_dialog);
     }
 }
+#endif
 
 static void OnNetworkPowerClicked(lv_event_t*) {
     // LVGL 已翻转开关，未提交的操作需还原当前状态。
     s_ui.power_state = -1;
+#if !CONFIG_METALIO_READER
     if (s_ui.cellular_page ? ScreenShowCellularBusy() : s_request != nullptr) {
         RefreshNetworkPower();
         return;
@@ -174,9 +192,13 @@ static void OnNetworkPowerClicked(lv_event_t*) {
     } else {
         NetworkWifiToggle();
     }
+#else
+    NetworkWifiToggle();
+#endif
     RefreshNetworkPower();
 }
 
+#if !CONFIG_METALIO_READER
 static void ScheduleSimSlotQuery() {
     s_request = NetworkSettingsCurrent();
     if (!s_request) {
@@ -210,6 +232,7 @@ static void OnSimClicked(lv_event_t* event) {
     }
     ScreenShowSimToast(LangString_SETTINGS_NET_SWITCH_SIM_FMT, target_slot);
 }
+#endif
 
 static void PollNetworkSettings() {
     const auto now = lv_tick_get();
@@ -217,6 +240,7 @@ static void PollNetworkSettings() {
         s_power_update_ms = now;
         RefreshNetworkPower();
     }
+#if !CONFIG_METALIO_READER
     if (!s_request || s_request->Pending()) {
         return;
     }
@@ -233,8 +257,10 @@ static void PollNetworkSettings() {
     } else if (result->operation == NetworkSettingsOperation::SwitchSim) {
         ScreenShowSimToast(LangString_SETTINGS_NET_SWITCHED_FMT, result->target_slot);
     }
+#endif
 }
 
+#if !CONFIG_METALIO_READER
 static void BuildSimSection(lv_obj_t* page) {
     auto* section = SettingsCreateSection(page, LangString_SETTINGS_NET_SIM_TITLE);
     auto* sim_list = SettingsCreateListGroup(section);
@@ -245,6 +271,7 @@ static void BuildSimSection(lv_obj_t* page) {
     s_ui.sim_int_btn = SettingsCreateListRow(sim_list, LangString_SETTINGS_NET_SIM_INT, "",
                                               OnSimClicked, kSimSlotInternal, false);
 }
+#endif
 
 void SettingsNetworkTab_BuildWifi(lv_obj_t* page) {
     s_ui = {};
@@ -264,10 +291,12 @@ void SettingsNetworkTab_Reset() {
 }
 
 std::string SettingsNetworkTab_Status(bool cellular) {
+#if !CONFIG_METALIO_READER
     if (cellular) {
         return NetworkCellularIsEnabled() && Board::GetInstance().IsNetworkReady()
                    ? LangString_QUICK_CONNECTED : LangString_SETTINGS_NOT_CONNECTED;
     }
+#endif
     auto& wifi = WifiStation::GetInstance();
     auto ssid = wifi.IsConnected() ? wifi.GetSsid() : std::string{};
     if (ssid.empty()) {
@@ -280,6 +309,7 @@ bool SettingsNetworkTab_IsCellular() {
     return NetworkSettingsCurrentType() == NetworkType::CELLULAR;
 }
 
+#if !CONFIG_METALIO_READER
 void SettingsNetworkTab_BuildCellular(lv_obj_t* page) {
     s_ui = {};
     s_ui.cellular_page = true;
@@ -295,6 +325,7 @@ void SettingsNetworkTab_BuildCellular(lv_obj_t* page) {
     auto* info = SettingsCreateSection(page, LangString_SETTINGS_NETWORK_INFORMATION);
     SettingsNetworkSignal_Build(info, true, true);
 }
+#endif
 
 void SettingsNetworkTab_KeepConnected(lv_obj_t* owner) {
     s_connection_page.Bind(owner, {RetryConnection, OnConnectionPower, ReleaseConnection, 10000}, true);

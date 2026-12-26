@@ -8,10 +8,13 @@
 
 ```sh
 python tools/firmware/build_board.py 470
+python tools/firmware/build_board.py 470-reader
 python tools/firmware/build_board.py 397
 python tools/firmware/build_board.py 470-global
 python tools/firmware/build_board.py 397-global
 ```
+
+依次构建国内版 `470` 和 `470-reader` 后，运行 `python tools/firmware/verify_470.py` 对照镜像、分区和功能。详见 [470 阅读版](../../docs/weread-470.md)。
 
 `build_board.py` 选择板型默认配置并调用 IDF，产物位于 `build/<配置>/`。可追加 `menuconfig` 或 `reconfigure`，也可用 `--build-dir` 指定目录。根目录定位基于脚本位置，不依赖调用目录；示例统一使用仓库根目录。配置、并行限制和烧录说明由[多板型文档](../../docs/hardware-adaptation_zn.md#构建与烧录)维护。
 

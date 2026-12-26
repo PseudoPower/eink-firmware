@@ -393,8 +393,7 @@ file(GLOB UI_COMMON_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/runtime/lvgl/*.cc")
 unset(APP_SOURCE_GLOB_FLAGS)
 
-idf_component_register(
-    SRCS
+set(FIRMWARE_SRCS
         "app_main.cc"
         "infra/diagnostics/firmware_memory.cc"
         "ui/application_ui.cc"
@@ -506,10 +505,35 @@ idf_component_register(
         ${NETWORK_SCREEN_SRCS}
         ${BOARD_COMMON_SRCS}
         ${BOARD_SRCS}
+)
 
-    EMBED_FILES
-        "${PROJECT_DIR}/main/assets/factory-test/factory_test_audio.ogg"
-        ${BOARD_EMBED_FILES}
+# Keep the original source order for stock builds. The reader uses the same
+# panel, partition layout and Wi-Fi transport, without audio or cellular tasks.
+if(CONFIG_METALIO_READER)
+    if(CONFIG_BT_ENABLED)
+        message(FATAL_ERROR "470-reader requires CONFIG_BT_ENABLED=n")
+    endif()
+    list(REMOVE_ITEM FIRMWARE_SRCS
+        ${PROTOCOL_SRCS} ${A2UI_SRCS} ${ASSISTANT_SCREEN_SRCS} ${WORKBUDDY_SRCS}
+        ${CELLULAR_APP_SRCS} ${BLUETOOTH_SCREEN_SRCS}
+        boards/common/board/nt26_board.cc boards/common/board/uart_eth_modem.cc
+        business/diagnostics/cell_diagnostic.cc business/mcp_tool/mcp_tools.cc
+        sysmgmt/update/bt_chip_update.cc infra/protocols/mcp/mcp_server.cc
+    )
+    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)(audio|bluetooth|audiobook|pager)/")
+    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)app_audio_[^/]+[.]cc$")
+    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)business/conversation/")
+    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)(book_audiobook_ctrl|paged_chat_view|pager_key_handler)[.]cc$")
+    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)settings_(device_binding|(conversation|pager|incoming)_tab|test_(audio|cell))[.]cc$")
+    # Pause/resume arbitration is also used by OTA and file transfers.
+    list(APPEND FIRMWARE_SRCS business/conversation/activation_polling.cc)
+else()
+    list(PREPEND BOARD_EMBED_FILES "${PROJECT_DIR}/main/assets/factory-test/factory_test_audio.ogg")
+endif()
+
+idf_component_register(
+    SRCS ${FIRMWARE_SRCS} boards/common/bluetooth/ble_page_turner_profiles.cc
+    EMBED_FILES ${BOARD_EMBED_FILES}
     INCLUDE_DIRS
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "."

@@ -34,8 +34,12 @@ static constexpr lv_coord_t kButtonH = UiSy(48);
 enum class OnboardingStep : int {
     kLanguage = 0,
     kNetwork = 1,
+#if !CONFIG_METALIO_READER
     kBind = 2,
     kDone = 3,
+#else
+    kDone = 2,
+#endif
 };
 
 struct OnboardingSave : ScreenUiCompletion {
@@ -243,7 +247,9 @@ static void BuildDone(lv_obj_t* body) {
     auto* group = SettingsCreateListGroup(body);
     SettingsCreateListRow(group, LangString_SETTINGS_TAB_LANGUAGE, SettingsLanguageName(), nullptr, 0, false);
     CreateNetworkRow(group);
+#if !CONFIG_METALIO_READER
     DeviceBindingCreateRow(group, LangString_DEVICE_BIND_TITLE, nullptr);
+#endif
 }
 
 static void BuildFooter(lv_obj_t* screen, lv_coord_t bottom) {
@@ -338,10 +344,12 @@ lv_obj_t* OnboardingScreen::CreateCurrent() {
         case OnboardingStep::kNetwork:
             BuildNetwork(body);
             break;
+#if !CONFIG_METALIO_READER
         case OnboardingStep::kBind:
             CreateStepText(body, LangString_BINDING_TITLE);
             DeviceBindingBuild(body, OnSelectNetwork);
             break;
+#endif
         case OnboardingStep::kDone:
             BuildDone(body);
             break;

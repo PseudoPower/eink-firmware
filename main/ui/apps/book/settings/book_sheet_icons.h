@@ -110,6 +110,7 @@ static const lv_image_dsc_t* SheetBookmarkNavIcon() {
     return &icon;
 }
 
+#if !CONFIG_METALIO_READER
 // 28x28 耳机图标（听书）
 static const uint8_t kSheetAudiobookPixels[] = {
     0,0,0,0,0,0,0,0,0,63,192,0,0,255,240,0,3,192,60,0,7,0,14,0,
@@ -132,3 +133,4 @@ static const lv_image_dsc_t* SheetAudiobookIcon() {
     }();
     return &icon;
 }
+#endif

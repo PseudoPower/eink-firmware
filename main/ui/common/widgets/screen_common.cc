@@ -545,6 +545,7 @@ void ScreenShowSimToast(const char* format, int slot) {
     ScreenShowToast(text);
 }
 
+#if !CONFIG_METALIO_READER
 bool ScreenShowCellularBusy() {
     const auto state = NetworkCellularGetSwitchState();
     if (NetworkSwitchBusy(state)) {
@@ -565,6 +566,7 @@ bool ScreenShowCellularBusy() {
     }
     return true;
 }
+#endif
 
 void ScreenApplyDotBackdrop(lv_obj_t* obj) {
     if (obj == nullptr) {

@@ -414,7 +414,9 @@ void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t open_binding) {
 
     auto* list = SettingsCreateListGroup(page);
     lv_obj_add_event_cb(list, [](lv_event_t*) { SettingsAboutTab_Reset(); }, LV_EVENT_DELETE, nullptr);
+#if !CONFIG_METALIO_READER
     DeviceBindingCreateRow(list, LangString_DEVICE_BIND_TITLE, open_binding);
+#endif
     const auto* app = esp_app_get_description();
     char version[48];
     std::snprintf(version, sizeof(version), LangString_SETTINGS_ABOUT_FW_VER_FMT, app->version);

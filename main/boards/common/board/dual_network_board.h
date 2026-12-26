@@ -45,7 +45,7 @@ public:
 
     /** @brief 查询已确认的蜂窝硬件能力，未检测时不开放蜂窝入口。 */
     bool HasCellularHardware() const {
-        #if CONFIG_PRODUCT_GLOBAL
+        #if CONFIG_PRODUCT_GLOBAL || CONFIG_METALIO_READER
         return false;
         #else
         return hardware_type_ == 1;

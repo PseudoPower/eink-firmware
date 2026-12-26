@@ -92,8 +92,12 @@ bool BindingPromptIfNeeded() {
     if (!Board::GetInstance().IsNetworkReady()) {
         return false;
     }
+#if !CONFIG_METALIO_READER
     const bool unbound = YunxinBinding::Enabled() ? YunxinBinding::HasBindingQr()
         : ActivationPolling::GetInstance().HasCode() || ConversationController::GetInstance().NeedsBinding();
+#else
+    const bool unbound = ActivationPolling::GetInstance().HasCode();
+#endif
     if (unbound) {
         ShowBindingPrompt();
     }

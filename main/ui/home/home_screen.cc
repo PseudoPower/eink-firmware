@@ -55,17 +55,25 @@ void Home_OnAppNameDraw(lv_event_t* e) {
 }
 
 static constexpr UiAppId kBuiltinApps[] = {
+#if !CONFIG_METALIO_READER
     UiAppId::Checklist, UiAppId::Assistant, UiAppId::Book, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
     #if !CONFIG_PRODUCT_GLOBAL
     UiAppId::WorkBuddy,
     #endif
+#else
+    UiAppId::Book, UiAppId::Checklist, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
+#endif
 };
 
 static constexpr UiAppId kBuiltinSlashApps[] = {
+#if !CONFIG_METALIO_READER
     UiAppId::Book, UiAppId::Wallpaper, UiAppId::Assistant, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
     #if !CONFIG_PRODUCT_GLOBAL
     UiAppId::WorkBuddy,
     #endif
+#else
+    UiAppId::Book, UiAppId::Wallpaper, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
+#endif
 };
 
 static AppEntry BuiltinApp(UiAppId id) {
@@ -141,11 +149,15 @@ static void Home_RefreshInstalledApps(std::vector<AppStoreItem> items) {
     kApps.clear();
     kSlashApps.clear();
     if (UiThemeIsReading()) {
+#if !CONFIG_METALIO_READER
         for (const auto id : {UiAppId::Wallpaper, UiAppId::Assistant, UiAppId::Cloud, UiAppId::Checklist,
                               #if !CONFIG_PRODUCT_GLOBAL
                               UiAppId::WorkBuddy,
                               #endif
                               UiAppId::Files, UiAppId::Store}) {
+#else
+        for (const auto id : {UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Checklist, UiAppId::Files, UiAppId::Store}) {
+#endif
             kApps.push_back(BuiltinApp(id));
         }
     } else {
@@ -497,9 +509,13 @@ bool Home_OnVkKeyLongPress(const char* key) {
 
 // BOOT 长按快捷进百问（仍按住则 hold-through 聆听）；短按进待机改走电源键
 bool Home_OnBootLongPress() {
+#if !CONFIG_METALIO_READER
     ESP_LOGI(TAG, "boot long -> assistant (hold-through PTT if still pressed)");
     ConversationPresentation::RequestOpen();
     return true;
+#else
+    return false;
+#endif
 }
 
 void Home_OnHomeDeleted(lv_event_t* e) {

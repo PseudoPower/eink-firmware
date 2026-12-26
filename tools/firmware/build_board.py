@@ -22,7 +22,7 @@ def board_target(defaults):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("board", help="470, 397, 397-lite, or a board directory name; append -global for Global")
+    parser.add_argument("board", help="470-reader, 470, 397, 397-lite, or a board directory name; append -global for Global")
     parser.add_argument("action", choices=["build", "reconfigure", "menuconfig"], nargs="?", default="build")
     parser.add_argument("--build-dir", type=Path)
     args = parser.parse_args()
@@ -30,7 +30,8 @@ def main():
     if not idf or not (Path(idf) / "tools/idf.py").is_file():
         parser.error("Activate ESP-IDF 6.1 before running this command")
     international = args.board.endswith("-global")
-    name = args.board[:-7] if international else args.board
+    reader = args.board == "470-reader"
+    name = "470" if reader else (args.board[:-7] if international else args.board)
     directory = ALIASES.get(name, name)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", directory):
         parser.error("Invalid board directory name")
@@ -62,6 +63,10 @@ def main():
                             else "# CONFIG_" + choice + " is not set\n" for choice in choices)
     selected_text += ("CONFIG_PRODUCT_GLOBAL=y\n# CONFIG_PRODUCT_DOMESTIC is not set\n" if international
                       else "CONFIG_PRODUCT_DOMESTIC=y\n# CONFIG_PRODUCT_GLOBAL is not set\n")
+    if reader:
+        selected_text += "CONFIG_METALIO_READER=y\n# CONFIG_BT_ENABLED is not set\n"
+    else:
+        selected_text += "# CONFIG_METALIO_READER is not set\n"
     if not selected_defaults.exists() or selected_defaults.read_text(encoding="utf-8") != selected_text:
         selected_defaults.write_text(selected_text, encoding="utf-8")
     defaults.append(selected_defaults)
@@ -69,7 +74,14 @@ def main():
                "-D", "IDF_TARGET=" + target,
                "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
                "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults), args.action]
-    return subprocess.call(command, cwd=ROOT)
+    result = subprocess.call(command, cwd=ROOT)
+    if result == 0 and args.action == "build" and args.board in ("470", "470-reader"):
+        # menuconfig and previously cached sdkconfig can override defaults.
+        active = set(config.read_text(encoding="utf-8").splitlines())
+        if (("CONFIG_METALIO_READER=y" in active) != reader or
+                ("CONFIG_BT_ENABLED=y" in active) == reader or "CONFIG_PRODUCT_DOMESTIC=y" not in active):
+            parser.error("Unexpected 470 firmware configuration. Check sdkconfig or use a fresh --build-dir.")
+    return result
 
 
 if __name__ == "__main__":

@@ -43,7 +43,9 @@ void SystemControlPoll() {
                     }
                 } retry;
                 s_prepare_restart();
+#if !CONFIG_METALIO_READER
                 AudioRuntime::GetInstance().StopIfRunning(true);
+#endif
                 ESP_LOGI(TAG, "reboot prepared");
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 esp_restart();

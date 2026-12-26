@@ -465,7 +465,9 @@ void WarnReaderWorkersBusy(const char* where) {
 }
 
 void ReleaseReaderSessionForLeave() {
+#if !CONFIG_METALIO_READER
     BookAudiobookLeaveReader();
+#endif
     CancelReaderPageWork();
     EndReadingTimeTracking();
     StopReaderAutoOrient();
@@ -567,11 +569,13 @@ lv_obj_t* ResumeReaderScreen() {
     return CreateReaderScreen(st.shelf.books[static_cast<size_t>(st.shelf.selected)]);
 }
 
+#if !CONFIG_METALIO_READER
 void RequestOpenAssistantFromReader() {
     if (!ScreenLvAsyncUrgent(OpenAssistantFromReaderAsync)) {
         ESP_LOGW(TAG, "assistant navigation queue full");
     }
 }
+#endif
 
 void OpenReadingWallpaper() {
     ScreenNavigateTo(WallpaperScreen::CreateForReading, ResumeReadingSettings);
@@ -647,6 +651,7 @@ void GoHomeFromBookAsync(void* /*user_data*/) {
     ScreenRequestHome();
 }
 
+#if !CONFIG_METALIO_READER
 void OpenAssistantFromReaderAsync(void* /*user_data*/) {
     if (ConversationPresentation::IsActive()) {
         ESP_LOGI(TAG, "assistant from reader: already active");
@@ -656,6 +661,7 @@ void OpenAssistantFromReaderAsync(void* /*user_data*/) {
     ESP_LOGI(TAG, "assistant from reader -> ScreenNavigateTo (resume via .pos)");
     ScreenNavigateTo(AssistantScreen::Create);
 }
+#endif
 
 void CancelListCoverFill() {
     auto& st = Book_State();
@@ -750,7 +756,9 @@ static void PublishReaderPage(std::unique_ptr<ReaderPageResult> output) {
             ReaderAutoTurnPageMoved();
             pending_direction = moved;
             prefetch_direction = moved;
+#if !CONFIG_METALIO_READER
             BookAudiobookNotifyPageChanged(AudiobookSessionWantsResume());
+#endif
         }
         // 跨章更换分页文件；同章页面可以继续接管已有游标。
         if (result->kind == BookNavKind::kDelta && moved && old_position.chapter == position.chapter) {
@@ -827,7 +835,9 @@ static void PublishReaderPage(std::unique_ptr<ReaderPageResult> output) {
 }
 
 void PollReaderPageWork() {
+#if !CONFIG_METALIO_READER
     BookAudiobookPoll();
+#endif
     PollReaderAutoTurn();
     static FirmwareCacheReclaimer reclaimer(ReclaimReaderPrefetch, nullptr);
     std::lock_guard<std::recursive_mutex> cache_lock(prefetch_mutex);

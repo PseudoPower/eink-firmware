@@ -1,4 +1,5 @@
 #pragma once
+#include "sdkconfig.h"
 #include <array>
 #include <memory>
 #include <optional>
@@ -10,8 +11,10 @@
 
 struct AppNetwork;
 struct AppFiles;
+#if !CONFIG_METALIO_READER
 struct AppAudioPlayer;
 struct AppAudioRecorder;
+#endif
 struct AppRuntimeImages;
 struct AppCameraPreview;
 
@@ -55,8 +58,10 @@ struct AppRuntimeServicesState {
     void* back_context = nullptr;                     // 返回回调数据
     std::shared_ptr<AppNetwork> network; // 后台只持有宿主会话，退出先撤销所有句柄
     std::shared_ptr<AppFiles> files; // 仅管理本应用目录，后台不借用 ELF 缓冲
+#if !CONFIG_METALIO_READER
     std::shared_ptr<AppAudioRecorder> recorder; // 宿主录音会话，离页后后台保存
     std::shared_ptr<AppAudioPlayer> audio;            // 宿主音频会话，后台不访问 ELF 内存
+#endif
     std::shared_ptr<AppRuntimeImages> images; // 托管图片与异步资源解码
     std::shared_ptr<AppCameraPreview> camera; // 不借用 ELF 内存的摄像头会话
     void* camera_widget = nullptr; // 仅 UI 线程使用，交付前检查控件仍然有效

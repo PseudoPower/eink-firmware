@@ -80,10 +80,14 @@ static PanelCalibrationStorageResult Execute(bool write, int mv, const char* pan
         return Failure(result, "INVALID_VCOM");
     }
     result.stage = "ready";
+    auto& uart = SimpleUart::getInstance();
+#if CONFIG_METALIO_READER
+    if (!uart.isInitialized()) {
+#else
     if (!BluetoothAudio_WaitModeReady(12000)) {
+#endif
         return Failure(result, "BH_NOT_READY");
     }
-    auto& uart = SimpleUart::getInstance();
     std::unique_lock<std::recursive_timed_mutex> transaction(uart.commandMutex(), std::defer_lock);
     if (!transaction.try_lock_for(std::chrono::milliseconds(1000))) {
         return Failure(result, "BH_BUSY");

@@ -76,6 +76,7 @@ bool Application::InitializeRuntime() {
         event_group_ = nullptr;
         return false;
     }
+#if !CONFIG_METALIO_READER
     if (!ConversationController::GetInstance().Initialize([] {
             auto& app = Application::GetInstance();
             if (app.event_group_) {
@@ -91,6 +92,11 @@ bool Application::InitializeRuntime() {
     SystemControlInitialize([] { ConversationController::GetInstance().CloseForSystem(); });
     FirmwareUpdate::GetInstance().Initialize([] { return ConversationController::GetInstance().CloseForSystem(); },
                                              [] { ConversationController::GetInstance().StartSession(); });
+#else
+    // Restart and OTA both require a valid preparation callback.
+    SystemControlInitialize([] {});
+    FirmwareUpdate::GetInstance().Initialize([] { return false; }, nullptr);
+#endif
     return true;
 }
 
@@ -120,11 +126,15 @@ void Application::FinishStartup(bool completed) {
 void Application::MainEventLoop() {
     for (;;) {
         const auto bits = xEventGroupWaitBits(event_group_, kClock | kConversation, pdTRUE, pdFALSE, portMAX_DELAY);
+#if !CONFIG_METALIO_READER
         ConversationController::GetInstance().Poll();
+#endif
         if (bits & kClock) {
             DispatchClockTick();
         }
+#if !CONFIG_METALIO_READER
         AudioRuntime::GetInstance().RetryPendingReleases();
+#endif
         SystemControlPoll();
     }
 }
@@ -163,7 +173,9 @@ bool Application::Start() try {
     BootStandbyCheckpoint();
     BoardConfigurePreferences([] {
         UserConfigInitialize();
+#if !CONFIG_METALIO_READER
         ChatCloudInitializeFromNvs();
+#endif
         LangInitFromNvs();
         NtpServer::GetInstance().Initialize();
         UiLoadApplicationPreferences();
@@ -189,6 +201,7 @@ bool Application::Start() try {
     fontpack_lv_ensure_ready();
     UiFont();
 
+#if !CONFIG_METALIO_READER
     // A2UI 图片会话缓存使用公共 SD 布局并在启动时清空；无卡时仅支持 HTTP。
     {
         esp_err_t cache_err = a2ui_img_cache_init();
@@ -207,6 +220,7 @@ bool Application::Start() try {
 
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
+#endif
 
     if (!StartDispatcher()) {
         display->SetStatus(LangString_ERROR);
@@ -232,29 +246,41 @@ bool Application::Start() try {
     BootStandbyCheckpoint();
 
     auto& firmware = FirmwareUpdate::GetInstance();
+#if !CONFIG_METALIO_READER
     auto& conversation = ConversationController::GetInstance();
+#endif
     firmware.CheckVersion();
     BootStandbyCheckpoint();
     if (firmware.VersionChecked()) {
+#if !CONFIG_METALIO_READER
         conversation.RefreshConfiguration();
+#endif
         TimeServiceSyncNetwork();
     }
     BootStandbyCheckpoint();
+#if !CONFIG_METALIO_READER
     InitializeDeviceMcpTools(
         board,
         {SystemRequestReboot, [](const std::string& url) { return FirmwareUpdate::GetInstance().RequestManual(url); }},
         [](const std::string& payload) { ConversationController::GetInstance().SendMcpMessage(payload); });
 
     AudioRuntime::GetInstance().StopIfUnused();
+#endif
 
     SystemState::GetInstance().PublishDevice(kDeviceStateIdle);
     UiRestoreIdleStatus();
     // Core readiness must not wait for optional weather/checklist HTTP requests.
     SystemState::GetInstance().MarkReady();
+#if !CONFIG_METALIO_READER
     ESP_LOGI(TAG, "Boot core ready; activation polling and PTT enabled");
+#else
+    ESP_LOGI(TAG, "Reader core ready");
+#endif
     FirmwareMemoryCheckpoint("boot-complete");
+#if !CONFIG_METALIO_READER
     conversation.OnSystemReady();
     BtChipUpdate::RequestOnBoot();
+#endif
 
     ESP_LOGI(TAG, "Boot background warmup begin");
     BootStandbyCheckpoint();
@@ -326,11 +352,18 @@ void Application::DispatchClockTick() {
     if (SystemState::GetInstance().Phase() == SystemPhase::Running && !StandbyPresentation::IsActive()) {
         UiTryStartBootReadingSync();
     }
+#if !CONFIG_METALIO_READER
     auto& conversation = ConversationController::GetInstance();
+#endif
     auto& firmware = FirmwareUpdate::GetInstance();
     auto& polling = ActivationPolling::GetInstance();
+#if !CONFIG_METALIO_READER
     const bool due = (YunxinBinding::Enabled() ? YunxinBinding::IsDue() : tick % 10 == 0) || polling.HasCheckRequest();
     if (SystemState::GetInstance().IsReady() && !conversation.IsConfigured() && due && !StandbyPresentation::IsActive() &&
+#else
+    const bool due = tick % 10 == 0 || polling.HasCheckRequest();
+    if (SystemState::GetInstance().IsReady() && !firmware.VersionChecked() && due && !StandbyPresentation::IsActive() &&
+#endif
         !polling.IsPaused() && !firmware.IsBusy() && !activation_work_queued_.exchange(true)) {
         if (!TaskExecutor::Schedule(
                 [this] {
@@ -353,9 +386,11 @@ void Application::DispatchClockTick() {
                             polling.RequestCheck();
                             return;
                         }
+#if !CONFIG_METALIO_READER
                         if (!firmware.IsBusy() && !StandbyPresentation::IsActive() && !polling.IsPaused()) {
                             ConversationController::GetInstance().RefreshConfiguration();
                         }
+#endif
                     } catch (const std::bad_alloc&) {
                         ESP_LOGE(TAG, "operation=cloud_refresh result=no_memory");
                     }

@@ -12,7 +12,9 @@
 #include "ui/common/drawing/display.h"
 #include "wifi_board.h"
 
+#if !CONFIG_METALIO_READER
 static const char* TAG = "DualNetworkBoard";
+#endif
 
 DualNetworkBoard::DualNetworkBoard(gpio_num_t cellular_tx_pin, gpio_num_t cellular_rx_pin, gpio_num_t cellular_dtr_pin,
                                    gpio_num_t cellular_ri_pin)
@@ -24,6 +26,7 @@ DualNetworkBoard::DualNetworkBoard(gpio_num_t cellular_tx_pin, gpio_num_t cellul
 }
 
 void DualNetworkBoard::InitializeNetwork(bool detect_hardware) {
+#if !CONFIG_METALIO_READER
     Settings settings("network");
     hardware_type_ = settings.GetInt("hardware", -1);
     if (hardware_type_ != -1) {
@@ -40,8 +43,15 @@ void DualNetworkBoard::InitializeNetwork(bool detect_hardware) {
 
     // 只初始化当前网络类型对应的板卡
     InitializeCurrentBoard();
+#else
+    // Ignore the stock cellular preference without overwriting it.
+    hardware_type_ = 0;
+    network_type_ = NetworkType::WIFI;
+    current_board_ = std::make_unique<WifiBoard>();
+#endif
 }
 
+#if !CONFIG_METALIO_READER
 void DualNetworkBoard::DetectNetworkHardware() try {
     if (hardware_type_ != -1) {
         return;
@@ -80,9 +90,10 @@ void DualNetworkBoard::DetectNetworkHardware() try {
 } catch (const std::bad_alloc&) {
     ESP_LOGE(TAG, "operation=detect_hardware result=no_memory; flag remains unknown");
 }
+#endif
 
 NetworkType DualNetworkBoard::LoadNetworkTypeFromSettings(int32_t default_net_type) {
-    #if CONFIG_PRODUCT_GLOBAL
+    #if CONFIG_PRODUCT_GLOBAL || CONFIG_METALIO_READER
     (void)default_net_type;
     return NetworkType::WIFI;
     #else
@@ -94,6 +105,7 @@ NetworkType DualNetworkBoard::LoadNetworkTypeFromSettings(int32_t default_net_ty
     #endif
 }
 
+#if !CONFIG_METALIO_READER
 bool DualNetworkBoard::SaveNetworkTypeToSettings(NetworkType type) try {
     if (type == NetworkType::WIFI) {
         // 切换后由 Wi-Fi 板启动驱动，此处只保存用户打开开关的选择。
@@ -123,8 +135,10 @@ void DualNetworkBoard::InitializeCurrentBoard() {
         current_board_ = std::make_unique<WifiBoard>();
     }
 }
+#endif
 
 bool DualNetworkBoard::SwitchToNetworkType(NetworkType type) {
+#if !CONFIG_METALIO_READER
     if (type == NetworkType::CELLULAR && !HasCellularHardware()) {
         return false;
     }
@@ -147,6 +161,9 @@ bool DualNetworkBoard::SwitchToNetworkType(NetworkType type) {
     vTaskDelay(pdMS_TO_TICKS(1000));
     SystemRequestReboot();
     return true;
+#else
+    return type == NetworkType::WIFI;
+#endif
 }
 
 std::string DualNetworkBoard::GetBoardType() {
