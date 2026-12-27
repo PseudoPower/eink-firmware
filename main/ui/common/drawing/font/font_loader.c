@@ -141,6 +141,16 @@ int font_loader_init_flash(const char* partition_label) {
         return FONT_LOADER_ERR_STATE;
     }
 
+#if CONFIG_METALIO_LINKUI
+    (void)partition_label;
+    extern const uint8_t start[] asm("_binary_linkui_font_bin_start");
+    extern const uint8_t end[] asm("_binary_linkui_font_bin_end");
+    const char* label = "app/ui";
+    const uint8_t* base = start;
+    const size_t bytes = end - start;
+    esp_partition_mmap_handle_t handle = 0;
+    memset(&s_ctx, 0, sizeof(s_ctx));
+#else
     const char* label =
         (partition_label != NULL && partition_label[0] != '\0') ? partition_label : FONTPACK_PARTITION_LABEL;
 
@@ -164,23 +174,25 @@ int font_loader_init_flash(const char* partition_label) {
     }
 
     const uint8_t* base = (const uint8_t*)mapped;
-    if (part->size < sizeof(fontpack_header_t)) {
-        esp_partition_munmap(handle);
+    const size_t bytes = part->size;
+#endif
+    if (bytes < sizeof(fontpack_header_t)) {
+        if (handle != 0) esp_partition_munmap(handle);
         s_ctx.last_err = FONT_LOADER_ERR_FORMAT;
         return FONT_LOADER_ERR_FORMAT;
     }
 
     fontpack_header_t hdr;
     memcpy(&hdr, base, sizeof(hdr)); /* 避免可能的未对齐问题 */
-    if (!header_ok(&hdr, part->size)) {
-        esp_partition_munmap(handle);
+    if (!header_ok(&hdr, bytes)) {
+        if (handle != 0) esp_partition_munmap(handle);
         s_ctx.last_err = FONT_LOADER_ERR_FORMAT;
         return FONT_LOADER_ERR_FORMAT;
     }
 
     s_ctx.backend = FONT_BACKEND_FLASH;
     s_ctx.mmap_ptr = base;
-    s_ctx.mmap_size = part->size;
+    s_ctx.mmap_size = bytes;
     s_ctx.mmap_handle = handle;
     s_ctx.total_items = hdr.total_items;
     s_ctx.index_offset = (uint32_t)hdr.index_offset;
@@ -188,9 +200,8 @@ int font_loader_init_flash(const char* partition_label) {
     s_ctx.last_err = FONT_LOADER_OK;
 
     ESP_LOGI(TAG,
-             "flash mmap '%s' ptr=%p size=%u items=%lu index@%lu data@%lu "
-             "(ESP32-S3 data window ~0x3C000000)",
-             label, (void*)base, (unsigned)part->size, (unsigned long)s_ctx.total_items,
+             "fontpack '%s' ptr=%p size=%u items=%lu index@%lu data@%lu",
+             label, (void*)base, (unsigned)bytes, (unsigned long)s_ctx.total_items,
              (unsigned long)s_ctx.index_offset, (unsigned long)s_ctx.data_offset);
     return FONT_LOADER_OK;
 }

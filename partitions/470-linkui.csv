@@ -1,0 +1,7 @@
+# LinkUI single-slot layout. Compatibility reference only. Never flash this table.
+# Name,   Type, SubType, Offset,   Size, Flags
+nvs,      data, nvs,     0x9000,   24K,
+otadata,  data, ota,     0xf000,    8K,
+ota_0,    app,  ota_0,   0x20000,   5M,
+assets,   data, spiffs,  0x520000,  7M,
+storage,  data, spiffs,  0xc20000,  3968K,

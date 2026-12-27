@@ -111,7 +111,28 @@ endif()
 
 # 随 app 一并烧录 fontpack 到 font_data（替换 epd_font24）
 set(FONTPACK_FILE "${XINGZHI_BOARD_FONT_FILE}")
-if(EXISTS "${FONTPACK_FILE}")
+if(CONFIG_METALIO_LINKUI)
+    if(NOT CONFIG_PARTITION_TABLE_FILENAME STREQUAL "partitions/470-linkui.csv"
+       OR NOT CONFIG_NVS_BDL_STACK OR CONFIG_ESP_COREDUMP_ENABLE
+       OR CONFIG_ESP_WIFI_NVS_ENABLED OR CONFIG_WIFI_RMT_NVS_ENABLED
+       OR CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE)
+        message(FATAL_ERROR "Unsafe LinkUI profile. Use a fresh 470-reader-linkui build directory.")
+    endif()
+    # A normal IDF flash would overwrite the stock bootloader and OTA selection.
+    add_custom_target(linkui_no_flash
+        COMMAND ${CMAKE_COMMAND} -E echo "LinkUI: disabled. Verify the app offline first."
+        COMMAND ${CMAKE_COMMAND} -E false)
+    foreach(t flash app-flash partition-table-flash partition_table-flash bootloader-flash otadata-flash erase-flash
+              encrypted-flash encrypted-app-flash erase-otadata)
+        if(TARGET ${t})
+            add_dependencies(${t} linkui_no_flash)
+        endif()
+    endforeach()
+    add_custom_target(linkui_offline ALL
+        COMMAND "${PYTHON}" "${PROJECT_SOURCE_DIR}/tools/firmware/linkui_offline.py" "${CMAKE_BINARY_DIR}"
+        DEPENDS gen_project_binary app_check_size partition_table_bin
+        VERBATIM)
+elseif(EXISTS "${FONTPACK_FILE}")
     esptool_py_flash_to_partition(flash font_data "${FONTPACK_FILE}")
     message(STATUS "font_data flash: ${FONTPACK_FILE}")
 else()

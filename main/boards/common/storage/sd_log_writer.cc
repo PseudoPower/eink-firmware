@@ -16,7 +16,9 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#if !CONFIG_METALIO_LINKUI
 #include <esp_core_dump.h>
+#endif
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_partition.h>
@@ -33,7 +35,9 @@ static char s_ring[kRingCap];
 static size_t s_head = 0, s_tail = 0, s_used = 0;
 static portMUX_TYPE s_ring_mux = portMUX_INITIALIZER_UNLOCKED;
 static std::mutex s_file_mu;
+#if !CONFIG_METALIO_LINKUI
 static bool s_crash_checked = false;
+#endif
 static bool s_crash_erase_pending = false;  // 当前 SD 副本已持久化，等待日志任务安全擦除 Flash
 static size_t s_write_pos = 0;
 static bool s_ready = false;  // all file operations/mount transitions share s_file_mu
@@ -163,6 +167,10 @@ static bool FlushLocked() {
 }
 
 // 调用方先持共享 Flash 门闩；只在 SDK 操作期间排空 I2C，不跨 SD I/O 持锁。
+#if CONFIG_METALIO_LINKUI
+static bool ExportCrash() { return false; }
+static void EraseExportedCrash() {}
+#else
 template <typename Operation>
 static esp_err_t WithCoredumpFlashOperation(Operation operation) {
     FlashAccessGuard guard;
@@ -287,6 +295,8 @@ static void EraseExportedCrash() {
     ESP_LOGI("SdLog", "crash flash erase=%d", int(erased));
     #endif
 }
+
+#endif
 
 static void Writer(void*) {
     for (;;) {

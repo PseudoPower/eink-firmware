@@ -17,7 +17,11 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <lvgl.h>
+#if !CONFIG_METALIO_LINKUI
 #include <mmap_generate_resources.h>
+#else
+#include "assets/linkui_fs.h"
+#endif
 #include <sys/stat.h>
 #include <zlib.h>
 #include <font_awesome.h>
@@ -89,7 +93,9 @@ static void ShowWallpaperLoading();
 static std::atomic<bool> s_restore_frontlight_after_commit{false};  // 退出待机：底层上墨后再开前光
 static SemaphoreHandle_t s_lvgl_mux = nullptr;
 
+#if !CONFIG_METALIO_LINKUI
 static mmap_assets_handle_t s_resources = nullptr;
+#endif
 static lv_display_t* s_disp = nullptr;
 static uint8_t* s_draw_buffer = nullptr;
 static size_t s_draw_buffer_bytes = 0;
@@ -479,12 +485,21 @@ static bool TryDecodeShutdownBuiltin(RasterImage& out) {
     }
     ESP_LOGW(TAG, "shutdown img: embedded %s decode fail", LangCode);
     raw.reset();
+#if !CONFIG_METALIO_LINKUI
     if (s_resources == nullptr) {
         ESP_LOGW(TAG, "shutdown img: built-in missing (no mmap)");
         return false;
     }
     const uint8_t* mem = mmap_assets_get_mem(s_resources, MMAP_RESOURCES_BG_SHUTDOWN_A2I1);
     const int sz = mmap_assets_get_size(s_resources, MMAP_RESOURCES_BG_SHUTDOWN_A2I1);
+#else
+    const uint8_t* mem = nullptr;
+    size_t length = 0;
+    if (!LinkuiLookup("bg_shutdown.a2i1", &mem, &length)) {
+        return false;
+    }
+    const int sz = static_cast<int>(length);
+#endif
     if (mem == nullptr || sz <= 0) {
         ESP_LOGW(TAG, "shutdown img: built-in missing mem=%p sz=%d", mem, sz);
         return false;
@@ -677,6 +692,7 @@ bool LvAdapterEpdiy::Init(bool cellular_hardware) {
     lv_indev_set_display(indev, s_disp);
     LvAdapterEpdiy_TouchBind();
 
+#if !CONFIG_METALIO_LINKUI
     const mmap_assets_config_t mmap_cfg = {
         .partition_label = "resources",
         .max_files = MMAP_RESOURCES_FILES,
@@ -700,6 +716,10 @@ bool LvAdapterEpdiy::Init(bool cellular_hardware) {
         ESP_LOGE(TAG, "esp_lv_fs_desc_init failed: %s", esp_err_to_name(err));
         return false;
     }
+#else
+    LinkuiRegisterIcons();
+    esp_err_t err;
+#endif
 
     esp_lv_decoder_handle_t decoder = nullptr;
     err = esp_lv_decoder_init(&decoder);
@@ -864,6 +884,7 @@ bool LvAdapterEpdiy::TryGetResource(const char* name, const uint8_t** mem, size_
     }
     *mem = nullptr;
     *size = 0;
+#if !CONFIG_METALIO_LINKUI
     if (s_resources == nullptr) {
         return false;
     }
@@ -883,6 +904,9 @@ bool LvAdapterEpdiy::TryGetResource(const char* name, const uint8_t** mem, size_
         return true;
     }
     return false;
+#else
+    return LinkuiLookup(name, mem, size);
+#endif
 }
 
 void LvAdapterEpdiy::SetStatus(const char* status) {

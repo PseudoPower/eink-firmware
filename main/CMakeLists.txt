@@ -249,8 +249,13 @@ else()
     if(NOT CMAKE_BUILD_EARLY_EXPANSION)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_touch_board_config}")
     endif()
-    if(_touch_upgrade_define MATCHES "^#define BOARD_TOUCH_UPGRADE_ON_BOOT 1([ \t]|$)")
+    # Keep the updater and its supplier image out of 470-reader together.
+    if(NOT CONFIG_METALIO_READER AND _touch_upgrade_define MATCHES "^#define BOARD_TOUCH_UPGRADE_ON_BOOT 1([ \t]|$)")
         list(APPEND BOARD_EMBED_FILES boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin)
+        if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+            set_property(SOURCE boards/common/input/touch/ft6336u/touch_firmware.cc
+                         APPEND PROPERTY COMPILE_DEFINITIONS FT6336U_UPGRADE_EMBEDDED=1)
+        endif()
     endif()
     set(BOARD_REQUIRES
         esp_driver_cam
@@ -536,6 +541,11 @@ else()
     list(PREPEND BOARD_EMBED_FILES "${PROJECT_DIR}/main/assets/factory-test/factory_test_audio.ogg")
 endif()
 
+if(CONFIG_METALIO_LINKUI)
+    list(REMOVE_ITEM FIRMWARE_SRCS sysmgmt/update/firmware_update.cc infra/ota/firmware_image.cc)
+    list(APPEND FIRMWARE_SRCS sysmgmt/update/linkui_update.cc boards/common/storage/linkui_storage.cc)
+endif()
+
 idf_component_register(
     SRCS ${FIRMWARE_SRCS} boards/common/bluetooth/ble_page_turner_profiles.cc
     EMBED_FILES ${BOARD_EMBED_FILES}
@@ -652,6 +662,12 @@ if(CONFIG_DISPLAY_BACKEND_EPDIY OR CONFIG_DISPLAY_BACKEND_SSD1677)
         "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/storage/nvs_access.cc")
     target_link_options(${COMPONENT_LIB} INTERFACE
         "-Wl,--wrap=lv_async_call" "-Wl,--wrap=lv_async_call_cancel")
+    if(CONFIG_METALIO_LINKUI)
+        foreach(fn esp_flash_write esp_flash_write_encrypted esp_flash_erase_region esp_flash_erase_chip
+                   sdmmc_write_sectors sdmmc_erase_sectors)
+            target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${fn}")
+        endforeach()
+    endif()
     # Admit NVS before its SDK lock: Flash -> I2C -> NVS, including read-only access.
     foreach(_nvs_fn nvs_open nvs_open_from_partition nvs_close nvs_commit
         nvs_set_i8 nvs_set_u8 nvs_set_i16 nvs_set_u16 nvs_set_i32 nvs_set_u32 nvs_set_i64 nvs_set_u64

@@ -55,12 +55,19 @@ EPD_NVS_WRAP(esp_err_t, nvs_entry_next, (nvs_iterator_t * iterator), (iterator))
 EPD_NVS_WRAP(esp_err_t, nvs_entry_info, (nvs_iterator_t iterator, nvs_entry_info_t* info), (iterator, info))
 EPD_NVS_WRAP(void, nvs_release_iterator, (nvs_iterator_t iterator), (iterator))
 
-EPD_NVS_WRAP(esp_err_t, nvs_flash_init, (void), ())
-EPD_NVS_WRAP(esp_err_t, nvs_flash_init_partition, (const char* part), (part))
-EPD_NVS_WRAP(esp_err_t, nvs_flash_init_partition_ptr, (const esp_partition_t* part), (part))
 #if CONFIG_NVS_BDL_STACK
 EPD_NVS_WRAP(esp_err_t, nvs_flash_init_partition_bdl, (const char* part, esp_blockdev_handle_t bdl), (part, bdl))
 #endif
+
+#if CONFIG_METALIO_LINKUI
+// Only the RAM block device above may initialize NVS. No flash fallback on failure.
+#undef EPD_NVS_WRAP
+#define EPD_NVS_WRAP(result, name, params, args) \
+    extern "C" result __wrap_##name params { return ESP_ERR_NOT_SUPPORTED; }
+#endif
+EPD_NVS_WRAP(esp_err_t, nvs_flash_init, (void), ())
+EPD_NVS_WRAP(esp_err_t, nvs_flash_init_partition, (const char* part), (part))
+EPD_NVS_WRAP(esp_err_t, nvs_flash_init_partition_ptr, (const esp_partition_t* part), (part))
 EPD_NVS_WRAP(esp_err_t, nvs_flash_deinit, (void), ())
 EPD_NVS_WRAP(esp_err_t, nvs_flash_deinit_partition, (const char* part), (part))
 EPD_NVS_WRAP(esp_err_t, nvs_flash_erase, (void), ())

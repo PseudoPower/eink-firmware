@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <esp_log.h>
+#include <sdkconfig.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,7 +99,11 @@ static inline size_t SdUtf8PrefixLength(const char* text, size_t max_bytes) {
 
 /** 产品数据根目录 */
 #ifndef SD_APP_ROOT
+#if CONFIG_METALIO_LINKUI
+#define SD_APP_ROOT SD_MOUNT_POINT "/metalio/linkui-reader"
+#else
 #define SD_APP_ROOT SD_MOUNT_POINT "/metalio/e-ink"
+#endif
 #endif
 
 #define SD_VENDOR_ROOT SD_MOUNT_POINT "/metalio"                        // 产品目录父级

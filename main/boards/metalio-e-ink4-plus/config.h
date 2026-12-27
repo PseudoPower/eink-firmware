@@ -18,9 +18,16 @@
 #define DISPLAY_TOUCH_OFFSET_Y 0  // 内缩后的触点 Y 偏移，负值向上
 #define EPD_TPS_WAKEUP_DELAY_US 4000  // WAKEUP 到 I2C 访问的等待时间，单位 us；TPS65185 要求至少 1800us
 #define EPD_SY_ENABLE_DELAY_MS 4 // SY7636A EN 拉高后等待，与 TPS 唤醒等待一致，满足至少 2.5ms 的芯片要求
+#if !CONFIG_METALIO_LINKUI
 #define EPD_VCOM_MV 1200
 #define EPD_VCOM_MIN_MV 1000  // 屏幕校准电压绝对值下限，毫伏
 #define EPD_VCOM_MAX_MV 3000  // 屏幕校准电压绝对值上限，毫伏
+#else
+// LinkUI 3dd88c0b, initial magnitude in mV. Not an individual panel measurement.
+#define EPD_VCOM_MV 1290
+#define EPD_VCOM_MIN_MV 1000
+#define EPD_VCOM_MAX_MV 1800
+#endif
 #define EPD_PIN_D0 GPIO_NUM_8
 #define EPD_PIN_D1 GPIO_NUM_9
 #define EPD_PIN_D2 GPIO_NUM_10
@@ -143,10 +150,18 @@
 #define BOARD_REFRESH_PROFILE_DEFAULT 1                    // 默认均衡档，保持持久化枚举值
 #define BOARD_DISPLAY_FULL_REFRESH_OPTIONS {10, 15, 20}     // 可选周期全刷局刷次数
 #define BOARD_DISPLAY_PARTIALS_PER_FULL 15                 // 连续局刷达到此次数后允许周期全刷
+#if !CONFIG_METALIO_LINKUI
 #define BOARD_HAS_VCOM 1                                   // 支持读取和校准面板VCOM
+#else
+#define BOARD_HAS_VCOM 0  // No calibration UART or manual VCOM controls
+#endif
 #define BOARD_UI_FONT_SIZE 30                              // 本机系统界面字号
 #define BOARD_UI_LARGE_FONT_SIZE 30                        // 大号内容及数值字号
+#if !CONFIG_METALIO_LINKUI
 #define BOARD_UI_EMPHASIS_NATIVE_BPP 4                     // 强调字体资源精度，0 表示直接合成加粗
+#else
+#define BOARD_UI_EMPHASIS_NATIVE_BPP 0
+#endif
 #define BOARD_UI_EMPHASIS_EXPAND_PX 1                      // 无匹配强调资源时横向加粗宽度，0 关闭，支持 1、2px
 #define BOARD_UI_CAPTION_FONT_SIZE 25                      // 辅助说明及紧凑区域字号
 #define BOARD_THEME_DARK_DEFAULT 0                    // 默认深色模式开关
@@ -178,7 +193,11 @@
 #define BOARD_READER_TOC_ROWS 9                       // 目录每页目标行数，含存在时的正文入口；空间不足时减少
 
 // 电池与充电
+#if !CONFIG_METALIO_LINKUI
 #define BOARD_BATTERY_USE_CHIP_SOC 1           // 允许使用芯片 SOC，关闭时使用电压换算
+#else
+#define BOARD_BATTERY_USE_CHIP_SOC 0
+#endif
 #define BOARD_BATTERY_DESIGN_CAPACITY_MAH 2000 // 电池标称容量，mAh
 #define BOARD_BATTERY_FULL_MV 4300              // 满电确认电压
 #define BOARD_BATTERY_FULL_EXIT_MV 4280         // 退出满电显示的电压，毫伏；须低于满电确认电压

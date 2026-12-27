@@ -38,6 +38,14 @@ config METALIO_READER
         Use the 470-reader profile to build the Wi-Fi only, silent reader.
         This profile also disables the ESP-IDF Bluetooth stack.
 
+config METALIO_LINKUI
+    bool "Experimental 470 reader for LinkUI single-slot devices"
+    depends on METALIO_READER
+    default n
+    help
+        Keep the original bootloader and all data partitions. Use RAM-backed
+        NVS and application-embedded UI resources. No in-place updates.
+
 # 兼容已有代码使用的国际版板型符号，不再作为独立硬件选项。
 config BOARD_TYPE_METALIO_E_INK4_PLUS_GLOBAL
     bool

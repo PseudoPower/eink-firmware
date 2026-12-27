@@ -20,6 +20,25 @@
 
 #define TAG "SdCardManager"
 
+#if CONFIG_METALIO_LINKUI
+// FAT writes and TRIM stay disabled until the mounted card explicitly opts in.
+// Always use a separate test card. Never enable the raw USB mass storage path.
+#include <atomic>
+#include <sdmmc_cmd.h>
+static std::atomic<sdmmc_card_t*> s_test_card{nullptr};
+
+extern "C" esp_err_t __real_sdmmc_write_sectors(sdmmc_card_t*, const void*, size_t, size_t);
+extern "C" esp_err_t __real_sdmmc_erase_sectors(sdmmc_card_t*, size_t, size_t, sdmmc_erase_arg_t);
+extern "C" esp_err_t __wrap_sdmmc_write_sectors(sdmmc_card_t* card, const void* src, size_t start, size_t n) {
+    return card && card == s_test_card.load() ? __real_sdmmc_write_sectors(card, src, start, n)
+                                              : ESP_ERR_NOT_SUPPORTED;
+}
+extern "C" esp_err_t __wrap_sdmmc_erase_sectors(sdmmc_card_t* card, size_t start, size_t n, sdmmc_erase_arg_t arg) {
+    return card && card == s_test_card.load() ? __real_sdmmc_erase_sectors(card, start, n, arg)
+                                              : ESP_ERR_NOT_SUPPORTED;
+}
+#endif
+
 static constexpr uint32_t kSdInitFallbackKhz = 100;  // 探测时钟失败后的识别频率
 
 static void ReportMountFailure(esp_err_t error) {
@@ -212,10 +231,25 @@ bool SdCardManager::Mount() {
         return false;
     }
 
+#if CONFIG_METALIO_LINKUI
+    struct stat marker{};
+    struct stat stock{};
+    const bool opted_in = stat(SD_MOUNT_POINT "/.linkui-test", &marker) == 0 &&
+                          S_ISREG(marker.st_mode) && marker.st_size == 0 &&
+                          stat(SD_MOUNT_POINT "/metalio/e-ink", &stock) != 0 && errno == ENOENT;
+    if (!opted_in) {
+        ESP_LOGW(TAG, "SD ignored: dedicated test card required");
+        ESP_ERROR_CHECK(esp_vfs_fat_sdcard_unmount(kMountPoint, mounted_card));
+        ReleaseDmaBuffer();
+        return false;
+    }
+    s_test_card.store(mounted_card);
+#endif
     card_ = mounted_card;
     raw_owned_ = false;
     mounted_ = true;
     sdmmc_card_print_info(stdout, card_);
+#if !CONFIG_METALIO_LINKUI
     static bool prepared = false;
     if (!prepared) {
         SdDataPrepare();
@@ -223,6 +257,11 @@ bool SdCardManager::Mount() {
     } else if (!SdEnsureAppLayout()) {
         ESP_LOGW(TAG, "app layout incomplete");
     }
+#else
+    if (!SdEnsureAppLayout()) {
+        ESP_LOGW(TAG, "test card layout incomplete");
+    }
+#endif
     SdLogWriter_OnSdMounted();
     ESP_LOGI(TAG, "SD mounted init_khz=%lu", static_cast<unsigned long>(init_freq_khz_));
     return true;
@@ -244,6 +283,9 @@ bool SdCardManager::Unmount() {
         ESP_LOGW(TAG, "sdcard_unmount: %s", esp_err_to_name(err));
         return false;
     }
+#if CONFIG_METALIO_LINKUI
+    s_test_card.store(nullptr);
+#endif
     card_ = nullptr;
     mounted_ = false;
     raw_owned_ = false;
@@ -252,6 +294,9 @@ bool SdCardManager::Unmount() {
 }
 
 sdmmc_card_t* SdCardManager::InitRawCardForMsc() {
+#if CONFIG_METALIO_LINKUI
+    return nullptr;
+#endif
     SdAccessTransition transition;
     if (!transition) {
         return nullptr;

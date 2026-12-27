@@ -81,6 +81,11 @@ def verify(profile, pt):
     info = image_info(app)
     require(hashlib.sha256(elf.read_bytes()).hexdigest() in info, f"{profile} ELF and binary mismatch")
     symbols = subprocess.check_output(["riscv32-esp-elf-nm", "-C", "--defined-only", str(elf)], text=True)
+    if reader:
+        touch = ROOT / "main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin"
+        require("_binary_ft6336u_" not in symbols and "Ft6336uUpgradeRun" not in symbols,
+                "470-reader still links the touch controller updater")
+        require(touch.read_bytes() not in app.read_bytes(), "470-reader still embeds the touch firmware")
     for name in READER_ONLY:
         require((name in symbols) == reader, f"{profile} unexpected symbol state for {name}")
     for name in SHARED + STOCK_ONLY:

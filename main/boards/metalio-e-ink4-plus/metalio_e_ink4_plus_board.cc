@@ -45,10 +45,12 @@ static void SubscribeAccelIrq() {
     epd_board_adapter_gpio2_irq_subscribe(xTaskGetCurrentTaskHandle());
 }
 
+#if !CONFIG_METALIO_LINKUI
 // 档位不变时仍打开备用电压，供校准记录缺失后使用。
 static bool EnableSavedBlackDepth() {
     return EpdSetBlackDepth(EpdGetBlackDepth());
 }
+#endif
 
 static FrontlightCct NormalizeFrontlightCct(int value) {
     if (value < static_cast<int>(FrontlightCct::kWarm) || value > static_cast<int>(FrontlightCct::kOff)) {
@@ -110,7 +112,9 @@ public:
         } else {
             ESP_LOGW(TAG, "vibration unavailable: IO expander missing");
         }
+#if !CONFIG_METALIO_LINKUI
         WifiConfigStorage_Init();
+#endif
         ExpanderButtonInput_Init();
 
         SystemMonitor_Start();
@@ -126,6 +130,9 @@ public:
             Frontlight::GetInstance().SetOutputDeferred(false);
             ESP_LOGI(TAG, "frontlight startup output released after audio UART initialization");
         });
+#elif CONFIG_METALIO_LINKUI
+        epd_board_adapter_pa_set(false);
+        fl.SetOutputDeferred(false);
 #else
         // UART1 also stores panel VCOM. Keep the calibration channel without
         // starting the audio mode worker, even on machines with an old pairing.
@@ -138,7 +145,9 @@ public:
         }
         fl.SetOutputDeferred(false);
 #endif
+#if !CONFIG_METALIO_LINKUI
         PanelVcomInit({EpdSetVcomMv, EpdGetVcomMv, UiNotifyPanelVcom, EnableSavedBlackDepth});
+#endif
         ESP_LOGI(TAG, "board ready display=%s sd=%s", display_ ? "ok" : "FAIL",
                  SdmmcStorage_Ok() ? "ok" : "FAIL");
     }

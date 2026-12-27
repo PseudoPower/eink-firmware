@@ -129,6 +129,9 @@ static int SdWriteTextIfAbsent(const char* path, const char* body, size_t body_l
  * @return 1 两份都已就绪（或本轮写成功），0 目录不可用或任一份写失败
  */
 int SdEnsureUploadReadme(void) {
+#if CONFIG_METALIO_LINKUI
+    return 1;  // Never clean up legacy root files.
+#endif
     static const char* kTag = "sd_paths";
     if (!SdEnsureDir(SD_MOUNT_POINT "/metalio") || !SdEnsureDir(SD_APP_ROOT)) {
         ESP_LOGW(kTag, "ensure %s for upload readme failed errno=%d", SD_APP_ROOT, errno);

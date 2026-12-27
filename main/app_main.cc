@@ -4,7 +4,11 @@
  */
 #include <esp_event.h>
 #include <esp_log.h>
+#if !CONFIG_METALIO_LINKUI
 #include <nvs_flash.h>
+#else
+#include "boards/common/storage/linkui_storage.h"
+#endif
 #include "business/conversation/activation_polling.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/sd_access.h"
@@ -26,12 +30,16 @@ extern "C" void app_main(void) {
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+#if !CONFIG_METALIO_LINKUI
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+#else
+    ESP_ERROR_CHECK(LinkuiInitStorage());
+#endif
 
     ESP_LOGI(TAG, "Board bring-up");
     if (!Application::GetInstance().Start()) {

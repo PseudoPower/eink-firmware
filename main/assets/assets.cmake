@@ -60,19 +60,23 @@ target_sources(${COMPONENT_LIB} PRIVATE "${_reading_pixels}")
 
 set(_resource_include_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
-spiffs_create_partition_assets(
-    resources
-    "${BOARD_ASSET_DIR}"
-    IMPORT_INC_PATH "${_resource_include_dir}"
-    FLASH_IN_PROJECT
-    MMAP_FILE_SUPPORT_FORMAT ".jpg,.png,.eaf,.a2i1"
-    MMAP_SUPPORT_SJPG
-    MMAP_SUPPORT_SPNG
-    MMAP_SPLIT_HEIGHT 16
-    DEPENDS "${BOARD_ASSET_DIR}"
-)
-# 资源打包会同时生成索引头，须先完成再编译引用它的源码。
-add_dependencies(${COMPONENT_LIB} assets_resources_bin)
+if(CONFIG_METALIO_LINKUI)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/assets/linkui.cmake")
+else()
+    spiffs_create_partition_assets(
+        resources
+        "${BOARD_ASSET_DIR}"
+        IMPORT_INC_PATH "${_resource_include_dir}"
+        FLASH_IN_PROJECT
+        MMAP_FILE_SUPPORT_FORMAT ".jpg,.png,.eaf,.a2i1"
+        MMAP_SUPPORT_SJPG
+        MMAP_SUPPORT_SPNG
+        MMAP_SPLIT_HEIGHT 16
+        DEPENDS "${BOARD_ASSET_DIR}"
+    )
+    # 资源打包会同时生成索引头，须先完成再编译引用它的源码。
+    add_dependencies(${COMPONENT_LIB} assets_resources_bin)
+endif()
 
 # 设备页面压缩并嵌入 Flash。
 set(LANG_LITERALS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/lang_literals.h")

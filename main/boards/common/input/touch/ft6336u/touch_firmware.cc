@@ -6,11 +6,13 @@
 #include "boards/common/bus/i2c/shared_i2c_bus.h"
 #include "boards/common/display/epdiy/panel/epd_board_adapter.h"
 #include "config.h"
+#if defined(FT6336U_UPGRADE_EMBEDDED)
 #include "ft6336u_upgrade_protocol.h"
+#endif
 
 static constexpr const char* TAG = "touch_upgrade";
 
-#if BOARD_TOUCH_UPGRADE_ON_BOOT
+#if defined(FT6336U_UPGRADE_EMBEDDED)
 extern const uint8_t firmware_start[] asm("_binary_ft6336u_v04_app_bin_start");
 extern const uint8_t firmware_end[] asm("_binary_ft6336u_v04_app_bin_end");
 #endif
@@ -18,9 +20,15 @@ extern const uint8_t firmware_end[] asm("_binary_ft6336u_v04_app_bin_end");
 struct TouchFirmwareTransport {
     uint8_t reported_ids = 0;
 
+    #if defined(FT6336U_UPGRADE_EMBEDDED)
     bool Write(const uint8_t* bytes, size_t size) {
         return shared_i2c_bus_transmit_locked(I2C_NUM_1, TOUCH_I2C_ADDR, bytes, size, 500) == ESP_OK;
     }
+
+    void Delay(int ms) {
+        vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(ms)));
+    }
+    #endif
 
     bool Read(const uint8_t* command, size_t command_size, uint8_t* output, size_t size) {
         const esp_err_t err =
@@ -37,14 +45,10 @@ struct TouchFirmwareTransport {
         }
         return err == ESP_OK;
     }
-
-    void Delay(int ms) {
-        vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(ms)));
-    }
 };
 
 static bool CheckController(TouchFirmwareTransport& io, bool upgrade) {
-    #if BOARD_TOUCH_UPGRADE_ON_BOOT
+    #if defined(FT6336U_UPGRADE_EMBEDDED)
     if (upgrade) {
         int attempts = 0;
         const auto result = Ft6336uUpgradeRun(io, firmware_start, firmware_end - firmware_start, &attempts);

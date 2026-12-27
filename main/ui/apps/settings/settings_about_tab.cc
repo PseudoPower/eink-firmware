@@ -129,7 +129,7 @@ static void PostCheckResult(uint32_t gen, FirmwareCheckResult result) {
     }
 }
 
-static void OnFirmwareRowClicked(lv_event_t* e) {
+[[maybe_unused]] static void OnFirmwareRowClicked(lv_event_t* e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) {
         return;
     }
@@ -420,7 +420,11 @@ void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t open_binding) {
     const auto* app = esp_app_get_description();
     char version[48];
     std::snprintf(version, sizeof(version), LangString_SETTINGS_ABOUT_FW_VER_FMT, app->version);
+#if !CONFIG_METALIO_LINKUI
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_FW, version, OnFirmwareRowClicked);
+#else
+    SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_FW, version, nullptr);
+#endif
     BuildHardwareInfo(page, app);
 }
 

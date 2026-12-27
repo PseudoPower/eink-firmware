@@ -513,6 +513,7 @@ static void Transition(EpdiyHighlevelState* hl, int direction, EpdEffect selecte
 }
 
 static int SelectedVcomMv() {
+#if !CONFIG_METALIO_LINKUI
     const int calibrated = requested_vcom.load();
     if (calibrated) {
         return calibrated;
@@ -520,6 +521,7 @@ static int SelectedVcomMv() {
     if (black_depth_fallback.load()) {
         return -kBlackDepthMv[black_depth.load()];
     }
+#endif
     return -EPD_VCOM_MV;
 }
 
@@ -1114,6 +1116,9 @@ EpdBlackDepth EpdGetBlackDepth() {
 }
 
 bool EpdSetBlackDepth(EpdBlackDepth depth) {
+#if CONFIG_METALIO_LINKUI
+    return false;
+#endif
     const int value = static_cast<int>(depth);
     if (value < 0 || value > 2 || requested_vcom.load() != 0) {
         return false;
@@ -1133,6 +1138,9 @@ int EpdGetVcomMv() {
 }
 
 bool EpdSetVcomMv(int vcom_mv) {
+#if CONFIG_METALIO_LINKUI
+    return false;
+#endif
     if (!worker || vcom_mv > -EPD_VCOM_MIN_MV || vcom_mv < -EPD_VCOM_MAX_MV || vcom_mv % 10) {
         return false;
     }

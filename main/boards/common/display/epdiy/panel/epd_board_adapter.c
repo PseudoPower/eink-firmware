@@ -58,7 +58,12 @@
 
 // 控制口输出包含屏幕电源、马达、功放及音频选路，其他位保留为输入。
 #define CFG_P0_PMIC_OUT_MASK (CFG_PIN_VCOM_CTRL | CFG_PIN_PWRUP | CFG_PIN_WAKEUP)
+#if !CONFIG_METALIO_LINKUI
 #define CFG_P0_OUTPUT_MASK (CFG_P0_PMIC_OUT_MASK | CFG_PIN_MOTOR | CFG_PIN_PA_EN | CFG_PIN_CAM_SCR | CFG_PIN_AUDIO_SEL)
+#else
+// Keep P0.6 as input, matching the LinkUI expander direction.
+#define CFG_P0_OUTPUT_MASK (CFG_P0_PMIC_OUT_MASK | CFG_PIN_MOTOR | CFG_PIN_PA_EN | CFG_PIN_CAM_SCR)
+#endif
 #define CFG_P0_INPUT_MASK ((uint8_t)(~CFG_P0_OUTPUT_MASK))
 
 /* Port1：TP_RST/P14/关机脉冲为输出；P16=RTC_INT 等为输入 */
@@ -1208,7 +1213,11 @@ static float epd_board_ambient_temperature(void) {
 }
 
 static void set_vcom(int value) {
+#if !CONFIG_METALIO_LINKUI
     vcom = value;
+#else
+    (void)value;  // Fixed before first panel power-on.
+#endif
 }
 
 const EpdBoardDefinition epd_board_adapter = {

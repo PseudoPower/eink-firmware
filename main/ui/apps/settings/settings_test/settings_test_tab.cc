@@ -45,7 +45,7 @@ static void RestoreDefaults(unsigned generation) {
     }
 }
 
-static void OnFactoryResetClicked(lv_event_t* event) {
+[[maybe_unused]] static void OnFactoryResetClicked(lv_event_t* event) {
     if (s_resetting) {
         return;
     }
@@ -106,5 +106,7 @@ void SettingsTestTab_Build(lv_obj_t* page) {
             ESP_LOGE(TAG, "test page reboot request failed");
         }
     });
+#if !CONFIG_METALIO_LINKUI
     SettingsCreateListRow(actions, LangString_SETTINGS_FACTORY_RESET, "", OnFactoryResetClicked);
+#endif
 }

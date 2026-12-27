@@ -22,7 +22,7 @@ def board_target(defaults):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("board", help="470-reader, 470, 397, 397-lite, or a board directory name; append -global for Global")
+    parser.add_argument("board", help="470-reader-linkui, 470-reader, 470, 397, 397-lite, or a board directory name; append -global for Global")
     parser.add_argument("action", choices=["build", "reconfigure", "menuconfig"], nargs="?", default="build")
     parser.add_argument("--build-dir", type=Path)
     args = parser.parse_args()
@@ -30,7 +30,8 @@ def main():
     if not idf or not (Path(idf) / "tools/idf.py").is_file():
         parser.error("Activate ESP-IDF 6.1 before running this command")
     international = args.board.endswith("-global")
-    reader = args.board == "470-reader"
+    linkui = args.board == "470-reader-linkui"
+    reader = linkui or args.board == "470-reader"
     name = "470" if reader else (args.board[:-7] if international else args.board)
     directory = ALIASES.get(name, name)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", directory):
@@ -67,6 +68,19 @@ def main():
         selected_text += "CONFIG_METALIO_READER=y\n# CONFIG_BT_ENABLED is not set\n"
     else:
         selected_text += "# CONFIG_METALIO_READER is not set\n"
+    if linkui:
+        selected_text += (
+            "CONFIG_METALIO_LINKUI=y\n"
+            'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/470-linkui.csv"\n'
+            "CONFIG_NVS_BDL_STACK=y\n"
+            "# CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE is not set\n"
+            "# CONFIG_ESP_WIFI_NVS_ENABLED is not set\n"
+            "# CONFIG_WIFI_RMT_NVS_ENABLED is not set\n"
+            "# CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH is not set\n"
+            "CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y\n"
+        )
+    else:
+        selected_text += "# CONFIG_METALIO_LINKUI is not set\n"
     if not selected_defaults.exists() or selected_defaults.read_text(encoding="utf-8") != selected_text:
         selected_defaults.write_text(selected_text, encoding="utf-8")
     defaults.append(selected_defaults)
@@ -75,11 +89,25 @@ def main():
                "-D", "METALIO_WEREAD=" + ("ON" if reader else "OFF"),
                "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
                "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults), args.action]
-    result = subprocess.call(command, cwd=ROOT)
-    if result == 0 and args.action == "build" and args.board in ("470", "470-reader"):
+    if linkui and args.action == "build":
+        # IDF's standard success footer recommends overwriting the bootloader,
+        # partition table and OTA data. Do not offer it for single-slot devices.
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as proc:
+            for line in proc.stdout:
+                if "build complete. To flash, run:" in line:
+                    break
+                print(line, end="", flush=True)
+            proc.communicate()
+            result = proc.returncode
+        if not result:
+            print("LinkUI offline build complete. Run tools/firmware/verify_linkui.py before any device work.")
+    else:
+        result = subprocess.call(command, cwd=ROOT)
+    if result == 0 and args.action == "build" and args.board in ("470", "470-reader", "470-reader-linkui"):
         # menuconfig and previously cached sdkconfig can override defaults.
         active = set(config.read_text(encoding="utf-8").splitlines())
-        if (("CONFIG_METALIO_READER=y" in active) != reader or
+        if (("CONFIG_METALIO_LINKUI=y" in active) != linkui or
+                ("CONFIG_METALIO_READER=y" in active) != reader or
                 ("CONFIG_BT_ENABLED=y" in active) == reader or "CONFIG_PRODUCT_DOMESTIC=y" not in active):
             parser.error("Unexpected 470 firmware configuration. Check sdkconfig or use a fresh --build-dir.")
     return result
