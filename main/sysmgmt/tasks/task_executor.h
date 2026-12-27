@@ -1,4 +1,5 @@
 #pragma once
+#include "sdkconfig.h"
 #include <cstdint>
 #include <functional>
 
@@ -11,6 +12,10 @@ enum class TaskDomain : uint8_t {
     NetworkIo, // 较长的网络作业，使用PSRAM栈，不阻塞联网控制
     Image,    // 本地解码与图片保存，使用PSRAM栈，与联网控制及存储提交独立
     Transfer, // 文件传输及提交，内部RAM栈；不占用配置保存或联网控制通道
+#if CONFIG_METALIO_READER
+    WeRead,  // 独占客户端和会话；内部栈允许在 HTTP 续期时同步访问 NVS
+#endif
+    Count,
 };
 
 class TaskExecutor {

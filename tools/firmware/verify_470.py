@@ -20,6 +20,11 @@ STOCK_ONLY = (
     "AudioRuntime::", "AudioService::", "AppAudio", "AppRecord", "Audiobook",
     "opus_encode", "opus_decode", "mp3dec_", "_binary_factory_test_audio_ogg",
 )
+READER_ONLY = (
+    "WeReadScreen::Create()", "wr_hal_esp32_create", "wr_auth_start_qr", "wr_auth_poll_qr",
+    "wr_auth_login", "wr_auth_refresh", "wr_shelf_sync_ids", "wr_shelf_fetch_books",
+    "wr_book_get_chapters", "wr_book_cover", "wr_image_read",
+)
 SHARED = (
     "esp_wifi_init", "esp_ota_begin", "EpubDocument::", "SdAccessTransaction::",
     "Frontlight::ApplyOutput", "PanelCalibrationStorageOnUartData",
@@ -76,6 +81,8 @@ def verify(profile, pt):
     info = image_info(app)
     require(hashlib.sha256(elf.read_bytes()).hexdigest() in info, f"{profile} ELF and binary mismatch")
     symbols = subprocess.check_output(["riscv32-esp-elf-nm", "-C", "--defined-only", str(elf)], text=True)
+    for name in READER_ONLY:
+        require((name in symbols) == reader, f"{profile} unexpected symbol state for {name}")
     for name in SHARED + STOCK_ONLY:
         require((name in symbols) == (not reader or name in SHARED), f"{profile} unexpected symbol state for {name}")
 

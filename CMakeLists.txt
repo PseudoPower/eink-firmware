@@ -16,6 +16,14 @@ if(NOT IDF_TARGET AND NOT DEFINED ENV{IDF_TARGET} AND NOT EXISTS "${_board_sdkco
    AND NOT SDKCONFIG_DEFAULTS AND NOT DEFINED ENV{SDKCONFIG_DEFAULTS})
     set(SDKCONFIG_DEFAULTS "${_boards_dir}/metalio-e-ink4-plus/sdkconfig.defaults")
 endif()
+# Component discovery precedes Kconfig. Only the reader build requires the submodule.
+if(METALIO_WEREAD)
+    set(_weread_dir "${CMAKE_CURRENT_LIST_DIR}/external/libweread/libweread")
+    if(NOT EXISTS "${_weread_dir}/idf_component.yml")
+        message(FATAL_ERROR "Initialize external/libweread with git submodule update --init")
+    endif()
+    list(APPEND EXTRA_COMPONENT_DIRS "${_weread_dir}")
+endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
 set(_profile_defaults)
@@ -72,6 +80,11 @@ execute_process(COMMAND "${PYTHON}" "${_board_sync}" record
 
 # 各板共用 main、FreeType、LVGL 与 PNG 的跨文件优化，其他库保持原编译策略。
 idf_component_get_property(_main_lib main COMPONENT_LIB)
+if(METALIO_WEREAD AND CONFIG_METALIO_READER)
+    target_link_libraries(${_main_lib} PRIVATE idf::libweread)
+elseif(METALIO_WEREAD OR CONFIG_METALIO_READER)
+    message(FATAL_ERROR "Use tools/firmware/build_board.py with a matching 470 or 470-reader profile")
+endif()
 set_property(TARGET ${_main_lib} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 set_property(TARGET freetype PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 idf_component_get_property(_lvgl_lto_lib lvgl__lvgl COMPONENT_LIB)

@@ -718,6 +718,9 @@ static bool ClearPrivateNvs() {
         #if CONFIG_BOARD_TYPE_METALIO_E_INK_4
         "bq27220", // 固定型号没有触发重新配置的型号字段。
         #endif
+        #if CONFIG_METALIO_READER
+        "weread",
+        #endif
         "nimble_bond", "weather", "telephony", "workbuddy",
         "websocket", "mqtt", "yx_websocket", "yx_mqtt", "factory_test"}) {
         s_failure_stage = ns;
@@ -1158,7 +1161,11 @@ static bool SyncFile(bool reading) {
 
 static bool ClearPrivateFiles() {
     // 不递归删除 telephony，保留用户上传的铃声。
-    for (const char* path : {SD_PATH_SMS, SD_PATH_CHAT_LOG, SD_PATH_A2UI_CACHE}) {
+    for (const char* path : {
+#if CONFIG_METALIO_READER
+            SD_PATH_WEREAD,
+#endif
+            SD_PATH_SMS, SD_PATH_CHAT_LOG, SD_PATH_A2UI_CACHE}) {
         struct stat info{};
         if (stat(path, &info) != 0) {
             if (errno == ENOENT) {

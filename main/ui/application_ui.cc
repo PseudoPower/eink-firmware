@@ -32,6 +32,9 @@
 #include "ui/apps/book/book_nav.h"
 #include "ui/apps/book/reader/book_reader_body.h"
 #include "ui/apps/book/book_screen.h"
+#if CONFIG_METALIO_READER
+#include "ui/apps/weread/weread_screen.h"
+#endif
 #include "ui/apps/settings/network/network_screen.h"
 #include "ui/apps/standby/standby_screen.h"
 #include "ui/apps/checklist/checklist_screen.h"
@@ -60,7 +63,13 @@ struct UiApplicationEntry {
 #if !CONFIG_PRODUCT_GLOBAL && !CONFIG_METALIO_READER
 static const char* kWorkBuddyName = "workbuddy";
 #endif
+#if CONFIG_METALIO_READER
+static const char* const kWeReadName = "微信读书";
+#endif
 static const UiApplicationEntry kApplications[] = {
+#if CONFIG_METALIO_READER
+    {UiAppId::WeRead, "A:ic_px_book.spng", &kWeReadName, WeReadScreen::Create},
+#endif
     {UiAppId::Checklist, "A:ic_app_home_task.spng", &LangString_HOME_APP_TASK, ChecklistScreen::Create},
 #if !CONFIG_METALIO_READER
     {UiAppId::Assistant, "A:ic_app_home_teacher.spng", nullptr, AssistantScreen::Create},

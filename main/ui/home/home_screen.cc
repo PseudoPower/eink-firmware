@@ -61,7 +61,7 @@ static constexpr UiAppId kBuiltinApps[] = {
     UiAppId::WorkBuddy,
     #endif
 #else
-    UiAppId::Book, UiAppId::Checklist, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
+    UiAppId::Book, UiAppId::WeRead, UiAppId::Checklist, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
 #endif
 };
 
@@ -72,7 +72,7 @@ static constexpr UiAppId kBuiltinSlashApps[] = {
     UiAppId::WorkBuddy,
     #endif
 #else
-    UiAppId::Book, UiAppId::Wallpaper, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
+    UiAppId::Book, UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
 #endif
 };
 
@@ -156,7 +156,7 @@ static void Home_RefreshInstalledApps(std::vector<AppStoreItem> items) {
                               #endif
                               UiAppId::Files, UiAppId::Store}) {
 #else
-        for (const auto id : {UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Checklist, UiAppId::Files, UiAppId::Store}) {
+        for (const auto id : {UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Checklist, UiAppId::Files, UiAppId::Store}) {
 #endif
             kApps.push_back(BuiltinApp(id));
         }

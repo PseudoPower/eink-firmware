@@ -1,0 +1,39 @@
+#pragma once
+#include <atomic>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include <weread/weread.h>
+
+namespace WeRead {
+struct Book {
+    std::string id, title, author;
+    std::string cover_key;  // Opaque, no signed URLs on disk
+    std::string cover_url;  // Only present after an online refresh
+    int version = 0;
+    int chapters = 0;
+    int progress = 0;
+};
+
+struct Chapter {
+    std::string title;
+    int uid = 0;
+    int index = 0;
+    int level = 0;
+    bool paid = false;
+};
+
+using Shelf = std::vector<Book>;
+using Catalog = std::vector<Chapter>;
+
+// Never publish partial responses. Each call starts from a zero sync key.
+wr_err_t FetchShelf(wr_client_t* client, const std::atomic<bool>& stop, Shelf& out);
+wr_err_t FetchCatalog(wr_client_t* client, const std::atomic<bool>& stop, const Book& book, Catalog& out);
+
+// JSON Lines with a versioned header, bounded entries and a CRC trailer.
+// The caller owns the SD transaction, file handle and final replacement.
+bool WriteSnapshot(FILE* file, const Shelf& rows);
+bool WriteSnapshot(FILE* file, const Catalog& rows);
+bool ReadSnapshot(FILE* file, Shelf& out);
+bool ReadSnapshot(FILE* file, Catalog& out);
+}  // namespace WeRead

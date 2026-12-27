@@ -335,7 +335,12 @@ void HomePixel_FillAppsPage() {
     while (lv_obj_get_child_count(s.root) > s_app_child_start) {
         lv_obj_delete(lv_obj_get_child(s.root, s_app_child_start));
     }
+#if CONFIG_METALIO_READER
+    // Keep the first page in the order of kBuiltinSlashApps.
+    const char* icons[] = {"A:ic_px_book.spng", "A:ic_app_home_book.spng", "A:ic_px_wallpaper.spng",
+#else
     const char* icons[] = {"A:ic_px_book.spng", "A:ic_px_wallpaper.spng", "A:ic_px_ai.spng",
+#endif
                            "A:ic_px_task.spng", "A:ic_px_cloud.spng",     "A:ic_px_setting.spng"};
     const int grid_left = X(64), grid_width = X(700);
     const int caption_height = TextFont()->line_height;

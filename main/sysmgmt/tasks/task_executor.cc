@@ -25,8 +25,10 @@ struct TaskWorker {
     bool retained = false;                   // 资源所有者要求保留控制线程
 };
 
-static std::array<TaskWorker, 8>& Workers() {
-    static std::array<TaskWorker, 8> workers{{
+using TaskWorkers = std::array<TaskWorker, static_cast<size_t>(TaskDomain::Count)>;
+
+static TaskWorkers& Workers() {
+    static TaskWorkers workers{{
         {"app_voice", 8192, 32},
         {"app_network", 8192, 4},
         {"app_storage", 8192, 16},
@@ -35,6 +37,9 @@ static std::array<TaskWorker, 8>& Workers() {
         {"app_network_io", 16384, 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, 2},
         {"app_image", 16384, 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, 2},
         {"app_transfer", 8192, 4},
+#if CONFIG_METALIO_READER
+        {"app_weread", 16384, 4, 0, 2},
+#endif
     }};
     return workers;
 }

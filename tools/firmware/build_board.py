@@ -72,6 +72,7 @@ def main():
     defaults.append(selected_defaults)
     command = [sys.executable, str(Path(idf) / "tools/idf.py"), "-B", str(build),
                "-D", "IDF_TARGET=" + target,
+               "-D", "METALIO_WEREAD=" + ("ON" if reader else "OFF"),
                "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
                "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults), args.action]
     result = subprocess.call(command, cwd=ROOT)
