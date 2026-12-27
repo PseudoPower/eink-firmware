@@ -532,6 +532,7 @@ if(CONFIG_METALIO_READER)
     list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)settings_(device_binding|(conversation|pager|incoming)_tab|test_(audio|cell))[.]cc$")
     list(APPEND FIRMWARE_SRCS
         business/weread/weread_library.cc
+        business/weread/weread_reading.cc
         business/weread/weread_service.cc
         ui/apps/weread/weread_screen.cc
     )

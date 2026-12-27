@@ -50,7 +50,7 @@ bool AddBook(const wr_book_t* item, void* ctx) {
         char key[WR_IMAGE_KEY_LEN] = {};
         wr_book_cover_key(item, key);
         return Book{item->book_id, item->title, item->author, key, item->cover,
-                    item->version, item->chapter_size, std::clamp<int>(item->progress_percent, 0, 100)};
+                    item->version, item->chapter_size, std::clamp<int>(item->progress_percent, 0, 100), item->format};
     });
 }
 
@@ -66,7 +66,7 @@ bool Encode(cJSON* j, const Book& b) {
     return cJSON_AddStringToObject(j, "id", b.id.c_str()) && cJSON_AddStringToObject(j, "title", b.title.c_str()) &&
            cJSON_AddStringToObject(j, "author", b.author.c_str()) && cJSON_AddStringToObject(j, "cover", b.cover_key.c_str()) &&
            cJSON_AddNumberToObject(j, "version", b.version) && cJSON_AddNumberToObject(j, "count", b.chapters) &&
-           cJSON_AddNumberToObject(j, "progress", b.progress);
+           cJSON_AddNumberToObject(j, "progress", b.progress) && cJSON_AddNumberToObject(j, "format", b.format);
 }
 
 bool Encode(cJSON* j, const Chapter& ch) {
@@ -90,6 +90,11 @@ bool Number(const cJSON* j, const char* name, int& dest) {
 }
 
 bool Decode(const cJSON* j, Book& b) {
+    // Older shelf snapshots omit the format. libweread defaults unknown to EPUB.
+    int format = WR_FORMAT_UNKNOWN;
+    if (cJSON_HasObjectItem(j, "format") &&
+        (!Number(j, "format", format) || format < WR_FORMAT_UNKNOWN || format > WR_FORMAT_PDF)) return false;
+    b.format = static_cast<wr_book_format_t>(format);
     return Text(j, "id", WR_MAX_BOOK_ID_LEN, b.id) && !b.id.empty() &&
            Text(j, "title", WR_MAX_TITLE_LEN, b.title) && Text(j, "author", WR_MAX_AUTHOR_LEN, b.author) &&
            Text(j, "cover", WR_IMAGE_KEY_LEN, b.cover_key) &&

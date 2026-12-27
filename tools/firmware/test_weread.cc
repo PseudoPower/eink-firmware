@@ -1,4 +1,4 @@
-#include "weread_library.h"
+#include "weread_reading.h"
 #include <cassert>
 #include <cstring>
 #include <map>
@@ -54,7 +54,7 @@ wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_
                 if (payload.find(id) == std::string::npos) continue;
                 if (count++) s += ",";
                 s += "{\"bookId\":" + id +
-                     R"(,"title":"测试\n书","author":"甲","version":7,"chapterSize":2,)"
+                     R"(,"title":"测试\n书","author":"甲","version":7,"format":"epub","chapterSize":2,)"
                      R"("cover":"https://static.reader.qq.com/cover/1?private=secret"})";
             }
             assert(count == (last ? 1 : 20));
@@ -150,6 +150,7 @@ int main() {
     assert(wr_client_is_logged_in(c.get()) && scans == 1);
     std::rewind(shelf.get());
     assert(ReadSnapshot(shelf.get(), books) && books.size() == 21 && books[0].title == "测试\n书");
+    assert(books[0].format == WR_FORMAT_EPUB);
     assert(books[0].cover_url.empty() && books[0].cover_key.size() == 32);
     auto collect = [](const uint8_t*, size_t n, void* ctx) { *static_cast<size_t*>(ctx) += n; return true; };
     size_t received = 0;
@@ -173,6 +174,45 @@ int main() {
     assert(!ftruncate(fileno(toc.get()), 60));
     std::rewind(toc.get());
     assert(!ReadSnapshot(toc.get(), chapters) && chapters.size() == 2);
+    // UTF-8 offsets are stable even if a new font changes pagination.
+    const auto width = [](uint32_t cp, const void*) { return cp < 128 ? 1 : 2; };
+    ChapterText sample{"墨水屏上的风。\nOne two three\n海上升明月。"};
+    auto pages = Paginate(sample.text, 6, 2, width, nullptr);
+    assert(pages.Pages() > 2 && pages.Page(sample.text, 0) == "墨水屏\n上的");
+    assert(pages.PageAt(0) == 0 && pages.PageAt(pages.Start(1) - 1) == 0);
+    for (size_t i = 0; i < pages.Pages(); ++i) assert(pages.PageAt(pages.Start(i)) == i);
+    auto narrow = Paginate(sample.text, 1, 1, width, nullptr);
+    assert(narrow.Page(sample.text, 0) == "墨");
+    assert(narrow.PageAt(pages.Start(1)) > 1);
+    std::string flat;
+    for (size_t i = 0; i < pages.Pages(); ++i) {
+        for (char ch : pages.Page(sample.text, i)) if (ch != '\n') flat += ch;
+    }
+    assert(flat == "墨水屏上的风。One two three海上升明月。");
+    const std::string words = "We read";
+    assert(Paginate(words, 5, 1, width, nullptr).Page(words, 0) == "We ");
+    File body(std::tmpfile(), std::fclose), mark(std::tmpfile(), std::fclose);
+    Position saved{42, pages.Start(1)}, loaded;
+    assert(body && mark && WriteSnapshot(body.get(), sample) && WriteSnapshot(mark.get(), saved));
+    std::rewind(body.get());
+    std::rewind(mark.get());
+    ChapterText text;
+    assert(ReadSnapshot(body.get(), text) && text.text == sample.text);
+    assert(ReadSnapshot(mark.get(), loaded) && loaded.uid == 42 && loaded.offset == pages.Start(1));
+    assert(!std::fseek(body.get(), 13, SEEK_SET) && std::fputc('x', body.get()) != EOF);
+    std::rewind(body.get());
+    assert(!ReadSnapshot(body.get(), text) && text.text == sample.text);
+    assert(!ftruncate(fileno(mark.get()), 14));
+    std::rewind(mark.get());
+    assert(!ReadSnapshot(mark.get(), loaded));
+    assert(!WriteSnapshot(mark.get(), Position{-1, 0}));
+    assert(!WriteSnapshot(body.get(), ChapterText{"\xf4\x90\x80\x80"}));
+    assert(!WriteSnapshot(body.get(), ChapterText{std::string(kMaxTextBytes + 1, 'a')}));
+    assert(!WriteSnapshot(body.get(), ChapterText{" \n\t"}));
+    stop = true;
+    assert(FetchText(c.get(), stop, books[0], 1, text) == WR_ERR_ABORTED && text.text == sample.text);
+    stop = false;
+    std::puts("PASS  pagination, UTF-8, offsets, bounded cache, CRC, truncation and cancellation");
     wr_client_logout_local(c.get());
     c.reset();
     c = Boot();

@@ -1,6 +1,8 @@
 #include "weread_service.h"
 #include <algorithm>
 #include <cstring>
+#include <charconv>
+#include <dirent.h>
 #include <mutex>
 #include <new>
 #include <type_traits>
@@ -44,11 +46,19 @@ std::string Key(const std::string& input) {
     return key;
 }
 
+std::string BookKey(const Book& book) {
+    return Key(book.id + "|" + std::to_string(book.version));
+}
+
 const char* Explain(wr_err_t rc) {
     switch (rc) {
         case WR_ERR_AUTH_EXPIRED:
         case WR_ERR_NOT_LOGGED_IN: return "登录已失效，请重新扫码";
         case WR_ERR_CAPTCHA_REQUIRED: return "账号需要验证，请先打开手机微信读书";
+        case WR_ERR_NEED_PAY: return "此章节需购买或开通阅读权限";
+        case WR_ERR_BOOK_VERSION: return "版本已更新，请刷新书架和目录";
+        case WR_ERR_BOOK_SOLDOUT: return "此书已下架";
+        case WR_ERR_ARCHIVE: return "未能读取本章文字，请尝试其他章节";
         case WR_ERR_NOMEM: return "可用内存不足，请稍后重试";
         case WR_ERR_STORAGE: return "保存失败，请检查设备存储空间";
         case WR_ERR_JSON: return "服务器返回的数据不完整";
@@ -77,6 +87,7 @@ struct Job {
     std::shared_ptr<Result> failure = std::make_shared<Result>();
     std::string name, account;
     unsigned mount = 0;
+    Position position;
 
     static bool Cancelled(void* ctx) { return static_cast<Job*>(ctx)->stop.load(); }
     static void SocketChanged(void* ctx, int fd) {
@@ -102,6 +113,7 @@ struct Job {
         result->account = account;
         result->name = name;
         result->message = message;
+        result->position = position;
         result->done = done;
         return result;
     }
@@ -209,6 +221,7 @@ struct Job {
     void Sync(wr_client_t* client, const std::string& path) {
         constexpr bool shelf = std::is_same_v<Rows, Shelf>;
         auto result = Status("", false);
+        if constexpr (!shelf) result->stored_uids = StoredChapters();
         auto cached = std::make_shared<Rows>();
         const bool found = Load(path, *cached);
         if (found) {
@@ -247,6 +260,66 @@ struct Job {
             if (found) final->message += " · 本地缓存";
         }
         Publish(final);
+    }
+
+    // Scan directory entries once per catalog, not a separate stat per row.
+    // Validate actual length, CRC and UTF-8 lazily when opening the chapter.
+    std::vector<int> StoredChapters() {
+        std::vector<int> ids;
+        SdAccessTransaction access;
+        if (!access || !MediaReady()) return ids;
+        const std::string prefix = "ch-" + BookKey(request.book) + "-";
+        std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(Folder().c_str()), closedir);
+        if (!dir) return ids;
+        while (MediaReady() && ids.size() < 16384) {
+            auto* de = readdir(dir.get());
+            if (!de) break;
+            if (std::strncmp(de->d_name, prefix.c_str(), prefix.size())) continue;
+            const char* first = de->d_name + prefix.size();
+            const char* end = first + std::strlen(first);
+            int uid = 0;
+            auto parsed = std::from_chars(first, end, uid);
+            if (parsed.ec == std::errc{} && uid >= 0 &&
+                (!std::strcmp(parsed.ptr, ".wrt") || !std::strcmp(parsed.ptr, ".wrt.bak"))) ids.push_back(uid);
+        }
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+
+    void Read(wr_client_t* client, const std::string& key) {
+        if (request.uid < 0 || request.book.format == WR_FORMAT_PDF) {
+            Publish(Status("暂不支持该章节格式"));
+            return;
+        }
+        const auto path = Folder() + "/ch-" + key + "-" + std::to_string(request.uid) + ".wrt";
+        auto chapter = std::make_shared<ChapterText>();
+        const bool local = Load(path, *chapter);
+        bool stored = local;
+        if (!local) {
+            if (stop.load()) return;
+            if (!Connected()) {
+                Publish(Status("本章未缓存，请联网后再试"));
+                return;
+            }
+            auto rc = FetchText(client, stop, request.book, request.uid, *chapter);
+            if (stop.load()) return;
+            if (rc != WR_OK) {
+                ESP_LOGW(kTag, "chapter result=%d", int(rc));
+                if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN) {
+                    wr_client_logout_local(client);
+                    account.clear();
+                    name.clear();
+                }
+                Publish(Status(Explain(rc)));
+                return;
+            }
+            stored = Store(path, *chapter);
+        }
+        auto result = Status(local ? "本地缓存" : stored ? "已缓存" : "未缓存");
+        result->stored = stored;
+        result->chapter = chapter;
+        ESP_LOGI(kTag, "chapter source=%s", local ? "sd" : "online");
+        Publish(result);
     }
 
     static bool Collect(const uint8_t* p, size_t n, void* ctx) noexcept {
@@ -348,13 +421,18 @@ struct Job {
         failure->name = name;
         if (request.action == Action::Covers) {
             Covers(client.get());
-        } else if (request.action == Action::Catalog) {
-            const auto key = Key(request.book.id + "|" + std::to_string(request.book.version));
+        } else if (request.action == Action::Catalog || request.action == Action::Read) {
+            const auto key = BookKey(request.book);
             if (key.empty()) {
                 Publish(Status("无法读取书籍标识"));
                 return;
             }
-            Sync<Catalog>(client.get(), Folder() + "/toc-" + key + ".jsonl");
+            if (request.action == Action::Read) {
+                Read(client.get(), key);
+            } else {
+                Load(Folder() + "/pos-" + key + ".wrp", position);
+                Sync<Catalog>(client.get(), Folder() + "/toc-" + key + ".jsonl");
+            }
         } else {
             if (request.action == Action::Login) Publish(Status("登录成功，正在同步书架", false));
             Sync<Shelf>(client.get(), Folder() + "/shelf.jsonl");
@@ -364,6 +442,29 @@ struct Job {
 
 std::shared_ptr<Job> current;
 }  // namespace
+
+SaveTicket SavePosition(const std::string& account, const Book& book, Position position) try {
+    if (account.size() != 32 || account.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        book.id.empty() || position.uid < 0) return {};
+    auto ticket = std::make_shared<std::atomic<SaveState>>(SaveState::Pending);
+    const auto mount = SdAccessMountGeneration();
+    // Never attach this write to current. Back or a new chapter cancels only the read.
+    if (!TaskExecutor::Schedule([ticket, account, book, mount, position] {
+        bool ok = false;
+        try {
+            Job job;
+            job.mount = mount;
+            job.account = account;
+            const auto key = BookKey(book);
+            ok = !key.empty() && job.Store(job.Folder() + "/pos-" + key + ".wrp", position);
+        } catch (const std::bad_alloc&) {}
+        ticket->store(ok ? SaveState::Saved : SaveState::Failed);
+        if (!ok) ESP_LOGW(kTag, "position save failed");
+    }, TaskDomain::WeRead)) return {};
+    return ticket;
+} catch (const std::bad_alloc&) {
+    return {};
+}
 
 void Cancel() {
     auto job = std::move(current);

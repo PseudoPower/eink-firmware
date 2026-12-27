@@ -13,6 +13,7 @@ struct Book {
     int version = 0;
     int chapters = 0;
     int progress = 0;
+    wr_book_format_t format = WR_FORMAT_UNKNOWN;
 };
 
 struct Chapter {

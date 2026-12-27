@@ -21,7 +21,7 @@ def main():
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", *flags, "-c", *sources], cwd=tmp, check=True)
         exe = Path(tmp) / "smoke"
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror", *flags,
-                        APP / "weread_library.cc", Path(__file__).with_suffix(".cc").resolve(),
+                        APP / "weread_library.cc", APP / "weread_reading.cc", Path(__file__).with_suffix(".cc").resolve(),
                         *Path(tmp).glob("*.o"), "-lz", "-o", exe], cwd=tmp, check=True)
         subprocess.run([exe], cwd=tmp, check=True)
 
