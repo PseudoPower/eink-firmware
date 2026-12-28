@@ -842,6 +842,10 @@ uint8_t* EpdRenderBuffer() {
     return s_refresh_ctx ? s_refresh_ctx->last_fb : nullptr;
 }
 
+uint8_t* EpdRenderBufferForRect(int, int, int, int, int, int, int, int, bool) {
+    return EpdRenderBuffer();
+}
+
 static void ReleaseRefreshCpu(EpdFlushCtx* ctx) {
     if (ctx->cpu_refresh_held) {
         ctx->cpu_refresh_held = false;

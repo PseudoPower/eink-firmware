@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include "boards/common/storage/sd_access.h"
 #include "infra/diagnostics/firmware_memory.h"
+#include "rom_font.h"
 #include "ttf_face.h"
 
 static constexpr size_t kReadBlock = 4096;  // 单个字体读窗口的字节数
@@ -313,10 +314,46 @@ static std::shared_ptr<TtfFaceFontSource> OpenSource(const char* path, FT_Error*
     return source;
 }
 
+static void ReleaseRomFace(void* object) {
+    auto* face = static_cast<FT_Face>(object);
+    if (face && face->generic.data) {
+        delete static_cast<std::shared_ptr<const RomFontMapping>*>(face->generic.data);
+        face->generic.data = nullptr;
+    }
+}
+
 bool TtfOpenFace(FT_Library library, const char* path, FT_Face* face, std::atomic<bool>* io_failed, FT_Error* error,
                  bool transient) {
     if (error) {
         *error = FT_Err_Out_Of_Memory;
+    }
+    if (RomFontIsPath(path)) {
+        auto mapping = RomFontAcquire();
+        if (!mapping || !mapping->data || mapping->size == 0) {
+            if (error) {
+                *error = FT_Err_Cannot_Open_Resource;
+            }
+            return false;
+        }
+        auto* holder = new (std::nothrow) std::shared_ptr<const RomFontMapping>(std::move(mapping));
+        if (!holder) {
+            return false;
+        }
+        const FT_Error result = FT_New_Memory_Face(library, (*holder)->data,
+                                                   static_cast<FT_Long>((*holder)->size), 0, face);
+        if (result != 0) {
+            delete holder;
+            if (error) {
+                *error = result;
+            }
+            return false;
+        }
+        (*face)->generic.data = holder;
+        (*face)->generic.finalizer = ReleaseRomFace;
+        if (error) {
+            *error = 0;
+        }
+        return true;
     }
     try {
         auto file = OpenSource(path, error, transient);

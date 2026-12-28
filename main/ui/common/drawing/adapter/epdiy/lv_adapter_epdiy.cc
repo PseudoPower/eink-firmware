@@ -54,6 +54,7 @@
 #include "ui/common/runtime/page_lifecycle.h"
 #include "ui/common/drawing/display_orient.h"
 #include "ui/common/drawing/font/fontpack_lvgl.h"
+#include "ui/common/drawing/font/rom_font.h"
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/drawing/rendering/epd_content_policy.h"
 #include "ui/common/drawing/rendering/epd_prepare.h"
@@ -322,28 +323,61 @@ static void blit_i1_area_to_epdiy(const uint8_t* px_map, const lv_area_t* area, 
     ESP_LOGD(TAG, "blit area %d,%d-%d,%d cost=%lldms", x1, y1, x2, y2, (long long)((esp_timer_get_time() - t0) / 1000));
 }
 
+static bool s_flush_first_stripe = true;
+
 static void flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
+    const bool is_last = lv_display_flush_is_last(disp);
+    const bool first_stripe = s_flush_first_stripe;
+    s_flush_first_stripe = is_last;
     if (s_freeze_updates.load(std::memory_order_relaxed)) {
         lv_display_flush_ready(disp);
         return;
     }
-    uint8_t* fb = EpdRenderBuffer();
-    if (fb == nullptr || px_map == nullptr || area == nullptr) {
+    if (px_map == nullptr || area == nullptr) {
         lv_display_flush_ready(disp);
         return;
     }
 
     const int disp_w = (int)lv_display_get_horizontal_resolution(disp);
     const int disp_h = (int)lv_display_get_vertical_resolution(disp);
-    // Full refresh drives every pixel, but preserves the complete rendered target.
-    // A partial invalidation must never erase the rest of the framebuffer.
-    if (lv_display_get_color_format(disp) == LV_COLOR_FORMAT_I1) {
-        blit_i1_area_to_epdiy(px_map, area, fb, disp_w, disp_h);
-    } else {
-        blit_l8_area_to_epdiy(px_map, area, fb, disp_w, disp_h);
+    int cx1 = std::max<int>(area->x1, 0), cy1 = std::max<int>(area->y1, 0);
+    int cx2 = std::min<int>(area->x2, disp_w - 1), cy2 = std::min<int>(area->y2, disp_h - 1);
+    if (s_wallpaper_notice_clip != nullptr) {
+        cx1 = std::max<int>(cx1, s_wallpaper_notice_clip->x1);
+        cy1 = std::max<int>(cy1, s_wallpaper_notice_clip->y1);
+        cx2 = std::min<int>(cx2, s_wallpaper_notice_clip->x2);
+        cy2 = std::min<int>(cy2, s_wallpaper_notice_clip->y2);
     }
 
-    if (lv_display_flush_is_last(disp)) {
+    uint8_t* fb = nullptr;
+    if (cx1 <= cx2 && cy1 <= cy2) {
+        int pa_x = 0, pa_y = 0, pb_x = 0, pb_y = 0;
+        DisplayUiLogicalToPanel(cx1, cy1, &pa_x, &pa_y);
+        DisplayUiLogicalToPanel(cx2, cy2, &pb_x, &pb_y);
+        const int px_min = std::max<int>(0, std::min(pa_x, pb_x));
+        const int px_max = std::min<int>(epd_width() - 1, std::max(pa_x, pb_x));
+        const int py_min = std::max<int>(0, std::min(pa_y, pb_y));
+        const int py_max = std::min<int>(epd_height() - 1, std::max(pa_y, pb_y));
+        if (px_min <= px_max && py_min <= py_max) {
+            const int touch_bx1 = px_min >> 1;
+            const int touch_bx2 = px_max >> 1;
+            const int cov_bx1 = (px_min + 1) >> 1;
+            const int cov_bx2 = ((px_max + 1) >> 1) - 1;
+            fb = EpdRenderBufferForRect(cov_bx1, py_min, cov_bx2, py_max, touch_bx1, py_min, touch_bx2, py_max,
+                                        first_stripe && is_last);
+        }
+    }
+    if (fb != nullptr) {
+        // Full refresh drives every pixel, but preserves the complete rendered target.
+        // A partial invalidation must never erase the rest of the framebuffer.
+        if (lv_display_get_color_format(disp) == LV_COLOR_FORMAT_I1) {
+            blit_i1_area_to_epdiy(px_map, area, fb, disp_w, disp_h);
+        } else {
+            blit_l8_area_to_epdiy(px_map, area, fb, disp_w, disp_h);
+        }
+    }
+
+    if (is_last) {
         const bool force = s_force_full.exchange(false);
         // 待机或关机：只收集完整画面，由定格路径统一提交推白
         if (!s_defer_standby_commit.load(std::memory_order_relaxed)) {
@@ -606,6 +640,7 @@ bool LvAdapterEpdiy::Init(bool cellular_hardware) {
         ESP_LOGE(TAG, "fontpack init failed (flash main/assets/fonts/font.fontpack to font_data)");
         return false;
     }
+    RomFontEnsureMapped();
 
     width_ = DISPLAY_CONTENT_W;
     height_ = DISPLAY_CONTENT_H;
@@ -655,6 +690,7 @@ bool LvAdapterEpdiy::Init(bool cellular_hardware) {
     lv_display_add_event_cb(
         s_disp,
         [](lv_event_t* event) {
+            s_flush_first_stripe = true;
             auto* display = static_cast<lv_display_t*>(lv_event_get_target(event));
             auto* root = lv_display_get_screen_active(display);
             if (!root) {

@@ -18,7 +18,7 @@
 #define DISPLAY_TOUCH_OFFSET_Y 0  // 内缩后的触点 Y 偏移，负值向上
 #define EPD_TPS_WAKEUP_DELAY_US 4000  // WAKEUP 到 I2C 访问的等待时间，单位 us；TPS65185 要求至少 1800us
 #define EPD_SY_ENABLE_DELAY_MS 4 // SY7636A EN 拉高后等待，与 TPS 唤醒等待一致，满足至少 2.5ms 的芯片要求
-#if !CONFIG_METALIO_LINKUI
+#if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
 #define EPD_VCOM_MV 1200
 #define EPD_VCOM_MIN_MV 1000  // 屏幕校准电压绝对值下限，毫伏
 #define EPD_VCOM_MAX_MV 3000  // 屏幕校准电压绝对值上限，毫伏
@@ -157,7 +157,7 @@
 #endif
 #define BOARD_UI_FONT_SIZE 30                              // 本机系统界面字号
 #define BOARD_UI_LARGE_FONT_SIZE 30                        // 大号内容及数值字号
-#if !CONFIG_METALIO_LINKUI
+#if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
 #define BOARD_UI_EMPHASIS_NATIVE_BPP 4                     // 强调字体资源精度，0 表示直接合成加粗
 #else
 #define BOARD_UI_EMPHASIS_NATIVE_BPP 0
@@ -193,7 +193,7 @@
 #define BOARD_READER_TOC_ROWS 9                       // 目录每页目标行数，含存在时的正文入口；空间不足时减少
 
 // 电池与充电
-#if !CONFIG_METALIO_LINKUI
+#if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
 #define BOARD_BATTERY_USE_CHIP_SOC 1           // 允许使用芯片 SOC，关闭时使用电压换算
 #else
 #define BOARD_BATTERY_USE_CHIP_SOC 0

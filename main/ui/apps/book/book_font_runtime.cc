@@ -24,6 +24,7 @@
 #include "business/reader/text_encoding.h"
 #include "business/reader/vertical_text.h"
 #include "ui/common/drawing/font/epdfont.h"
+#include "ui/common/drawing/font/rom_font.h"
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/drawing/font/ttf_runtime.h"
 #include "ui/apps/book/book_screen_priv.h"
@@ -66,12 +67,14 @@ static void LoadFont(void* data) {
         PowerCpuWorkHold cpu_work;
         auto& job = *static_cast<BookFontRuntimeFontReload*>(data);
         try {
-            {
+            if (job.unchanged) {
+                job.ok = true;
+            } else if (RomFontIsPath(job.path) && job.size > 0) {
+                job.ok = (job.ttf = TtfRuntimeOpen(kRomFontFile, job.size)) != nullptr;
+            } else {
                 SdAccessTransaction transaction;
                 if (transaction) {
-                    if (job.unchanged) {
-                        job.ok = true;
-                    } else if (job.size > 0) {
+                    if (job.size > 0) {
                         job.ok = (job.ttf = TtfRuntimeOpen(job.path, job.size)) != nullptr;
                     } else {
                         job.ef = epdfont_open(job.path);
@@ -128,6 +131,12 @@ void EnsureBookFont() {
     BookReaderPrefsEnsureLoaded();
     if (s_epdfont != nullptr || s_ttf_font != nullptr) {
         return;
+    }
+    if (RomFontIsFile(BookReaderPrefsFontFile()) && BookReaderPrefsFontSize() > 0) {
+        s_ttf_font = TtfRuntimeOpen(kRomFontFile, BookReaderPrefsFontSize());
+        if (s_ttf_font) {
+            return;
+        }
     }
     char path[SD_FILE_PATH_CAPACITY];
     if (BookReaderPrefsFontFullPath(path, sizeof(path)) != nullptr) {
@@ -188,7 +197,7 @@ bool ReloadBookFont() {
         std::snprintf(path, sizeof(path), "%s/%s", s_prepared_size > 0 ? SD_PATH_FONT_SRC : SD_PATH_FONTS,
                       s_prepared_file);
         if (s_prepared_size > 0) {
-            prepared = TtfRuntimeOpen(path, s_prepared_size);
+            prepared = TtfRuntimeOpen(RomFontIsFile(s_prepared_file) ? kRomFontFile : path, s_prepared_size);
         } else {
             prepared_ef = epdfont_open(path);
         }
@@ -243,7 +252,11 @@ bool StartBookFontReload() {
     job->token = s_font_request;
     std::snprintf(job->file, sizeof(job->file), "%s", job->selected ? s_prepared_file : BookReaderPrefsFontFile());
     std::snprintf(job->base_file, sizeof(job->base_file), "%s", BookReaderPrefsFontFile());
-    std::snprintf(job->path, sizeof(job->path), "%s/%s", job->size > 0 ? SD_PATH_FONT_SRC : SD_PATH_FONTS, job->file);
+    if (RomFontIsFile(job->file)) {
+        std::snprintf(job->path, sizeof(job->path), "%s", kRomFontFile);
+    } else {
+        std::snprintf(job->path, sizeof(job->path), "%s/%s", job->size > 0 ? SD_PATH_FONT_SRC : SD_PATH_FONTS, job->file);
+    }
     job->unchanged =
         job->selected && s_ttf_font && job->size == job->base_size && std::strcmp(job->file, job->base_file) == 0;
     s_reload = std::move(job);
@@ -379,6 +392,50 @@ bool PrewarmPageFont(const Page* page, const std::atomic<bool>* cancelled) {
     if (!blob.empty()) {
         epdfont_prewarm_utf8(s_epdfont, blob.c_str(), blob.size());
     }
+    return !cancelled || !cancelled->load();
+}
+
+bool PrewarmBookFontText(const char* utf8, size_t len, const std::atomic<bool>* cancelled) {
+    if (!utf8 || len == 0) {
+        return true;
+    }
+    if (s_ttf_font) {
+        static bool allocation_error_logged = false;
+        try {
+            std::vector<uint32_t> codepoints;
+            codepoints.reserve(512);
+            for (size_t offset = 0; offset < len;) {
+                uint32_t cp = 0;
+                const size_t n = Utf8Next(reinterpret_cast<const uint8_t*>(utf8) + offset, len - offset, &cp);
+                if (n == 0) {
+                    break;
+                }
+                offset += n;
+                if (cp == '\t') {
+                    cp = ' ';
+                }
+                if (cp >= 0x20) {
+                    codepoints.push_back(cp);
+                }
+            }
+            std::sort(codepoints.begin(), codepoints.end());
+            codepoints.erase(std::unique(codepoints.begin(), codepoints.end()), codepoints.end());
+            if (!TtfRuntimePrewarm(s_ttf_font, codepoints.data(), codepoints.size(), cancelled)) {
+                return false;
+            }
+            allocation_error_logged = false;
+        } catch (const std::bad_alloc&) {
+            if (!allocation_error_logged) {
+                ESP_LOGW(TAG, "TTF text prewarm allocation failed; using on-demand glyphs");
+            }
+            allocation_error_logged = true;
+        }
+        return !cancelled || !cancelled->load();
+    }
+    if (!s_epdfont) {
+        return true;
+    }
+    epdfont_prewarm_utf8(s_epdfont, utf8, len);
     return !cancelled || !cancelled->load();
 }
 

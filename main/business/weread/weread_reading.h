@@ -45,7 +45,14 @@ struct Position {
     uint32_t offset = 0;  // UTF-8 anchor, independent of pagination
     uint32_t chapter = 0, chapters = 0, page = 0, pages = 0;  // one-based summary
     uint32_t sequence = 0;  // relative recency, even without a synchronized clock
+    int64_t updated = 0;    // Unix seconds when saved (0 for legacy WRP1/WRP2 or unsynced clock)
 };
+
+int64_t NormalizeTimestampSec(int64_t ts);
+wr_progress_t ShelfCloudHint(const Book& book);
+bool CloudIsNewerThanLocal(const wr_progress_t& cloud, const Position& local, int32_t local_units);
+void SortShelfByRecency(Shelf& shelf, std::vector<Position>& positions);
+void SortShelfByDefaultOrder(Shelf& shelf, std::vector<Position>& positions);
 
 // Count is a stable window starting at first. Zero means the entire remainder.
 // Rebuilding the plan after a pause can only select missing chapters in this window.
@@ -61,6 +68,13 @@ struct BatchProgress {
 using CacheOne = std::function<wr_err_t(const Chapter&, const BatchProgress&)>;
 BatchProgress RunBatch(const Catalog&, const std::vector<size_t>& todo,
                        const std::atomic<bool>& stop, const CacheOne& save);
+
+// Local page anchors use UTF-8 bytes. The client reads text positions as UTF-16
+// code units. Never split a scalar, or accept an offset outside this chapter.
+bool ToClientOffset(const std::string& text, uint32_t bytes, int32_t& units);
+bool ToLocalOffset(const std::string& text, int32_t units, uint32_t& bytes);
+size_t CloudChapter(const Catalog& catalog, const wr_progress_t& position);
+bool SameProgress(const wr_progress_t& a, const wr_progress_t& b);
 
 void NormalizeText(std::string& text);
 bool ParseImageDimensions(const uint8_t* data, size_t len, int& width, int& height);

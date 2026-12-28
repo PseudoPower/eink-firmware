@@ -30,6 +30,7 @@
 #include "ui/common/drawing/adapter/epd_refresh.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/font/epdfont.h"
+#include "ui/common/drawing/font/rom_font.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/apps/book/book_geom.h"
 #include "ui/apps/book/book_nav.h"
@@ -100,6 +101,12 @@ static void ReadFontScanTick(lv_timer_t*) {
             return;
         }
         st.settings.font_entries.clear();
+        if (result.page == 0) {
+            const auto rom = RomFontQuery();
+            if (rom.installed) {
+                st.settings.font_entries.push_back(ReadFontEntry{kRomFontFile, 0});
+            }
+        }
         for (const auto& item : result.entries) {
             ReadFontEntry entry;
             const char* root = item.path.compare(0, std::strlen(SD_PATH_FONT_SRC) + 1, SD_PATH_FONT_SRC "/") == 0
@@ -131,6 +138,10 @@ static void ReadFontScanTick(lv_timer_t*) {
 
 bool DeleteReadFontFile(const std::string& file, std::string& err_out) {
     err_out.clear();
+    if (RomFontIsFile(file.c_str())) {
+        err_out = LangString_BOOK_DELETE_FAILED;
+        return false;
+    }
     if (!SdIsValidFileName(file.c_str()) || file.size() < 4 ||
         (!IsTtfFileName(file.c_str()) && strcasecmp(file.c_str() + file.size() - 3, ".ef") != 0)) {
         err_out = LangString_BOOK_FONT_NAME_INVALID;
@@ -215,6 +226,14 @@ int FontListPageCount() {
 
 void FormatFontListName(const std::string& file, char* out, size_t out_len) {
     if (!out || !out_len) {
+        return;
+    }
+    if (RomFontIsFile(file.c_str())) {
+        const auto rom = RomFontQuery();
+        const std::string label = (rom.installed ? rom.display_name : std::string("ROM字体")) + " (ROM)";
+        const size_t bytes = SdUtf8PrefixLength(label.c_str(), out_len - 1);
+        std::memcpy(out, label.data(), bytes);
+        out[bytes] = '\0';
         return;
     }
     std::string stem = file;

@@ -4,6 +4,7 @@
  */
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -14,27 +15,60 @@
 #include "vertical_text.h"
 
 static constexpr int kGlyphScratch = 96;
+static constexpr size_t kGlyphScratchBytes = static_cast<size_t>(kGlyphScratch) * kGlyphScratch;
 
 static bool RasterCancelled(const std::atomic<bool>* cancelled) {
     return cancelled && cancelled->load(std::memory_order_relaxed);
 }
 
-static uint8_t* GlyphScratch() {
-    static uint8_t* s = nullptr;
-    if (s == nullptr) {
-        s = static_cast<uint8_t*>(
-            heap_caps_malloc(static_cast<size_t>(kGlyphScratch) * kGlyphScratch, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (s == nullptr) {
-            std::lock_guard<std::mutex> lock(firmware_internal_budget_mutex);
-            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >=
-                size_t(kGlyphScratch) * kGlyphScratch) {
-                s = static_cast<uint8_t*>(
-                    heap_caps_malloc(size_t(kGlyphScratch) * kGlyphScratch, MALLOC_CAP_8BIT));
-            }
+static uint8_t* AllocGlyphScratch() {
+    uint8_t* p = static_cast<uint8_t*>(
+        heap_caps_malloc(kGlyphScratchBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (p == nullptr) {
+        std::lock_guard<std::mutex> lock(firmware_internal_budget_mutex);
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= kGlyphScratchBytes) {
+            p = static_cast<uint8_t*>(heap_caps_malloc(kGlyphScratchBytes, MALLOC_CAP_8BIT));
         }
     }
-    return s;
+    return p;
 }
+
+// 单线程常规路径零分配复用静态块；若前后台并发光栅化则自动退回独立临时块。
+class ScopedGlyphScratch {
+public:
+    ScopedGlyphScratch() : lock_(shared_mutex_, std::try_to_lock) {
+        if (lock_.owns_lock()) {
+            if (shared_ == nullptr) {
+                shared_ = AllocGlyphScratch();
+            }
+            data_ = shared_;
+        } else {
+            data_ = AllocGlyphScratch();
+            owned_ = true;
+        }
+    }
+
+    ~ScopedGlyphScratch() {
+        if (owned_ && data_ != nullptr) {
+            heap_caps_free(data_);
+        }
+    }
+
+    uint8_t* get() const { return data_; }
+
+    ScopedGlyphScratch(const ScopedGlyphScratch&) = delete;
+    ScopedGlyphScratch& operator=(const ScopedGlyphScratch&) = delete;
+
+private:
+    static std::mutex shared_mutex_;
+    static uint8_t* shared_;
+    std::unique_lock<std::mutex> lock_;
+    uint8_t* data_ = nullptr;
+    bool owned_ = false;
+};
+
+std::mutex ScopedGlyphScratch::shared_mutex_;
+uint8_t* ScopedGlyphScratch::shared_ = nullptr;
 
 static void PlotInk(RasterImage& img, int x, int y) {
     if (x < 0 || y < 0 || x >= static_cast<int>(img.width) || y >= static_cast<int>(img.height)) {
@@ -46,6 +80,48 @@ static void PlotInk(RasterImage& img, int x, int y) {
 static void BlitGlyphA8(RasterImage& img, int dst_x, int dst_y, const uint8_t* a8, uint16_t box_w, uint16_t box_h,
                         uint32_t stride, bool antialias, bool rotate = false, int rotated_height = 0) {
     const int output_w = rotate && rotated_height > 0 ? rotated_height : box_w;
+    if (img.binary_i1) {
+        const size_t dst_stride = img.stride;
+        if (!rotate) {
+            const int x_start = std::max(0, -dst_x);
+            const int x_end = std::min(output_w, static_cast<int>(img.width) - dst_x);
+            if (x_start >= x_end) {
+                return;
+            }
+            for (uint16_t gy = 0; gy < box_h; ++gy) {
+                const int y = dst_y + static_cast<int>(gy);
+                if (static_cast<unsigned>(y) >= static_cast<unsigned>(img.height)) {
+                    continue;
+                }
+                const uint8_t* row = a8 + static_cast<size_t>(gy) * stride;
+                uint8_t* dst_row = img.pixels.data() + static_cast<size_t>(y) * dst_stride;
+                for (int gx = x_start; gx < x_end; ++gx) {
+                    if (row[gx] != 0) {
+                        const int x = dst_x + gx;
+                        dst_row[x >> 3] &= static_cast<uint8_t>(~(0x80u >> (x & 7)));
+                    }
+                }
+            }
+        } else {
+            for (uint16_t gy = 0; gy < box_h; ++gy) {
+                const uint8_t* row = a8 + static_cast<size_t>(gy) * stride;
+                for (int gx = 0; gx < output_w; ++gx) {
+                    const uint8_t coverage = row[rotated_height > 0 ? gx * box_w / output_w : gx];
+                    if (coverage != 0) {
+                        const int x = dst_x + box_h - 1 - gy;
+                        const int y = dst_y + gx;
+                        if (static_cast<unsigned>(x) >= static_cast<unsigned>(img.width) ||
+                            static_cast<unsigned>(y) >= static_cast<unsigned>(img.height)) {
+                            continue;
+                        }
+                        img.pixels[static_cast<size_t>(y) * dst_stride + (static_cast<size_t>(x) >> 3)] &=
+                            static_cast<uint8_t>(~(0x80u >> (x & 7)));
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (uint16_t gy = 0; gy < box_h; ++gy) {
         const uint8_t* row = a8 + static_cast<size_t>(gy) * stride;
         for (int gx = 0; gx < output_w; ++gx) {
@@ -120,23 +196,19 @@ static void DrawUnderline(RasterImage& img, int x0, int x1, int y, int mode) {
     }
 }
 
-static bool DrawUtf8Line(RasterImage& img, const lv_font_t* font, int x, int line_top, const char* utf8, bool faux_bold,
-                         int* out_end_x, bool vertical, bool antialias, int* out_ink_bottom,
-                         const TextLineSpacing& spacing, int letter_gap,
+static bool DrawUtf8Line(RasterImage& img, const lv_font_t* font, int x, int line_top, const char* utf8,
+                         size_t utf8_len, uint8_t* scratch, bool faux_bold, int* out_end_x, bool vertical,
+                         bool antialias, int* out_ink_bottom, const TextLineSpacing& spacing, int letter_gap,
                          const std::atomic<bool>* cancelled) {
-    if (font == nullptr || utf8 == nullptr) {
-        return false;
-    }
-    uint8_t* scratch = GlyphScratch();
-    if (scratch == nullptr) {
+    if (font == nullptr || utf8 == nullptr || scratch == nullptr) {
         return false;
     }
     lv_draw_buf_t draw_buf;
     lv_draw_buf_init(&draw_buf, kGlyphScratch, kGlyphScratch, LV_COLOR_FORMAT_A8, kGlyphScratch, scratch,
-                     static_cast<size_t>(kGlyphScratch) * kGlyphScratch);
+                     kGlyphScratchBytes);
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(utf8);
-    size_t left = std::strlen(utf8);
+    size_t left = utf8_len;
     int pen_x = x;
     int ink_bottom = -1;
 
@@ -320,6 +392,11 @@ bool RasterPageTextToL8(const Page& page, const lv_font_t* font, int spacing_per
     out.width = static_cast<uint16_t>(page_w);
     out.height = static_cast<uint16_t>(image_h);
 
+    ScopedGlyphScratch scratch;
+    if (!scratch.get()) {
+        out.Reset();
+        return false;
+    }
     const lv_coord_t indent_px = ParaIndentPadPx(font, style.indent_chars);
     lv_coord_t y = 0;
     int row = 0;
@@ -364,8 +441,8 @@ bool RasterPageTextToL8(const Page& page, const lv_font_t* font, int spacing_per
                     return false;
                 }
                 const int line_y = y + layout.TextOffset(row);
-                if (!DrawUtf8Line(out, font, text_x, line_y, line.c_str(), true, nullptr, false, antialias, nullptr,
-                                  spacing, style.letter_gap, cancelled)) {
+                if (!DrawUtf8Line(out, font, text_x, line_y, line.data(), line.size(), scratch.get(), true, nullptr,
+                                  false, antialias, nullptr, spacing, style.letter_gap, cancelled)) {
                     out.Reset();
                     return false;
                 }
@@ -390,8 +467,9 @@ bool RasterPageTextToL8(const Page& page, const lv_font_t* font, int spacing_per
         int end_x = text_x;
         int ink_bottom = -1;
         const int line_y = y + layout.TextOffset(row);
-        if (!DrawUtf8Line(out, font, text_x, line_y, txt, item.chapter_title, &end_x, false, antialias, &ink_bottom,
-                          spacing, style.letter_gap, cancelled)) {
+        if (!DrawUtf8Line(out, font, text_x, line_y, item.text.data(), item.text.size(), scratch.get(),
+                          item.chapter_title, &end_x, false, antialias, &ink_bottom, spacing, style.letter_gap,
+                          cancelled)) {
             out.Reset();
             return false;
         }
@@ -426,6 +504,11 @@ bool RasterPageVerticalTextToL8(const Page& page, const lv_font_t* font, int spa
     }
     out.width = static_cast<uint16_t>(page_w);
     out.height = static_cast<uint16_t>(page_h);
+    ScopedGlyphScratch scratch;
+    if (!scratch.get()) {
+        out.Reset();
+        return false;
+    }
     const int cell = font->line_height;
     const auto layout = MakeTextLineLayout(font, page_w, spacing_percent, true, style.line_gap);
     int x = 0, row = 0;
@@ -452,8 +535,9 @@ bool RasterPageVerticalTextToL8(const Page& page, const lv_font_t* font, int spa
         const auto spacing = MakeTextLineSpacing(font, item.text, page_h - top,
                                                  style.justify && item.justify && !item.chapter_title,
                                                  true, style.letter_gap);
-        if (!DrawUtf8Line(out, font, column_x, top, item.text.c_str(), item.chapter_title, nullptr, true, antialias,
-                          nullptr, spacing, style.letter_gap, cancelled)) {
+        if (!DrawUtf8Line(out, font, column_x, top, item.text.data(), item.text.size(), scratch.get(),
+                          item.chapter_title, nullptr, true, antialias, nullptr, spacing, style.letter_gap,
+                          cancelled)) {
             out.Reset();
             return false;
         }
@@ -526,5 +610,141 @@ bool PageIsTextOnly(const Page& page) {
             return false;
         }
     }
+    return true;
+}
+
+bool RasterPositionedLinesToL8(const RasterTextLine* lines, size_t line_count, const lv_font_t* font, int page_w,
+                               int page_h, RasterImage& out, bool antialias, int letter_gap, int aa_strength,
+                               const std::atomic<bool>* cancelled) {
+    out.Reset();
+    if (!lines || line_count == 0 || !font || font->line_height == 0 || page_w <= 0 || page_h <= 0) {
+        return false;
+    }
+    int image_h = 0;
+    const int line_h = static_cast<int>(font->line_height);
+    for (size_t i = 0; i < line_count; ++i) {
+        const auto& ln = lines[i];
+        if (!ln.text || ln.length == 0) {
+            continue;
+        }
+        const int bottom = std::min(page_h, std::max(0, static_cast<int>(ln.y) + line_h + 2));
+        if (bottom > image_h) {
+            image_h = bottom;
+        }
+    }
+    if (image_h <= 0) {
+        return false;
+    }
+    const size_t n = static_cast<size_t>(page_w) * static_cast<size_t>(image_h);
+    FirmwareMemoryDemand demand(n + kGlyphScratchBytes);
+    if (!FirmwarePsramCanAllocate(n)) {
+        ESP_LOGW("TextRaster", "operation=positioned_raster result=memory_reserve");
+        return false;
+    }
+    ScopedGlyphScratch scratch;
+    if (!scratch.get()) {
+        return false;
+    }
+    try {
+        out.pixels.assign(n, 0xFF);
+    } catch (...) {
+        out.Reset();
+        return false;
+    }
+    out.width = static_cast<uint16_t>(page_w);
+    out.height = static_cast<uint16_t>(image_h);
+
+    bool any = false;
+    for (size_t i = 0; i < line_count; ++i) {
+        if (RasterCancelled(cancelled)) {
+            out.Reset();
+            return false;
+        }
+        const auto& ln = lines[i];
+        if (!ln.text || ln.length == 0) {
+            continue;
+        }
+        const int avail = ln.max_width > 0 ? static_cast<int>(ln.max_width) : std::max(1, page_w - static_cast<int>(ln.x));
+        const auto spacing = MakeTextLineSpacing(font, std::string_view(ln.text, ln.length), avail, ln.justify, false,
+                                                 letter_gap);
+        if (!DrawUtf8Line(out, font, ln.x, ln.y, ln.text, ln.length, scratch.get(), ln.faux_bold, nullptr, false,
+                          antialias, nullptr, spacing, letter_gap, cancelled)) {
+            out.Reset();
+            return false;
+        }
+        any = true;
+    }
+    return FinishTextRaster(out, antialias, aa_strength, cancelled) && any;
+}
+
+bool RasterPositionedLinesToI1(const RasterTextLine* lines, size_t line_count, const lv_font_t* font, int page_w,
+                               int page_h, RasterImage& out, int letter_gap, const std::atomic<bool>* cancelled) {
+    out.Reset();
+    if (!lines || line_count == 0 || !font || font->line_height == 0 || page_w <= 0 || page_h <= 0) {
+        return false;
+    }
+    int image_h = 0;
+    const int line_h = static_cast<int>(font->line_height);
+    for (size_t i = 0; i < line_count; ++i) {
+        const auto& ln = lines[i];
+        if (!ln.text || ln.length == 0) {
+            continue;
+        }
+        const int bottom = std::min(page_h, std::max(0, static_cast<int>(ln.y) + line_h + 2));
+        if (bottom > image_h) {
+            image_h = bottom;
+        }
+    }
+    if (image_h <= 0) {
+        return false;
+    }
+    const uint16_t stride = static_cast<uint16_t>((page_w + 7) >> 3);
+    const size_t n = static_cast<size_t>(stride) * static_cast<size_t>(image_h);
+    FirmwareMemoryDemand demand(n + kGlyphScratchBytes);
+    if (!FirmwarePsramCanAllocate(n)) {
+        ESP_LOGW("TextRaster", "operation=positioned_i1_raster result=memory_reserve");
+        return false;
+    }
+    ScopedGlyphScratch scratch;
+    if (!scratch.get()) {
+        return false;
+    }
+    try {
+        out.pixels.assign(n, 0xFF);
+    } catch (...) {
+        out.Reset();
+        return false;
+    }
+    out.width = static_cast<uint16_t>(page_w);
+    out.height = static_cast<uint16_t>(image_h);
+    out.stride = stride;
+    out.binary_i1 = true;
+
+    bool any = false;
+    for (size_t i = 0; i < line_count; ++i) {
+        if (RasterCancelled(cancelled)) {
+            out.Reset();
+            return false;
+        }
+        const auto& ln = lines[i];
+        if (!ln.text || ln.length == 0) {
+            continue;
+        }
+        const int avail =
+            ln.max_width > 0 ? static_cast<int>(ln.max_width) : std::max(1, page_w - static_cast<int>(ln.x));
+        const auto spacing = MakeTextLineSpacing(font, std::string_view(ln.text, ln.length), avail, ln.justify, false,
+                                                 letter_gap);
+        if (!DrawUtf8Line(out, font, ln.x, ln.y, ln.text, ln.length, scratch.get(), ln.faux_bold, nullptr, false,
+                          false, nullptr, spacing, letter_gap, cancelled)) {
+            out.Reset();
+            return false;
+        }
+        any = true;
+    }
+    if (RasterCancelled(cancelled) || !any) {
+        out.Reset();
+        return false;
+    }
+    out.BindDsc();
     return true;
 }

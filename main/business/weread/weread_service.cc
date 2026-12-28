@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cerrno>
+#include <ctime>
 #include <esp_vfs_fat.h>
 #include <dirent.h>
 #include <mutex>
@@ -36,9 +37,43 @@ constexpr char kTag[] = "WeRead";
 constexpr size_t kMaxChapterImageBytes = 512 * 1024;
 constexpr size_t kMaxChapterImagePixels = 2 * 1024 * 1024;
 constexpr size_t kMaxDecodedChapterImages = 32;
+constexpr size_t kMaxCoverThumbBytes = 24 * 1024;
 using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
 using Client = std::unique_ptr<wr_client_t, decltype(&wr_client_destroy)>;
 using Port = std::unique_ptr<wr_hal_esp32_t, decltype(&wr_hal_esp32_destroy)>;
+
+std::atomic<bool> upload_cancel{false};
+std::mutex upload_sock_mutex;
+int upload_socket = -1;
+std::mutex upload_notice_mutex;
+UploadNotice pending_upload_notice;
+bool has_upload_notice = false;
+std::mutex check_notice_mutex;
+CloudCheckNotice pending_check_notice;
+bool has_check_notice = false;
+
+std::string LocalTimeZoneOffset() {
+    const time_t now = std::time(nullptr);
+    if (now < 1700000000) return "+08:00";
+    struct tm local_tm{}, utc_tm{};
+    if (!localtime_r(&now, &local_tm) || !gmtime_r(&now, &utc_tm)) return "+08:00";
+    utc_tm.tm_isdst = -1;
+    const time_t local_as_utc = std::mktime(&local_tm);
+    const time_t utc_as_local = std::mktime(&utc_tm);
+    if (local_as_utc == time_t(-1) || utc_as_local == time_t(-1)) return "+08:00";
+    int diff_min = static_cast<int>((local_as_utc - utc_as_local) / 60);
+    if (diff_min < -12 * 60 || diff_min > 14 * 60) return "+08:00";
+    const char sign = diff_min >= 0 ? '+' : '-';
+    if (diff_min < 0) diff_min = -diff_min;
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%c%02d:%02d", sign, diff_min / 60, diff_min % 60);
+    return buf;
+}
+
+bool ValidHexKey(const std::string& key) {
+    return key.size() == WR_IMAGE_KEY_LEN - 1 &&
+           key.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
 
 std::string Key(const std::string& input) {
     uint8_t hash[32];
@@ -106,6 +141,7 @@ const char* Explain(wr_err_t rc) {
         case WR_ERR_NEED_PAY: return "此章节需购买或开通阅读权限";
         case WR_ERR_BOOK_VERSION: return "版本已更新，请刷新书架和目录";
         case WR_ERR_BOOK_SOLDOUT: return "此书已下架";
+        case WR_ERR_CRYPTO: return "此书不支持离线保存";
         case WR_ERR_ARCHIVE: return "未能读取本章内容，请尝试其他章节";
         case WR_ERR_NOMEM: return "可用内存不足，请稍后重试";
         case WR_ERR_STORAGE: return "保存失败，请检查设备存储空间";
@@ -452,6 +488,159 @@ struct Job {
         }
     }
 
+    wr_err_t LoadProgress(wr_client_t* client, Result& r) const {
+        const auto rc = wr_book_get_progress(client, request.book.id.c_str(), &r.cloud);
+        r.cloud_checked = rc == WR_OK;
+        ESP_LOGI(kTag, "progress query=%d present=%d offset=%d", int(rc), int(r.cloud.present),
+                 int(r.cloud.chapter_offset > 0));
+        return rc;
+    }
+
+    void Progress(wr_client_t* client) {
+        if (!Connected()) {
+            Publish(Status("离线，保留本地进度"));
+            return;
+        }
+        auto r = Status("");
+        const auto rc = LoadProgress(client, *r);
+        if (rc != WR_OK) {
+            if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN) {
+                wr_client_logout_local(client);
+                account.clear();
+                name.clear();
+            }
+            r->message = Explain(rc);
+        } else if (request.action == Action::Handoff) {
+            // Refresh once more after confirmation. Never silently overwrite a
+            // new phone position or send data not yet committed to this card.
+            const auto key = BookKey(request.book);
+            Position saved;
+            if (!SameProgress(request.expected, r->cloud)) {
+                r->message = "云端位置有变，请重新核对";
+            } else if (!request.local.sequence || request.units < 0 || key.empty() ||
+                       !Load(Folder() + "/pos-" + key + ".wrp", saved) ||
+                       saved.sequence != request.local.sequence || saved.uid != request.local.uid ||
+                       saved.offset != request.local.offset) {
+                r->message = "本地进度已变化，请重新打开";
+            } else {
+                const std::string tz = LocalTimeZoneOffset();
+                wr_progress_update_t upd{};
+                upd.book_version = request.book.version;
+                upd.chapter_uid = saved.uid;
+                upd.chapter_idx = request.chapter_idx > 0 ? request.chapter_idx : int(saved.chapter);
+                upd.chapter_offset = request.units;
+                upd.chapter_progress = std::clamp(request.chapter_progress, 0, 100);
+                upd.progress = std::clamp(request.book_progress, -1, 100);
+                upd.reading_time = std::clamp(request.reading_time, 0, 600);
+                upd.summary = request.summary.c_str();
+                upd.timezone = tz.c_str();
+                const auto urc = wr_book_update_progress(client, request.book.id.c_str(), &upd);
+                ESP_LOGI(kTag, "progress upload=%d seq=%u units=%d pct=%d", int(urc),
+                         unsigned(saved.sequence), int(request.units), int(upd.progress));
+                if (urc == WR_OK) {
+                    const auto verify_rc = LoadProgress(client, *r);
+                    if (verify_rc != WR_OK || !r->cloud.present || r->cloud.chapter_uid != saved.uid) {
+                        r->cloud_checked = true;
+                        r->cloud.present = true;
+                        r->cloud.chapter_uid = saved.uid;
+                        r->cloud.chapter_idx = upd.chapter_idx;
+                        r->cloud.chapter_offset = request.units;
+                        if (upd.progress >= 0) r->cloud.percent = upd.progress;
+                        const time_t now = std::time(nullptr);
+                        r->cloud.updated = now >= 1700000000 ? static_cast<int64_t>(now) : saved.updated;
+                    }
+                    r->handoff = true;
+                    r->message = "已同步到微信读书云端";
+                } else if (urc == WR_ERR_AUTH_EXPIRED || urc == WR_ERR_NOT_LOGGED_IN) {
+                    wr_client_logout_local(client);
+                    account.clear();
+                    name.clear();
+                    r->message = Explain(urc);
+                } else {
+                    r->message = Explain(urc);
+                }
+            }
+        }
+        Publish(r);
+    }
+
+    bool LoadCoverThumb(const std::string& cover_key, RasterImage& out) const {
+        if (!ValidHexKey(cover_key)) return false;
+        SdAccessTransaction access;
+        if (!access || !MediaReady()) return false;
+        const std::string path = Folder() + "/cov-" + cover_key + ".a2l8";
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < 8 || static_cast<size_t>(st.st_size) > kMaxCoverThumbBytes) return false;
+        File file(std::fopen(path.c_str(), "rb"), std::fclose);
+        if (!file) return false;
+        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+        if (std::fread(buf.data(), 1, buf.size(), file.get()) != buf.size() || !MediaReady()) return false;
+        if (!ValidateA2l8Bytes(buf.data(), buf.size())) return false;
+        const uint16_t w = static_cast<uint16_t>(buf[4] | (buf[5] << 8));
+        const uint16_t h = static_cast<uint16_t>(buf[6] | (buf[7] << 8));
+        if (!w || !h || w > 110 || h > 144 || size_t(w) * h != buf.size() - 8) return false;
+        out.Reset();
+        out.width = w;
+        out.height = h;
+        out.pixels.assign(buf.begin() + 8, buf.end());
+        out.BindDsc();
+        return !out.empty();
+    }
+
+    void SaveCoverThumb(const std::string& cover_key, const RasterImage& img) const {
+        if (!ValidHexKey(cover_key) || img.empty() || img.width > 110 || img.height > 144) return;
+        std::vector<uint8_t> encoded;
+        if (!EncodeL8ToA2l8(img, encoded) || encoded.size() > kMaxCoverThumbBytes) return;
+        SdAccessTransaction access;
+        if (!access || !EnsureFolder()) return;
+        const std::string path = Folder() + "/cov-" + cover_key + ".a2l8";
+        const std::string tmp = path + ".tmp";
+        File file(std::fopen(tmp.c_str(), "wb"), std::fclose);
+        if (!file) return;
+        bool ok = std::fwrite(encoded.data(), 1, encoded.size(), file.get()) == encoded.size() &&
+                  !std::fflush(file.get()) && !fsync(fileno(file.get()));
+        if (std::fclose(file.release())) ok = false;
+        if (ok && MediaReady() && SdCommitFile(tmp, path, true, "") == SdCommitResult::Ok) return;
+        unlink(tmp.c_str());
+    }
+
+    void LoadPageCovers(wr_client_t* client, const Shelf& books, size_t first, size_t count,
+                        bool allow_network, std::vector<Picture>& out) {
+        if (books.empty()) return;
+        if (first >= books.size()) first = 0;
+        const size_t limit = count ? count : 5;
+        const size_t end = std::min(books.size(), first + limit);
+        for (size_t i = first; i < end && MediaReady(); ++i) {
+            const Book& book = books[i];
+            if (book.cover_key.empty()) continue;
+            auto image = std::make_shared<RasterImage>();
+            if (LoadCoverThumb(book.cover_key, *image)) {
+                out.push_back(Picture{i, book.cover_key, std::move(image)});
+                continue;
+            }
+            ByteCollector collector{{}, 384 * 1024};
+            {
+                SdAccessTransaction access;
+                if (!access || !PrepareClientCache(client)) break;
+                if (allow_network && !book.cover_url.empty() && Board::GetInstance().IsNetworkReady()) {
+                    wr_book_t input{};
+                    FillWrBook(book, input);
+                    char key[WR_IMAGE_KEY_LEN];
+                    if (wr_book_cover(client, &input, key) != WR_OK) continue;
+                }
+                if (wr_image_read(client, book.cover_key.c_str(), ByteCollector::Append, &collector) != WR_OK) continue;
+            }
+            if (!collector.data.empty() &&
+                DecodeImageToL8(collector.data.data(), collector.data.size(), 110, 144,
+                                *image, Cancelled, this) &&
+                !image->empty()) {
+                SaveCoverThumb(book.cover_key, *image);
+                out.push_back(Picture{i, book.cover_key, std::move(image)});
+            }
+        }
+    }
+
     template <class Rows>
     void Sync(wr_client_t* client, const std::string& path) {
         constexpr bool shelf = std::is_same_v<Rows, Shelf>;
@@ -465,6 +654,11 @@ struct Job {
             if constexpr (shelf) {
                 result->shelf = cached;
                 LoadPositions(*result);
+                if (reader_flags >= 0 && (reader_flags & kSortDefault) == 0) {
+                    SortShelfByRecency(*cached, result->positions);
+                }
+                LoadPageCovers(client, *cached, request.first, request.count ? request.count : 5,
+                               false, result->covers);
             } else {
                 result->catalog = cached;
                 result->online = Board::GetInstance().IsNetworkReady();
@@ -494,9 +688,19 @@ struct Job {
         if (stop.load()) return;
         if (rc == WR_OK) {
             final->online = true;
+            const bool saved_ok = Store(path, *rows);
             if constexpr (shelf) {
                 final->shelf = rows;
                 LoadPositions(*final);
+                if (reader_flags >= 0 && (reader_flags & kSortDefault) == 0) {
+                    SortShelfByRecency(*rows, final->positions);
+                }
+                final->covers.clear();
+                LoadPageCovers(client, *rows, request.first, request.count ? request.count : 5,
+                               false, final->covers);
+                unsigned progress_count = 0;
+                for (const auto& item : *rows) if (item.cloud_uid > 0) ++progress_count;
+                ESP_LOGI(kTag, "shelf cloud positions=%u", progress_count);
             } else {
                 final->catalog = rows;
                 final->stored_uids.clear();
@@ -504,8 +708,17 @@ struct Job {
                 final->epub_path.clear();
                 final->cache_bytes = 0;
                 Scan(*rows, *final);
+                if (!stop.load()) {
+                    const auto progress_rc = LoadProgress(client, *final);
+                    if (progress_rc == WR_ERR_AUTH_EXPIRED || progress_rc == WR_ERR_NOT_LOGGED_IN) {
+                        account.clear();
+                        name.clear();
+                        Publish(Status(Explain(progress_rc)));
+                        return;
+                    }
+                }
             }
-            final->message = Store(path, *rows) ? "已同步 · 已缓存" : "已同步 · 未能写入 SD 卡";
+            final->message = saved_ok ? "已同步 · 已缓存" : "已同步 · 未能写入 SD 卡";
         } else if (!wr_client_is_logged_in(client) || rc == WR_ERR_AUTH_EXPIRED) {
             if (rc == WR_ERR_AUTH_EXPIRED && wr_client_is_logged_in(client)) wr_client_logout_local(client);
             account.clear();
@@ -546,15 +759,15 @@ struct Job {
             if (total_pixels >= kMaxChapterImagePixels) continue;
             const int max_w = img.is_inline ? 96 : 620;
             const int max_h = img.is_inline ? 72 : 560;
-            Picture pic{i, {}};
+            auto decoded = std::make_shared<RasterImage>();
             if (DecodeImageToL8(collector.data.data(), collector.data.size(), max_w, max_h,
-                                pic.image, Cancelled, this) && !pic.image.empty()) {
+                                *decoded, Cancelled, this) && !decoded->empty()) {
                 if (img.width <= 0 || img.height <= 0) {
-                    img.width = pic.image.width;
-                    img.height = pic.image.height;
+                    img.width = decoded->width;
+                    img.height = decoded->height;
                 }
-                total_pixels += size_t(pic.image.width) * size_t(pic.image.height);
-                out.emplace_back(std::move(pic));
+                total_pixels += size_t(decoded->width) * size_t(decoded->height);
+                out.push_back(Picture{i, {}, std::move(decoded)});
             }
         }
     }
@@ -693,7 +906,6 @@ struct Job {
 
         wr_book_t wb{};
         FillWrBook(request.book, wb);
-        const std::string bkey = BookKey(request.book);
         const auto progress = RunBatch(chapters, todo, stop, [&](const Chapter& ch, const BatchProgress& p) {
             auto r = Status("", false);
             r->message = "正在缓存 " + std::to_string(p.Done() + 1) + " / " + std::to_string(todo.size()) +
@@ -711,16 +923,18 @@ struct Job {
                 if (!access || !PrepareClientCache(client)) return WR_ERR_STORAGE;
                 rc = wr_offline_save(client, &wb, &wch);
             }
-            if (!stop.load() && rc == WR_ERR_ARCHIVE) {
-                // A missing illustration need not prevent offline text reading.
-                ChapterText plain;
-                rc = FetchText(client, stop, request.book, ch.uid, plain);
-                if (rc == WR_OK && !Store(Folder() + "/ch-" + bkey + "-" + std::to_string(ch.uid) + ".wrt", plain))
-                    return WR_ERR_STORAGE;
+            // Offline downloads must use the offline entitlement. A preview
+            // or a streaming response is never proof of a complete chapter.
+            if (rc == WR_OK && !stop.load()) {
+                uint32_t bytes = 0, crc = 0;
+                rc = wr_offline_stat(client, &wb, ch.uid, &bytes, &crc);
+                if (rc == WR_OK && !bytes) rc = WR_ERR_STORAGE;
             }
             return rc;
         });
         if (stop.load()) return;
+        ESP_LOGI(kTag, "batch saved=%u skipped=%u failed=%u error=%d", unsigned(progress.saved),
+                 unsigned(progress.skipped), unsigned(progress.failed), int(progress.error));
         if (progress.error == WR_ERR_AUTH_EXPIRED || progress.error == WR_ERR_NOT_LOGGED_IN) {
             wr_client_logout_local(client);
             account.clear();
@@ -731,7 +945,7 @@ struct Job {
         auto r = Status("");
         r->progress_done = progress.Done();
         r->progress_total = todo.size();
-        r->retry = progress.failed || progress.error != WR_OK;
+        r->retry = progress.error != WR_ERR_CRYPTO && (progress.failed || progress.error != WR_OK);
         if (progress.error != WR_OK) {
             r->message = Explain(progress.error);
         } else {
@@ -873,33 +1087,7 @@ struct Job {
     void Covers(wr_client_t* client) {
         auto result = Status("");
         if (!request.shelf) { Publish(result); return; }
-        const auto& books = *request.shelf;
-        const size_t end = std::min(books.size(), request.first + request.count);
-        for (size_t i = request.first; i < end && MediaReady(); ++i) {
-            const Book& book = books[i];
-            if (book.cover_key.empty()) continue;
-            ByteCollector collector{{}, 384 * 1024};
-            {
-                SdAccessTransaction access;
-                if (!access || !PrepareClientCache(client)) break;
-                if (!book.cover_url.empty() && Board::GetInstance().IsNetworkReady()) {
-                    wr_book_t input{};
-                    std::snprintf(input.book_id, sizeof(input.book_id), "%s", book.id.c_str());
-                    std::snprintf(input.cover, sizeof(input.cover), "%s", book.cover_url.c_str());
-                    input.version = book.version;
-                    char key[WR_IMAGE_KEY_LEN];
-                    if (wr_book_cover(client, &input, key) != WR_OK) continue;
-                }
-                if (wr_image_read(client, book.cover_key.c_str(), ByteCollector::Append, &collector) != WR_OK) continue;
-            }
-            Picture picture{i, {}};
-            if (!collector.data.empty() &&
-                DecodeImageToL8(collector.data.data(), collector.data.size(), 110, 144,
-                                picture.image, Cancelled, this) &&
-                !picture.image.empty()) {
-                result->covers.emplace_back(std::move(picture));
-            }
-        }
+        LoadPageCovers(client, *request.shelf, request.first, request.count, true, result->covers);
         Publish(result);
     }
 
@@ -922,6 +1110,7 @@ struct Job {
         Client client(wr_client_create(&hal, &config), wr_client_destroy);
         if (!client) throw std::bad_alloc();
         if (request.action == Action::Logout) {
+            upload_cancel.store(true);
             wr_client_logout_local(client.get());
             char buf[WR_MAX_TOKEN_LEN] = {};
             bool failed = false;
@@ -952,7 +1141,8 @@ struct Job {
         name = session.user_name;
         if (request.action == Action::Open || request.action == Action::Login || request.action == Action::Refresh) {
             Settings reader_settings("reader", false);
-            reader_flags = reader_settings.GetInt("wr_flags", kPrefetch) & (kPrefetch | kFooter);
+            constexpr int kFlagsMask = kPrefetch | kFooter | kOpenCatalog | kSortDefault | kNoAutoUpload;
+            reader_flags = reader_settings.GetInt("wr_flags", kPrefetch) & kFlagsMask;
             const int stored_mode = reader_settings.GetInt("wr_font_mode", 0);
             font_mode = (stored_mode == 25 || stored_mode == 30) ? stored_mode : 0;
         }
@@ -964,7 +1154,9 @@ struct Job {
         failure->account = account;
         failure->signed_in = true;
         failure->name = name;
-        if (request.action == Action::Library) {
+        if (request.action == Action::Progress || request.action == Action::Handoff) {
+            Progress(client.get());
+        } else if (request.action == Action::Library) {
             Library();
         } else if (request.action == Action::Inspect || request.action == Action::Remove) {
             Inspect();
@@ -1037,6 +1229,171 @@ void SaveReaderFlags(int flags) try {
         reader_settings.SetInt("wr_flags", flags);
         reader_settings.Commit();
     }, TaskDomain::Storage);
+} catch (const std::bad_alloc&) {}
+
+void CancelUploads() {
+    upload_cancel.store(true);
+    std::lock_guard<std::mutex> lock(upload_sock_mutex);
+    if (upload_socket >= 0) shutdown(upload_socket, SHUT_RDWR);
+}
+
+bool TakeUploadNotice(UploadNotice& out) {
+    std::lock_guard<std::mutex> lock(upload_notice_mutex);
+    if (!has_upload_notice) return false;
+    out = std::move(pending_upload_notice);
+    pending_upload_notice = {};
+    has_upload_notice = false;
+    return true;
+}
+
+bool TakeCloudCheckNotice(CloudCheckNotice& out) {
+    std::lock_guard<std::mutex> lock(check_notice_mutex);
+    if (!has_check_notice) return false;
+    out = std::move(pending_check_notice);
+    pending_check_notice = {};
+    has_check_notice = false;
+    return true;
+}
+
+void CheckProgressAsync(const std::string& account, const Book& book) try {
+    if (account.size() != 32 || account.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        book.id.empty()) return;
+    if (!Board::GetInstance().IsNetworkReady()) return;
+    upload_cancel.store(false);
+    TaskExecutor::Schedule([account, book] {
+        if (upload_cancel.load() || !Board::GetInstance().IsNetworkReady()) return;
+        try {
+            PowerNeedHold network(PowerNeed::ForegroundNetwork);
+            FirmwareMemoryDemand demand(128 * 1024);
+            wr_hal_esp32_cfg_t cfg{};
+            cfg.nvs_namespace = "weread";
+            cfg.use_psram = true;
+            cfg.cancelled = [](void*) { return upload_cancel.load(); };
+            cfg.socket_changed = [](void*, int fd) {
+                std::lock_guard<std::mutex> lock(upload_sock_mutex);
+                upload_socket = fd;
+            };
+            Port port(wr_hal_esp32_create(&cfg), wr_hal_esp32_destroy);
+            if (!port) return;
+            wr_hal_t hal{};
+            wr_hal_esp32_fill(port.get(), &hal);
+            hal.malloc_fn = Allocate;
+            hal.realloc_fn = Resize;
+            wr_config_t config{};
+            config.timeout_ms = 6000;
+            Client client(wr_client_create(&hal, &config), wr_client_destroy);
+            if (!client || !wr_client_is_logged_in(client.get())) return;
+            wr_session_t session{};
+            wr_client_get_session(client.get(), &session);
+            if (Key(session.vid) != account) return;
+
+            wr_progress_t cur{};
+            const auto rc = wr_book_get_progress(client.get(), book.id.c_str(), &cur);
+            if (rc == WR_OK && !upload_cancel.load()) {
+                CloudCheckNotice notice;
+                notice.book_id = book.id;
+                notice.book_version = book.version;
+                notice.cloud = cur;
+                {
+                    std::lock_guard<std::mutex> lock(check_notice_mutex);
+                    pending_check_notice = std::move(notice);
+                    has_check_notice = true;
+                }
+                ESP_LOGI(kTag, "cloud-check=0 present=%d", int(cur.present));
+            }
+        } catch (const std::bad_alloc&) {}
+    }, TaskDomain::WeRead);
+} catch (const std::bad_alloc&) {}
+
+void UploadProgressAsync(UploadRequest req) try {
+    if (req.account.size() != 32 || req.account.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        req.book.id.empty() || req.local.uid < 0 || req.units < 0) return;
+    if (!Board::GetInstance().IsNetworkReady()) return;
+    upload_cancel.store(false);
+    TaskExecutor::Schedule([req = std::move(req)] {
+        if (upload_cancel.load() || !Board::GetInstance().IsNetworkReady()) return;
+        try {
+            PowerNeedHold network(PowerNeed::ForegroundNetwork);
+            FirmwareMemoryDemand demand(128 * 1024);
+            wr_hal_esp32_cfg_t cfg{};
+            cfg.nvs_namespace = "weread";
+            cfg.use_psram = true;
+            cfg.cancelled = [](void*) { return upload_cancel.load(); };
+            cfg.socket_changed = [](void*, int fd) {
+                std::lock_guard<std::mutex> lock(upload_sock_mutex);
+                upload_socket = fd;
+            };
+            Port port(wr_hal_esp32_create(&cfg), wr_hal_esp32_destroy);
+            if (!port) return;
+            wr_hal_t hal{};
+            wr_hal_esp32_fill(port.get(), &hal);
+            hal.malloc_fn = Allocate;
+            hal.realloc_fn = Resize;
+            wr_config_t config{};
+            config.timeout_ms = 6000;
+            Client client(wr_client_create(&hal, &config), wr_client_destroy);
+            if (!client || !wr_client_is_logged_in(client.get())) return;
+            wr_session_t session{};
+            wr_client_get_session(client.get(), &session);
+            if (Key(session.vid) != req.account) return;
+
+            // Conflict guard: never silently overwrite a newer phone reading position.
+            wr_progress_t cur{};
+            const auto get_rc = wr_book_get_progress(client.get(), req.book.id.c_str(), &cur);
+            if (get_rc != WR_OK || upload_cancel.load()) return;
+            const int64_t cloud_ts = NormalizeTimestampSec(cur.updated);
+            const int64_t base_ts = req.has_expected_cloud ? NormalizeTimestampSec(req.expected_cloud.updated) : 0;
+            const int64_t local_ts = NormalizeTimestampSec(req.local.updated);
+            if (cur.present) {
+                if (cur.chapter_uid == req.local.uid && cur.chapter_offset == req.units) return;
+                if (req.has_expected_cloud && !SameProgress(cur, req.expected_cloud) &&
+                    cloud_ts > base_ts && (local_ts == 0 || cloud_ts > local_ts)) {
+                    ESP_LOGI(kTag, "auto-upload skipped: cloud moved ahead");
+                    return;
+                }
+                if (!req.has_expected_cloud && local_ts > 0 && cloud_ts > local_ts) {
+                    ESP_LOGI(kTag, "auto-upload skipped: cloud newer than local");
+                    return;
+                }
+            }
+
+            const std::string tz = LocalTimeZoneOffset();
+            wr_progress_update_t upd{};
+            upd.book_version = req.book.version;
+            upd.chapter_uid = req.local.uid;
+            upd.chapter_idx = req.chapter_idx > 0 ? req.chapter_idx : int(req.local.chapter);
+            upd.chapter_offset = req.units;
+            upd.chapter_progress = std::clamp(req.chapter_progress, 0, 100);
+            upd.progress = std::clamp(req.book_progress, -1, 100);
+            upd.reading_time = std::clamp(req.reading_time, 0, 600);
+            upd.summary = req.summary.c_str();
+            upd.timezone = tz.c_str();
+            const auto rc = wr_book_update_progress(client.get(), req.book.id.c_str(), &upd);
+            if (rc == WR_OK) {
+                const time_t now = std::time(nullptr);
+                const int64_t synced_ts = now >= 1700000000 ? static_cast<int64_t>(now) : req.local.updated;
+                UploadNotice notice;
+                notice.book_id = req.book.id;
+                notice.book_version = req.book.version;
+                notice.uploaded = true;
+                notice.cloud.present = true;
+                notice.cloud.chapter_uid = upd.chapter_uid;
+                notice.cloud.chapter_idx = upd.chapter_idx;
+                notice.cloud.chapter_offset = upd.chapter_offset;
+                notice.cloud.percent = upd.progress >= 0 ? upd.progress : cur.percent;
+                notice.cloud.updated = synced_ts;
+                {
+                    std::lock_guard<std::mutex> lock(upload_notice_mutex);
+                    pending_upload_notice = std::move(notice);
+                    has_upload_notice = true;
+                }
+                ESP_LOGI(kTag, "auto-upload=0 units=%d pct=%d rt=%d",
+                         int(upd.chapter_offset), int(upd.progress), int(upd.reading_time));
+            } else {
+                ESP_LOGW(kTag, "auto-upload=%d", int(rc));
+            }
+        } catch (const std::bad_alloc&) {}
+    }, TaskDomain::WeRead);
 } catch (const std::bad_alloc&) {}
 
 void Cancel() {

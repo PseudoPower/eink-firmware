@@ -420,7 +420,7 @@ void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t open_binding) {
     const auto* app = esp_app_get_description();
     char version[48];
     std::snprintf(version, sizeof(version), LangString_SETTINGS_ABOUT_FW_VER_FMT, app->version);
-#if !CONFIG_METALIO_LINKUI
+#if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_FW, version, OnFirmwareRowClicked);
 #else
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_FW, version, nullptr);

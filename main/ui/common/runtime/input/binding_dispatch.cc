@@ -38,6 +38,7 @@ static uint32_t s_ptt = 0;
 #endif
 static uint32_t s_long = 0;
 static uint32_t s_cancelled = 0;
+static uint32_t s_down_dispatched = 0;  // 已在 PressDown 立即响应的纯翻页实体键，松手 Click 不重复执行
 #if !CONFIG_METALIO_READER
 static int s_unmuted_volume = 50;
 #endif
@@ -232,6 +233,7 @@ void BindingDispatch(BindingKey key, InputAction action) {
     const uint32_t bit = uint32_t{1} << static_cast<unsigned>(key);
     if (action == InputCancel) {
         s_cancelled |= bit;
+        s_down_dispatched &= ~bit;
         Release(key);
         return;
     }
@@ -239,8 +241,23 @@ void BindingDispatch(BindingKey key, InputAction action) {
         s_cancelled &= ~bit;
         s_held |= bit;
         s_long &= ~bit;
+        s_down_dispatched &= ~bit;
         if (!UiInputNavigationBlocked()) {
             PowerPolicy::GetInstance().NotifyUserActivity();
+            // 右侧实体翻页键未绑定独立长按动作时，按下即翻页（0ms 松手/双击等待）；长按连翻仍由 InputLongPress 接管。
+            const bool phys_page_key = (key == BindingKey::VolumeUp || key == BindingKey::VolumeDown);
+            if (phys_page_key && std::strcmp(VkKey_ActiveScreen(), "onboarding") != 0 &&
+                KeyBindingsGet(key, true) == 0) {
+                const BindingMask mask = KeyBindingsGet(key, false);
+                if (mask == BindingBit(BindingAction::Previous) || mask == BindingBit(BindingAction::Next)) {
+                    s_down_dispatched |= bit;
+                    const int direction = Has(mask, BindingAction::Previous) ? -1 : 1;
+                    if (!UiModal::HandleInput(ModalInputFor(mask), direction)) {
+                        PowerCpuWorkHold cpu_work;
+                        Execute(key, mask, false);
+                    }
+                }
+            }
         }
         return;
     }
@@ -249,16 +266,22 @@ void BindingDispatch(BindingKey key, InputAction action) {
         return;
     }
     if ((s_cancelled & bit) || UiInputNavigationBlocked()) {
+        s_down_dispatched &= ~bit;
         return;
     }
     const bool long_press = action == InputLongPress;
     if (!long_press && action != InputClick && action != InputDoubleClick) {
         return;
     }
+    if (!long_press && (s_down_dispatched & bit)) {
+        s_down_dispatched &= ~bit;
+        return;
+    }
     if (!long_press && (s_long & bit)) {
         return;
     }
     if (long_press) {
+        s_down_dispatched &= ~bit;
         s_long |= bit;
         constexpr uint32_t volume_keys = (uint32_t{1} << static_cast<unsigned>(BindingKey::VolumeUp)) |
                                          (uint32_t{1} << static_cast<unsigned>(BindingKey::VolumeDown));
@@ -365,6 +388,7 @@ void BindingDispatchCancelAll() {
     s_held = 0;
     s_long = 0;
     s_cancelled = UINT32_MAX;
+    s_down_dispatched = 0;
     s_repeat_key = BindingKey::Count;
 #if !CONFIG_METALIO_READER
     if (s_ptt) {

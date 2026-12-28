@@ -50,11 +50,59 @@ struct EpdRefreshGrayRefresh {
     uint32_t navigation_at_dequeue = 0; // 检查已被目标页提交清除的导航请求
 };
 
+struct EpdPhysBox {
+    int bx1 = 1;
+    int by1 = 1;
+    int bx2 = 0;
+    int by2 = 0;
+
+    bool Empty() const {
+        return bx1 > bx2 || by1 > by2;
+    }
+
+    void Reset() {
+        bx1 = 1;
+        by1 = 1;
+        bx2 = 0;
+        by2 = 0;
+    }
+
+    bool Covers(const EpdPhysBox& other) const {
+        if (other.Empty()) {
+            return true;
+        }
+        if (Empty()) {
+            return false;
+        }
+        return bx1 <= other.bx1 && by1 <= other.by1 && bx2 >= other.bx2 && by2 >= other.by2;
+    }
+
+    void Union(const EpdPhysBox& other) {
+        if (other.Empty()) {
+            return;
+        }
+        if (Empty()) {
+            *this = other;
+            return;
+        }
+        if (other.bx1 < bx1) bx1 = other.bx1;
+        if (other.by1 < by1) by1 = other.by1;
+        if (other.bx2 > bx2) bx2 = other.bx2;
+        if (other.by2 > by2) by2 = other.by2;
+    }
+};
+
 static uint8_t *render_fb, *pending_fb, *effect_fb;
+static uint8_t* fb_slots[3]{};
+static int render_slot = 0, pending_slot = 1, front_slot = 2, latest_slot = 0;
+static EpdPhysBox slot_stale[3]{};
+static EpdPhysBox render_written{};
+static size_t fb_row_bytes = 0;
 static uint8_t* effect_source_fb;
 static EpdRippleColumn* ripple_columns;
 static size_t fb_bytes;
 static SemaphoreHandle_t mailbox;
+static SemaphoreHandle_t render_owner_sem;
 static TaskHandle_t worker;
 static std::atomic<int> refresh_profile{BOARD_REFRESH_PROFILE_DEFAULT};
 static std::atomic<int> full_refresh_count{BOARD_DISPLAY_PARTIALS_PER_FULL};
@@ -77,7 +125,9 @@ static int pending_turn;
 static int pending_orient = 0;
 static uint32_t submitted;
 static uint32_t drawing_sequence;  // 仅刷新任务写入，用于关联一次提交中的多次绘制
-static std::atomic<uint32_t> completed{0}, updates{0}, errors{0}, coalesced{0}, last_ms{0};
+static std::atomic<uint32_t> completed{0}, updates{0}, errors{0}, coalesced{0}, last_ms{0}, last_prep_ms{0};
+static std::atomic<int64_t> last_done_us{0};
+static int64_t current_frame_submit_us = 0;
 static int completed_error; // 由邮箱锁保护，与刷新完成序号同时发布
 static std::atomic<int> last_error{0}, last_mode{0}, partials{0}, effect{1}, next_turn{0};
 // Testing an animation must not enable it for ordinary book navigation.
@@ -92,17 +142,28 @@ static int64_t pending_at = 0;
 static std::atomic<bool> busy{false}, test_active{false}, stop_test{false};
 static std::atomic<unsigned> render_owner{0};              // 0 为空闲，1 为 UI 构建/绘制，2 为物理更新。
 static std::atomic<bool> panel_requested{false};           // 更新任务等待交接时阻止新的 UI 绘制。
+static std::atomic<bool> notify_worker_on_ui_end{false};   // UI 渲染区内提交时延后到释放闸门后再唤醒刷新任务。
 static std::atomic<TaskHandle_t> ui_render_task{nullptr};  // UI 构建/绘制区所属任务。
 static unsigned ui_render_depth;                           // 仅所属任务访问，最外层结束后才归还物理更新权限。
 
 class EpdRefreshPanelRenderGuard {
 public:
     EpdRefreshPanelRenderGuard() {
-        panel_requested.store(true, std::memory_order_release);
         unsigned expected = 0;
-        while (!render_owner.compare_exchange_weak(expected, 2, std::memory_order_acq_rel)) {
+        if (render_owner.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
+            return;
+        }
+        panel_requested.store(true, std::memory_order_release);
+        for (;;) {
             expected = 0;
-            vTaskDelay(1);
+            if (render_owner.compare_exchange_weak(expected, 2, std::memory_order_acq_rel)) {
+                break;
+            }
+            if (render_owner_sem) {
+                xSemaphoreTake(render_owner_sem, 1);
+            } else {
+                vTaskDelay(1);
+            }
         }
         panel_requested.store(false, std::memory_order_release);
     }
@@ -306,6 +367,11 @@ static EpdDrawError Draw(EpdiyHighlevelState* hl, int mode, bool full, bool clea
     } log_storage_guard;
 
     const int64_t start = esp_timer_get_time();
+    if (current_frame_submit_us > 0) {
+        const int64_t prep = start - current_frame_submit_us;
+        last_prep_ms.store(prep > 0 ? static_cast<uint32_t>(prep / 1000) : 0, std::memory_order_relaxed);
+        current_frame_submit_us = 0;
+    }
     const bool navigation_before_draw = navigation_pending.load(std::memory_order_acquire);
     if (gray.deferred_by_navigation && (navigation_before_draw ||
         navigation_generation.load(std::memory_order_acquire) != gray.navigation_at_dequeue)) {
@@ -547,6 +613,8 @@ static void Worker(void*) {
         EpdRefreshTestJob job{};
         xSemaphoreTake(mailbox, portMAX_DELAY);
         const uint32_t navigation_at_dequeue = navigation_generation.load(std::memory_order_acquire);
+        bool swapped_front = false;
+        int64_t dequeued_submit_us = 0;
         if (submitted != consumed && !navigation_pending.load(std::memory_order_acquire)) {
             // 合并切页构建与状态更新，仅等待合并窗口的剩余时间。
             if (pending_screen_change) {
@@ -558,7 +626,15 @@ static void Worker(void*) {
                     continue;
                 }
             }
-            memcpy(hl->front_fb, pending_fb, fb_bytes);
+            if (!test_active.load() && pattern < 0) {
+                std::swap(front_slot, pending_slot);
+                pending_fb = fb_slots[pending_slot];
+                hl->front_fb = fb_slots[front_slot];
+                swapped_front = true;
+            } else {
+                memcpy(hl->front_fb, fb_slots[pending_slot], fb_bytes);
+            }
+            dequeued_submit_us = pending_at;
             sequence = submitted;
             full = pending_full;
             stream = pending_stream;
@@ -589,6 +665,7 @@ static void Worker(void*) {
         }
         xSemaphoreGive(mailbox);
         drawing_sequence = sequence;
+        current_frame_submit_us = frame ? dequeued_submit_us : 0;
         const bool persist_screen_settings = save_screen_settings.exchange(false);
         const int selected_profile = refresh_profile.load();
         if (selected_profile != applied_profile) {
@@ -744,9 +821,15 @@ static void Worker(void*) {
                 // 保留序号与目标缓冲供切页提交覆盖；导航若被撤销则仍可处理旧页补充帧。
                 xSemaphoreTake(mailbox, portMAX_DELAY);
                 if (submitted == sequence) {
+                    if (swapped_front) {
+                        std::swap(front_slot, pending_slot);
+                        pending_fb = fb_slots[pending_slot];
+                        hl->front_fb = fb_slots[front_slot];
+                    }
                     pending_details = true;
                 }
                 xSemaphoreGive(mailbox);
+                current_frame_submit_us = 0;
                 busy.store(false);
                 continue;
             }
@@ -778,6 +861,7 @@ static void Worker(void*) {
             xSemaphoreTake(mailbox, portMAX_DELAY);
             completed_error = frame_error;
             consumed = sequence;
+            last_done_us.store(esp_timer_get_time(), std::memory_order_release);
             completed.store(consumed, std::memory_order_release);
             xSemaphoreGive(mailbox);
         }
@@ -830,6 +914,32 @@ void EpdEndUiRender() {
     }
     ui_render_task.store(nullptr, std::memory_order_release);
     render_owner.store(0, std::memory_order_release);
+    if (panel_requested.load(std::memory_order_acquire) && render_owner_sem) {
+        xSemaphoreGive(render_owner_sem);
+    }
+    if (notify_worker_on_ui_end.exchange(false, std::memory_order_acq_rel) && worker) {
+        xTaskNotifyGive(worker);
+    }
+}
+
+static EpdPhysBox FullPanelBox() {
+    return {0, 0, epd_width() / 2 - 1, epd_height() - 1};
+}
+
+static void SyncSlotLocked(int dst_slot) {
+    const EpdPhysBox& stale = slot_stale[dst_slot];
+    if (stale.Empty() || dst_slot == latest_slot) {
+        slot_stale[dst_slot].Reset();
+        return;
+    }
+    const int y1 = std::max(0, stale.by1);
+    const int y2 = std::min(epd_height() - 1, stale.by2);
+    if (y1 <= y2 && fb_slots[dst_slot] && fb_slots[latest_slot]) {
+        const size_t offset = static_cast<size_t>(y1) * fb_row_bytes;
+        const size_t copy_bytes = static_cast<size_t>(y2 - y1 + 1) * fb_row_bytes;
+        memcpy(fb_slots[dst_slot] + offset, fb_slots[latest_slot] + offset, copy_bytes);
+    }
+    slot_stale[dst_slot].Reset();
 }
 
 bool EpdRefreshInit() {
@@ -870,7 +980,8 @@ bool EpdRefreshInit() {
     }
     ESP_LOGI(TAG, "S31 pixel/LUT/mask verified");
     #endif
-    fb_bytes = static_cast<size_t>(epd_width() / 2) * epd_height();
+    fb_row_bytes = static_cast<size_t>(epd_width() / 2);
+    fb_bytes = fb_row_bytes * epd_height();
     // EPDiy's vector difference routine requires 16-byte-aligned source buffers.
     render_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     pending_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -885,22 +996,64 @@ bool EpdRefreshInit() {
         ESP_LOGW(TAG, "vertical ripple disabled: no source-frame memory");
     }
     mailbox = xSemaphoreCreateMutex();
-    if (!render_fb || !pending_fb || !mailbox) {
+    render_owner_sem = xSemaphoreCreateBinary();
+    auto* hl = EpdPanel_GetHighlevelState();
+    if (!render_fb || !pending_fb || !mailbox || !render_owner_sem || !hl || !hl->front_fb) {
         return false;
     }
     memset(render_fb, 255, fb_bytes);
     memset(pending_fb, 255, fb_bytes);
+    fb_slots[0] = render_fb;
+    fb_slots[1] = pending_fb;
+    fb_slots[2] = hl->front_fb;
+    render_slot = 0;
+    pending_slot = 1;
+    front_slot = 2;
+    latest_slot = 0;
+    for (auto& box : slot_stale) {
+        box.Reset();
+    }
+    render_written.Reset();
     // 相间推进优先于 UI，仍由更高优先级的供数任务抢占。
     return FirmwareCreateTask(Worker, "epd_refresh", 6144, nullptr, configMAX_PRIORITIES - 2, &worker, 1, 0) ==
            pdPASS;
 }
 
 uint8_t* EpdRenderBuffer() {
-    return render_fb;
+    if (!mailbox) {
+        return render_fb;
+    }
+    xSemaphoreTake(mailbox, portMAX_DELAY);
+    SyncSlotLocked(render_slot);
+    render_written = FullPanelBox();
+    uint8_t* ptr = fb_slots[render_slot];
+    render_fb = ptr;
+    xSemaphoreGive(mailbox);
+    return ptr;
+}
+
+uint8_t* EpdRenderBufferForRect(int cov_bx1, int cov_py1, int cov_bx2, int cov_py2, int touch_bx1, int touch_py1,
+                                int touch_bx2, int touch_py2, bool single_pass) {
+    if (!mailbox) {
+        return render_fb;
+    }
+    const EpdPhysBox cov{cov_bx1, cov_py1, cov_bx2, cov_py2};
+    const EpdPhysBox touch{touch_bx1, touch_py1, touch_bx2, touch_py2};
+    xSemaphoreTake(mailbox, portMAX_DELAY);
+    if (single_pass && !slot_stale[render_slot].Empty() && cov.Covers(slot_stale[render_slot])) {
+        slot_stale[render_slot].Reset();
+    } else {
+        SyncSlotLocked(render_slot);
+    }
+    render_written.Union(touch);
+    uint8_t* ptr = fb_slots[render_slot];
+    render_fb = ptr;
+    xSemaphoreGive(mailbox);
+    return ptr;
 }
 
 EpdFrameBuffer EpdGetFrameBuffer() {
-    return {render_fb, epd_width(), epd_height(), epd_width() / 2, 4};
+    return {EpdRenderBuffer(), epd_width(), epd_height(), epd_width() / 2, 4};
 }
 
 uint32_t EpdSubmit(bool full, bool stream, bool restore_light, bool details) {
@@ -911,7 +1064,23 @@ uint32_t EpdSubmit(bool full, bool stream, bool restore_light, bool details) {
     if (submitted != completed.load()) {
         ++coalesced;
     }
-    memcpy(pending_fb, render_fb, fb_bytes);
+    if (test_active.load() || pattern >= 0) {
+        SyncSlotLocked(render_slot);
+        memcpy(fb_slots[pending_slot], fb_slots[render_slot], fb_bytes);
+        slot_stale[pending_slot].Reset();
+        latest_slot = pending_slot;
+        render_written.Reset();
+    } else if (!render_written.Empty()) {
+        slot_stale[pending_slot].Union(render_written);
+        slot_stale[front_slot].Union(render_written);
+        std::swap(render_slot, pending_slot);
+        render_fb = fb_slots[render_slot];
+        pending_fb = fb_slots[pending_slot];
+        latest_slot = pending_slot;
+        render_written.Reset();
+    } else if (pending_slot != latest_slot) {
+        SyncSlotLocked(pending_slot);
+    }
     pending_full |= full;
     pending_stream = stream;
     pending_light |= restore_light;
@@ -937,7 +1106,11 @@ uint32_t EpdSubmit(bool full, bool stream, bool restore_light, bool details) {
     pending_orient = DisplayUiGetOrient();
     uint32_t seq = ++submitted;
     xSemaphoreGive(mailbox);
-    xTaskNotifyGive(worker);
+    if (ui_render_task.load(std::memory_order_acquire) == xTaskGetCurrentTaskHandle()) {
+        notify_worker_on_ui_end.store(true, std::memory_order_release);
+    } else {
+        xTaskNotifyGive(worker);
+    }
     return seq;
 }
 
@@ -987,7 +1160,9 @@ EpdRefreshStats EpdGetStats() {
             tests_completed.load(),
             test_ms.load(),
             test_frames.load(),
-            test_mode.load()};
+            test_mode.load(),
+            last_prep_ms.load(),
+            last_done_us.load()};
 }
 
 void EpdSetEffect(EpdEffect value) {

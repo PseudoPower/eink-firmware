@@ -42,6 +42,7 @@ struct Collector {
 
 using Ids = Collector<std::vector<std::string>>;
 bool AddId(const wr_shelf_id_t* item, void* ctx) {
+    if (item->type != 0) return true;
     return static_cast<Ids*>(ctx)->Append([&] { return item->book_id; });
 }
 
@@ -50,7 +51,9 @@ bool AddBook(const wr_book_t* item, void* ctx) {
         char key[WR_IMAGE_KEY_LEN] = {};
         wr_book_cover_key(item, key);
         return Book{item->book_id, item->title, item->author, key, item->cover,
-                    item->version, item->chapter_size, std::clamp<int>(item->progress_percent, 0, 100), item->format};
+                    item->version, item->chapter_size, std::clamp<int>(item->progress_percent, 0, 100), item->format,
+                    item->progress_chapter_uid, item->progress_chapter_idx, item->progress_chapter_offset,
+                    item->read_update_time};
     });
 }
 
@@ -66,7 +69,9 @@ bool Encode(cJSON* j, const Book& b) {
     return cJSON_AddStringToObject(j, "id", b.id.c_str()) && cJSON_AddStringToObject(j, "title", b.title.c_str()) &&
            cJSON_AddStringToObject(j, "author", b.author.c_str()) && cJSON_AddStringToObject(j, "cover", b.cover_key.c_str()) &&
            cJSON_AddNumberToObject(j, "version", b.version) && cJSON_AddNumberToObject(j, "count", b.chapters) &&
-           cJSON_AddNumberToObject(j, "progress", b.progress) && cJSON_AddNumberToObject(j, "format", b.format);
+           cJSON_AddNumberToObject(j, "progress", b.progress) && cJSON_AddNumberToObject(j, "format", b.format) &&
+           cJSON_AddNumberToObject(j, "cloudUid", b.cloud_uid) && cJSON_AddNumberToObject(j, "cloudIdx", b.cloud_index) &&
+           cJSON_AddNumberToObject(j, "cloudOffset", b.cloud_offset) && cJSON_AddNumberToObject(j, "cloudTime", b.cloud_updated);
 }
 
 bool Encode(cJSON* j, const Chapter& ch) {
@@ -95,6 +100,14 @@ bool Decode(const cJSON* j, Book& b) {
     if (cJSON_HasObjectItem(j, "format") &&
         (!Number(j, "format", format) || format < WR_FORMAT_UNKNOWN || format > WR_FORMAT_PDF)) return false;
     b.format = static_cast<wr_book_format_t>(format);
+    if (cJSON_HasObjectItem(j, "cloudUid")) {
+        auto* t = cJSON_GetObjectItemCaseSensitive(j, "cloudTime");
+        if (!Number(j, "cloudUid", b.cloud_uid) || !Number(j, "cloudIdx", b.cloud_index) ||
+            !Number(j, "cloudOffset", b.cloud_offset) || !cJSON_IsNumber(t) ||
+            !(t->valuedouble >= 0 && t->valuedouble < 9e15)) return false;
+        b.cloud_updated = static_cast<int64_t>(t->valuedouble);
+        if (t->valuedouble != b.cloud_updated) return false;
+    }
     return Text(j, "id", WR_MAX_BOOK_ID_LEN, b.id) && !b.id.empty() &&
            Text(j, "title", WR_MAX_TITLE_LEN, b.title) && Text(j, "author", WR_MAX_AUTHOR_LEN, b.author) &&
            Text(j, "cover", WR_IMAGE_KEY_LEN, b.cover_key) &&
@@ -204,6 +217,7 @@ wr_err_t FetchShelf(wr_client_t* client, const std::atomic<bool>& stop, Shelf& o
         }
     }
     if (stop.load()) return WR_ERR_ABORTED;
+    for (size_t i = 0; i < books.rows.size(); ++i) books.rows[i].shelf_order = i;
     out.swap(books.rows);
     return WR_OK;
 }
@@ -221,6 +235,10 @@ wr_err_t FetchCatalog(wr_client_t* client, const std::atomic<bool>& stop, const 
 
 bool WriteSnapshot(FILE* f, const Shelf& rows) { return Save(f, rows, "shelf"); }
 bool WriteSnapshot(FILE* f, const Catalog& rows) { return Save(f, rows, "catalog"); }
-bool ReadSnapshot(FILE* f, Shelf& out) { return Load(f, out, "shelf", kMaxBooks); }
+bool ReadSnapshot(FILE* f, Shelf& out) {
+    if (!Load(f, out, "shelf", kMaxBooks)) return false;
+    for (size_t i = 0; i < out.size(); ++i) out[i].shelf_order = i;
+    return true;
+}
 bool ReadSnapshot(FILE* f, Catalog& out) { return Load(f, out, "catalog", kMaxChapters); }
 }  // namespace WeRead

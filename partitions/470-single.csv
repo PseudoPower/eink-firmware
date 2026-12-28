@@ -1,0 +1,10 @@
+# ESP-IDF Partition Table — 470 Single-Slot Mainline Reader (16 MiB)
+# Name,      Type, SubType,  Offset,    Size,    Flags
+nvs,         data, nvs,      0x9000,    24K,
+otadata,     data, ota,      0xf000,    8K,
+phy_init,    data, phy,      0x11000,   4K,
+ota_0,       app,  ota_0,    0x20000,   4480K,
+resources,   data, spiffs,   0x480000,  384K,
+coredump,    data, coredump, 0x4E0000,  64K,
+font_data,   data, 0x40,     0x4F0000,  1088K,
+user_font,   data, 0x41,     0x600000,  10M,

@@ -2,7 +2,7 @@
 
 本仓库保留 [Metalio 2.0.94 原始提交](https://github.com/CloudZao/Metalio-E-INK4-Plus/tree/8c3359f45a3ce88080d84ea584dce69afa112ff4) 和原厂构建入口。本文对应 470 国内版、ESP32-S31 和 16 MB Flash。普通版 397 使用 ESP32-S3，两者镜像不可混用。
 
-**原机运行 LinkUI 的单槽 470 请先看[单槽实验版说明](470-reader-linkui.md)。** 本页的整机烧录步骤仅适用于已核验的双槽布局。单槽设备使用这些步骤会覆盖原机引导、分区和数据。
+**原机运行 LinkUI 的单槽 470 请先看[单槽实验版说明](470-reader-linkui.md)（无损验硬件）或[单槽主力版说明](470-reader-single.md)（持久化 Flash NVS + 10 MiB ROM 字库分区）。** 本页的整机烧录步骤仅适用于已核验的双槽布局。单槽设备使用这些步骤会覆盖原机引导、分区和数据。
 
 ## 获取源码
 

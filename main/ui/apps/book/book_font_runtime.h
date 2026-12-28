@@ -49,5 +49,8 @@ void ReleaseBookFont(bool cancel_prepared = true);
 /** @brief 预热当前页用到的字形 */
 bool PrewarmPageFont(const Page* page, const std::atomic<bool>* cancelled = nullptr);
 
+/** @brief 预热一段 UTF-8 文本用到的正文字形（支持 TTF 与 .ef），线程安全。 */
+bool PrewarmBookFontText(const char* utf8, size_t len, const std::atomic<bool>* cancelled = nullptr);
+
 /** @brief 按可见正文和阅读偏好同步显示抗锯齿状态。 */
 void BookReaderPrefsSyncGlyphAa(int text_visible);

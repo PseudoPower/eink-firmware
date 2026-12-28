@@ -46,6 +46,15 @@ config METALIO_LINKUI
         Keep the original bootloader and all data partitions. Use RAM-backed
         NVS and application-embedded UI resources. No in-place updates.
 
+config METALIO_SINGLE_SLOT
+    bool "Single-slot 470 reader with 10 MiB ROM user_font partition"
+    depends on METALIO_READER && !METALIO_LINKUI
+    default n
+    help
+        Use a single 4.375 MiB app slot with persistent Flash NVS, a trimmed
+        base UI font_data partition, and a dedicated 10 MiB user_font partition
+        for zero-copy mmap TTF/OTF fonts flashed from the SD card.
+
 # 兼容已有代码使用的国际版板型符号，不再作为独立硬件选项。
 config BOARD_TYPE_METALIO_E_INK4_PLUS_GLOBAL
     bool

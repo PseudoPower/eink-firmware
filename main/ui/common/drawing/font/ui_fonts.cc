@@ -13,6 +13,7 @@
 #include <esp_timer.h>
 #include "ui_fonts.h"
 #include "fontpack_lvgl.h"
+#include "rom_font.h"
 #include "ttf_runtime.h"
 #include "assets/lang_config.h"
 #include "boards/common/storage/sd_access.h"
@@ -39,8 +40,10 @@ static constexpr unsigned kUiFontCount = sizeof(kUiFontSpecs) / sizeof(kUiFontSp
 static_assert(kUiFontCount == static_cast<unsigned>(UiFontRole::Caption) + 1);
 
 struct UiFontResource {
-    char file[SD_FILE_NAME_CAPACITY] = {}; // fonts_ttf 内的文件名
+    char file[SD_FILE_NAME_CAPACITY] = {}; // fonts_ttf 内的文件名，或 @rom.ttf
     unsigned generation = 0; // 字体加载时的 SD 挂载代次，发布后保持不变
+    uint32_t rom_generation = 0; // ROM 字体代次
+    bool from_rom = false; // 来自 user_font Flash mmap，不依赖 SD 卡
     TtfRuntime* fonts[2] = {}; // 正文及辅助字号，字号相同则共用实例
     lv_font_t preview{}; // 预览控件引用的稳定字体对象
 
@@ -200,7 +203,7 @@ static bool PublishFont(const UiFontResourcePtr& resource, uint32_t revision, bo
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(s_font_mutex);
-        const bool available = !resource->file[0] ||
+        const bool available = !resource->file[0] || resource->from_rom ||
             (resource->generation == SdAccessMountGeneration() && !SdAccessIsQuiescing());
         if (available && (!restore || revision == s_revision)) {
             reused = s_current == resource;
@@ -226,17 +229,26 @@ static bool PublishFont(const UiFontResourcePtr& resource, uint32_t revision, bo
             lv_obj_invalidate(lv_screen_active());
         }
         ESP_LOGI("UiFont", "operation=%s result=ready source=%s reused=%d", restore ? "restore" : "apply",
-                 resource->file[0] ? "sd_ttf" : "builtin", reused ? 1 : 0);
-        ScreenShowToast(LangString_SETTINGS_SYSTEM_FONT_APPLIED_SUCCESSFULLY);
+                 resource->from_rom ? "rom_ttf" : (resource->file[0] ? "sd_ttf" : "builtin"), reused ? 1 : 0);
+        if (!restore) {
+            ScreenShowToast(LangString_SETTINGS_SYSTEM_FONT_APPLIED_SUCCESSFULLY);
+        }
     }
     return applied;
 }
 
 static bool DropUnavailableFont(uint32_t revision, unsigned generation) {
-    const auto status = SdAccessStatus();
-    if ((status && status.stage != StorageStage::Mount) || SdAccessIsQuiescing() ||
-        generation != SdAccessMountGeneration()) {
-        return false;
+    bool is_rom = false;
+    {
+        std::lock_guard<std::mutex> lock(s_font_mutex);
+        is_rom = RomFontIsFile(s_requested_font);
+    }
+    if (!is_rom) {
+        const auto status = SdAccessStatus();
+        if ((status && status.stage != StorageStage::Mount) || SdAccessIsQuiescing() ||
+            generation != SdAccessMountGeneration()) {
+            return false;
+        }
     }
     auto* adapter = LVAdapterDisplay::Instance();
     if (!adapter) {
@@ -250,7 +262,8 @@ static bool DropUnavailableFont(uint32_t revision, unsigned generation) {
     {
         std::lock_guard<std::mutex> lock(s_font_mutex);
         if (revision != s_revision || !s_requested_font[0] ||
-            (s_current && s_current->generation == generation)) {
+            (!is_rom && s_current && s_current->generation == generation) ||
+            (is_rom && s_current && s_current->from_rom)) {
             return false;
         }
         previous = std::move(s_current);
@@ -272,7 +285,7 @@ static void RefreshFontSource(unsigned generation) {
     const bool paused = SdAccessIsQuiescing();
     {
         std::lock_guard<std::mutex> lock(s_font_mutex);
-        const bool use_builtin = s_current && s_current->file[0] &&
+        const bool use_builtin = s_current && s_current->file[0] && !s_current->from_rom &&
             (paused || s_current->generation != generation);
         changed = s_use_builtin != use_builtin;
         if (changed) {
@@ -321,11 +334,14 @@ UiFontResourcePtr UiFontLoadFile(const char* file, bool preview_only, int* error
         }
         return {};
     }
+    const bool rom = RomFontIsFile(file);
     const unsigned generation = SdAccessMountGeneration();
+    const RomFontInfo rom_info = rom ? RomFontQuery() : RomFontInfo{};
     {
         std::lock_guard<std::mutex> lock(s_font_mutex);
         if (s_current && std::strcmp(s_current->file, file) == 0) {
-            if (!file[0] || s_current->generation == generation) {
+            if (!file[0] || (rom ? (s_current->from_rom && s_current->rom_generation == rom_info.generation)
+                                 : s_current->generation == generation)) {
                 return s_current;
             }
         }
@@ -334,6 +350,32 @@ UiFontResourcePtr UiFontLoadFile(const char* file, bool preview_only, int* error
     std::snprintf(resource->file, sizeof(resource->file), "%s", file);
     if (!file[0]) {
         resource->preview = *BuiltinFonts()[0];
+        return resource;
+    }
+    if (rom) {
+        if (!rom_info.installed || !RomFontEnsureMapped()) {
+            if (error) {
+                *error = 0x01;
+            }
+            return {};
+        }
+        resource->from_rom = true;
+        resource->rom_generation = rom_info.generation;
+        resource->fonts[0] = TtfRuntimeOpen(kRomFontFile, GetUiResourceProfile().ui_font_size,
+                                            TtfRuntimeUse::SystemUi, error);
+        if (!resource->fonts[0]) {
+            return {};
+        }
+        resource->fonts[1] = preview_only || GetUiResourceProfile().ui_font_size == GetUiResourceProfile().ui_caption_font_size
+            ? resource->fonts[0]
+            : TtfRuntimeOpen(kRomFontFile, GetUiResourceProfile().ui_caption_font_size, TtfRuntimeUse::SystemUi, error);
+        if (!resource->fonts[1]) {
+            return {};
+        }
+        resource->preview = *TtfRuntimeFont(resource->fonts[0]);
+        resource->preview.line_height = BuiltinFonts()[0]->line_height;
+        resource->preview.base_line = BuiltinFonts()[0]->base_line;
+        resource->preview.fallback = BuiltinFonts()[0];
         return resource;
     }
     SdAccessTransaction transaction;
@@ -375,7 +417,7 @@ UiFontResourcePtr UiFontLoadFile(const char* file, bool preview_only, int* error
 }
 
 const lv_font_t* UiFontPreview(const UiFontResourcePtr& resource) {
-    return resource && (!resource->file[0] || resource->generation == SdAccessMountGeneration())
+    return resource && (!resource->file[0] || resource->from_rom || resource->generation == SdAccessMountGeneration())
         ? &resource->preview : nullptr;
 }
 
@@ -409,38 +451,54 @@ void UiFontPoll() try {
     }
     static unsigned attempted_generation = UINT32_MAX;
     static uint32_t attempted_revision = UINT32_MAX;
+    static uint32_t attempted_rom_gen = UINT32_MAX;
     const unsigned generation = SdAccessMountGeneration();
     RefreshFontSource(generation);
     if (s_restore_interrupted.exchange(false, std::memory_order_acq_rel)) {
         attempted_generation = UINT32_MAX;
+        attempted_rom_gen = UINT32_MAX;
     }
     char file[SD_FILE_NAME_CAPACITY];
     uint32_t revision;
+    bool rom_requested = false;
+    uint32_t rom_gen = 0;
     {
         std::lock_guard<std::mutex> lock(s_font_mutex);
-        if (!s_requested_font[0] || (s_current && std::strcmp(s_current->file, s_requested_font) == 0 &&
-                                     s_current->generation == generation)) {
+        if (!s_requested_font[0]) {
+            return;
+        }
+        rom_requested = RomFontIsFile(s_requested_font);
+        if (rom_requested) {
+            rom_gen = RomFontQuery().generation;
+            if (s_current && s_current->from_rom && s_current->rom_generation == rom_gen) {
+                return;
+            }
+        } else if (s_current && std::strcmp(s_current->file, s_requested_font) == 0 &&
+                   s_current->generation == generation) {
             return;
         }
         std::snprintf(file, sizeof(file), "%s", s_requested_font);
         revision = s_revision;
     }
-    if (SdAccessIsQuiescing()) {
+    if (!rom_requested && SdAccessIsQuiescing()) {
         return;
     }
     if (s_restore_busy.load(std::memory_order_acquire) || esp_timer_get_time() < s_restore_retry_at ||
-        (attempted_generation == generation && attempted_revision == revision)) {
+        (rom_requested ? (attempted_rom_gen == rom_gen && attempted_revision == revision)
+                       : (attempted_generation == generation && attempted_revision == revision))) {
         return;
     }
-    const auto status = SdAccessStatus();
-    if (status) {
-        if (status.stage == StorageStage::Mount) {
-            if (DropUnavailableFont(revision, generation)) {
-                attempted_generation = generation;
-                attempted_revision = revision;
+    if (!rom_requested) {
+        const auto status = SdAccessStatus();
+        if (status) {
+            if (status.stage == StorageStage::Mount) {
+                if (DropUnavailableFont(revision, generation)) {
+                    attempted_generation = generation;
+                    attempted_revision = revision;
+                }
             }
+            return;
         }
-        return;
     }
     s_restore_busy.store(true, std::memory_order_release);
     if (!TaskExecutor::Schedule([file = std::string(file), revision, generation] {
@@ -463,10 +521,44 @@ void UiFontPoll() try {
         s_restore_retry_at = esp_timer_get_time() + 5000000;
         return;
     }
-    attempted_generation = generation;
+    if (rom_requested) {
+        attempted_rom_gen = rom_gen;
+    } else {
+        attempted_generation = generation;
+    }
     attempted_revision = revision;
 } catch (const std::bad_alloc&) {
     s_restore_busy.store(false, std::memory_order_release);
     s_restore_retry_at = esp_timer_get_time() + 5000000;
     ESP_LOGE("UiFont", "operation=restore stage=schedule result=no_memory");
+}
+
+bool UiFontReleaseRomForWrite() {
+    auto* adapter = LVAdapterDisplay::Instance();
+    if (!adapter) {
+        return false;
+    }
+    DisplayLockGuard ui_lock(adapter);
+    if (!ui_lock) {
+        return false;
+    }
+    UiFontResourcePtr previous;
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> lock(s_font_mutex);
+        if (s_current && s_current->from_rom) {
+            previous = std::move(s_current);
+            s_system_font[0] = '\0';
+            s_use_builtin = false;
+            UpdateFontViews({});
+            released = true;
+        }
+    }
+    if (released) {
+        lv_obj_report_style_change(nullptr);
+        lv_obj_invalidate(lv_screen_active());
+    }
+    previous.reset();
+    RomFontReleaseCache();
+    return true;
 }

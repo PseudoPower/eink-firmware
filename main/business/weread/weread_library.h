@@ -14,6 +14,9 @@ struct Book {
     int chapters = 0;
     int progress = 0;
     wr_book_format_t format = WR_FORMAT_UNKNOWN;
+    int cloud_uid = 0, cloud_index = 0, cloud_offset = 0;
+    int64_t cloud_updated = 0;
+    size_t shelf_order = 0;  // Original server order in shelf.jsonl (transient, not serialized)
 };
 
 struct Chapter {

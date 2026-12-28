@@ -132,6 +132,26 @@ if(CONFIG_METALIO_LINKUI)
         COMMAND "${PYTHON}" "${PROJECT_SOURCE_DIR}/tools/firmware/linkui_offline.py" "${CMAKE_BINARY_DIR}"
         DEPENDS gen_project_binary app_check_size partition_table_bin
         VERBATIM)
+elseif(CONFIG_METALIO_SINGLE_SLOT)
+    set(SINGLE_FONTPACK_FILE "${CMAKE_BINARY_DIR}/font_single.fontpack")
+    if(EXISTS "${FONTPACK_FILE}")
+        execute_process(
+            COMMAND "${PYTHON}" "${PROJECT_SOURCE_DIR}/tools/firmware/single_fontpack.py"
+                "${PROJECT_SOURCE_DIR}" "${FONTPACK_FILE}" "${SINGLE_FONTPACK_FILE}"
+            RESULT_VARIABLE _single_fp_rc
+        )
+        if(NOT _single_fp_rc EQUAL 0)
+            message(FATAL_ERROR "Failed to generate single-slot fontpack")
+        endif()
+        add_custom_target(single_fontpack ALL
+            COMMAND "${PYTHON}" "${PROJECT_SOURCE_DIR}/tools/firmware/single_fontpack.py"
+                "${PROJECT_SOURCE_DIR}" "${FONTPACK_FILE}" "${SINGLE_FONTPACK_FILE}"
+            VERBATIM)
+        esptool_py_flash_to_partition(flash font_data "${SINGLE_FONTPACK_FILE}")
+        message(STATUS "font_data flash (single-slot trimmed): ${SINGLE_FONTPACK_FILE}")
+    else()
+        message(WARNING "main/assets/fonts/font.fontpack missing — font_data will not be flashed")
+    endif()
 elseif(EXISTS "${FONTPACK_FILE}")
     esptool_py_flash_to_partition(flash font_data "${FONTPACK_FILE}")
     message(STATUS "font_data flash: ${FONTPACK_FILE}")

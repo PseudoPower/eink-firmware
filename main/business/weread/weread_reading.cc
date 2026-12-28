@@ -350,6 +350,45 @@ bool ParseImageDimensions(const uint8_t* data, size_t len, int& width, int& heig
     return wr_image_probe_size(data, len, &width, &height);
 }
 
+bool ToClientOffset(const std::string& text, uint32_t bytes, int32_t& units) {
+    if (bytes > text.size() || text.size() > kMaxTextBytes) return false;
+    int32_t total = 0;
+    for (size_t i = 0; i < bytes;) {
+        const auto cp = Next(text, i);
+        if (!cp || i > bytes) return false;
+        total += cp > 0xffff ? 2 : 1;
+    }
+    units = total;
+    return true;
+}
+
+bool ToLocalOffset(const std::string& text, int32_t units, uint32_t& bytes) {
+    if (units < 0 || text.size() > kMaxTextBytes) return false;
+    size_t i = 0;
+    while (units && i < text.size()) {
+        const auto cp = Next(text, i);
+        if (!cp) return false;
+        units -= cp > 0xffff ? 2 : 1;
+        if (units < 0) return false;
+    }
+    if (units) return false;
+    bytes = static_cast<uint32_t>(i);
+    return true;
+}
+
+size_t CloudChapter(const Catalog& catalog, const wr_progress_t& position) {
+    if (!position.present || position.chapter_uid < 0 || position.chapter_offset < 0) return SIZE_MAX;
+    for (size_t i = 0; i < catalog.size(); ++i) {
+        if (catalog[i].uid == position.chapter_uid) return i;
+    }
+    return SIZE_MAX;
+}
+
+bool SameProgress(const wr_progress_t& a, const wr_progress_t& b) {
+    return a.present == b.present && a.chapter_uid == b.chapter_uid && a.chapter_idx == b.chapter_idx &&
+           a.chapter_offset == b.chapter_offset && a.updated == b.updated && a.percent == b.percent;
+}
+
 void NormalizeText(std::string& text) {
     std::string out;
     out.reserve(text.size());
@@ -487,7 +526,7 @@ BatchProgress RunBatch(const Catalog& chapters, const std::vector<size_t>& todo,
             else ++progress.skipped;
         } else if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN || rc == WR_ERR_CAPTCHA_REQUIRED ||
                    rc == WR_ERR_BOOK_VERSION || rc == WR_ERR_BOOK_SOLDOUT || rc == WR_ERR_STORAGE ||
-                   rc == WR_ERR_ABORTED || rc == WR_ERR_NOMEM) {
+                   rc == WR_ERR_ABORTED || rc == WR_ERR_NOMEM || rc == WR_ERR_CRYPTO) {
             progress.error = rc;
             break;
         } else {
@@ -506,30 +545,124 @@ static bool ValidSummary(const Position& p) {
            p.page && p.page <= p.pages && p.pages <= kMaxTextBytes && p.sequence;
 }
 
+int64_t NormalizeTimestampSec(int64_t ts) {
+    if (ts <= 0) return 0;
+    return ts > 100000000000LL ? (ts / 1000LL) : ts;
+}
+
+wr_progress_t ShelfCloudHint(const Book& book) {
+    wr_progress_t p{};
+    p.present = book.cloud_uid > 0;
+    p.chapter_uid = book.cloud_uid;
+    p.chapter_idx = book.cloud_index;
+    p.chapter_offset = book.cloud_offset;
+    p.percent = book.progress;
+    p.updated = book.cloud_updated;
+    return p;
+}
+
+bool CloudIsNewerThanLocal(const wr_progress_t& cloud, const Position& local, int32_t local_units) {
+    if (!cloud.present || cloud.chapter_uid <= 0) return false;
+    if (local.uid < 0) return true;
+    const bool same_chapter = (cloud.chapter_uid == local.uid);
+    if (same_chapter && local_units >= 0 && cloud.chapter_offset == local_units) return false;
+    const int64_t cloud_ts = NormalizeTimestampSec(cloud.updated);
+    const int64_t local_ts = NormalizeTimestampSec(local.updated);
+    if (local_ts > 0) {
+        return cloud_ts > local_ts;
+    }
+    // Legacy WRP1/WRP2 without local timestamp: adopt cloud when it is ahead.
+    if (cloud_ts <= 0) return false;
+    if (!same_chapter) {
+        if (local.chapter == 0) return true;
+        return cloud.chapter_idx > static_cast<int>(local.chapter);
+    }
+    return local_units >= 0 && cloud.chapter_offset > local_units;
+}
+
+void SortShelfByRecency(Shelf& shelf, std::vector<Position>& positions) {
+    const size_t n = shelf.size();
+    if (positions.size() != n) positions.resize(n);
+    if (n <= 1) return;
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const int64_t ta = std::max(NormalizeTimestampSec(positions[a].updated),
+                                    NormalizeTimestampSec(shelf[a].cloud_updated));
+        const int64_t tb = std::max(NormalizeTimestampSec(positions[b].updated),
+                                    NormalizeTimestampSec(shelf[b].cloud_updated));
+        if (ta != tb) return ta > tb;
+        if (positions[a].sequence != positions[b].sequence) return positions[a].sequence > positions[b].sequence;
+        return shelf[a].shelf_order < shelf[b].shelf_order;
+    });
+    Shelf sorted_shelf;
+    std::vector<Position> sorted_pos;
+    sorted_shelf.reserve(n);
+    sorted_pos.reserve(n);
+    for (size_t idx : order) {
+        sorted_shelf.emplace_back(std::move(shelf[idx]));
+        sorted_pos.emplace_back(positions[idx]);
+    }
+    shelf.swap(sorted_shelf);
+    positions.swap(sorted_pos);
+}
+
+void SortShelfByDefaultOrder(Shelf& shelf, std::vector<Position>& positions) {
+    const size_t n = shelf.size();
+    if (positions.size() != n) positions.resize(n);
+    if (n <= 1) return;
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return shelf[a].shelf_order < shelf[b].shelf_order;
+    });
+    Shelf sorted_shelf;
+    std::vector<Position> sorted_pos;
+    sorted_shelf.reserve(n);
+    sorted_pos.reserve(n);
+    for (size_t idx : order) {
+        sorted_shelf.emplace_back(std::move(shelf[idx]));
+        sorted_pos.emplace_back(positions[idx]);
+    }
+    shelf.swap(sorted_shelf);
+    positions.swap(sorted_pos);
+}
+
 bool WriteSnapshot(FILE* f, const Position& pos) {
-    if (pos.uid < 0 || pos.offset >= kMaxTextBytes) return false;
-    if (!pos.sequence && !pos.chapter && !pos.chapters && !pos.page && !pos.pages) {
+    if (pos.uid < 0 || pos.offset >= kMaxTextBytes || pos.updated < 0) return false;
+    if (!pos.sequence && !pos.chapter && !pos.chapters && !pos.page && !pos.pages && !pos.updated) {
         uint32_t data[] = {0x31505257, uint32_t(pos.uid), pos.offset, 0};  // WRP1
         data[3] = Checksum(data, 12);
         return std::fwrite(data, sizeof(data), 1, f) == 1;
     }
     if (!ValidSummary(pos)) return false;
-    uint32_t data[] = {0x32505257, uint32_t(pos.uid), pos.offset, pos.chapter, pos.chapters,
-                       pos.page, pos.pages, pos.sequence, 0};  // WRP2
-    data[8] = Checksum(data, 32);
+    if (!pos.updated) {
+        uint32_t data[] = {0x32505257, uint32_t(pos.uid), pos.offset, pos.chapter, pos.chapters,
+                           pos.page, pos.pages, pos.sequence, 0};  // WRP2
+        data[8] = Checksum(data, 32);
+        return std::fwrite(data, sizeof(data), 1, f) == 1;
+    }
+    const uint64_t ts = static_cast<uint64_t>(pos.updated);
+    uint32_t data[] = {0x33505257, uint32_t(pos.uid), pos.offset, pos.chapter, pos.chapters,
+                       pos.page, pos.pages, pos.sequence,
+                       uint32_t(ts & 0xffffffffu), uint32_t(ts >> 32), 0};  // WRP3
+    data[10] = Checksum(data, 40);
     return std::fwrite(data, sizeof(data), 1, f) == 1;
 }
 
 bool ReadSnapshot(FILE* f, Position& pos) {
-    uint32_t data[9]{};
+    uint32_t data[11]{};
     if (std::fread(data, 4, 3, f) != 3 || data[1] > INT32_MAX || data[2] >= kMaxTextBytes) return false;
-    const bool extended = data[0] == 0x32505257;
-    const size_t words = extended ? 9 : 4;
-    if ((!extended && data[0] != 0x31505257) || std::fread(data + 3, 4, words - 3, f) != words - 3 ||
+    const bool v2 = data[0] == 0x32505257;
+    const bool v3 = data[0] == 0x33505257;
+    const size_t words = v3 ? 11 : (v2 ? 9 : 4);
+    if ((!v2 && !v3 && data[0] != 0x31505257) || std::fread(data + 3, 4, words - 3, f) != words - 3 ||
         !End(f) || data[words - 1] != Checksum(data, 4 * (words - 1))) return false;
     Position p{int(data[1]), data[2]};
-    if (extended) {
-        p = {p.uid, p.offset, data[3], data[4], data[5], data[6], data[7]};
+    if (v2 || v3) {
+        const int64_t ts = v3 ? static_cast<int64_t>(uint64_t(data[8]) | (uint64_t(data[9]) << 32)) : 0;
+        if (ts < 0) return false;
+        p = {p.uid, p.offset, data[3], data[4], data[5], data[6], data[7], ts};
         if (!ValidSummary(p)) return false;
     }
     pos = p;

@@ -5,7 +5,7 @@
 
 namespace WeRead {
 enum class Action { Open, Login, Logout, Refresh, Catalog, Covers, Read, CacheChapters, BuildEpub, ExportEpub,
-                    Prefetch, Inspect, Remove, Library };
+                    Prefetch, Inspect, Remove, Library, Progress, Handoff };
 struct Request {
     Action action = Action::Open;
     Book book;
@@ -13,6 +13,14 @@ struct Request {
     int uid = -1;
     unsigned mount = 0;
     bool local_only = false;
+    wr_progress_t expected{};
+    Position local{};
+    int32_t units = -1;
+    int chapter_idx = 0;
+    int chapter_progress = 0;
+    int book_progress = -1;
+    int reading_time = 0;
+    std::string summary;
     std::shared_ptr<const Shelf> shelf;
     std::shared_ptr<const Catalog> catalog;
     size_t first = 0;
@@ -30,7 +38,35 @@ struct CachedBook {
 
 struct Picture {
     size_t row;
-    RasterImage image;
+    std::string cover_key;
+    std::shared_ptr<const RasterImage> image;
+};
+
+struct UploadRequest {
+    std::string account;
+    Book book;
+    Position local{};
+    int chapter_idx = 0;
+    int32_t units = -1;
+    int chapter_progress = 0;
+    int book_progress = -1;
+    int reading_time = 0;
+    std::string summary;
+    bool has_expected_cloud = false;
+    wr_progress_t expected_cloud{};
+};
+
+struct UploadNotice {
+    std::string book_id;
+    int book_version = 0;
+    wr_progress_t cloud{};
+    bool uploaded = false;
+};
+
+struct CloudCheckNotice {
+    std::string book_id;
+    int book_version = 0;
+    wr_progress_t cloud{};
 };
 
 // Each publication is immutable. UI widgets must keep the owner of any
@@ -49,6 +85,8 @@ struct Result {
     std::vector<Picture> chapter_images;
     Position position;
     std::vector<Position> positions;  // aligned to this publication's shelf
+    wr_progress_t cloud{};
+    bool cloud_checked = false, handoff = false;
     bool stored = false;
     std::vector<int> stored_uids;
     std::shared_ptr<const ChapterText> chapter;
@@ -73,8 +111,15 @@ enum class SaveState { Pending, Saved, Failed };
 using SaveTicket = std::shared_ptr<std::atomic<SaveState>>;
 SaveTicket SavePosition(const std::string& account, const Book& book, Position position);
 void SaveFontMode(int mode);
-constexpr int kFooter = 1, kPrefetch = 2;
+constexpr int kFooter = 1, kPrefetch = 2, kOpenCatalog = 4, kSortDefault = 8, kNoAutoUpload = 16;
 void SaveReaderFlags(int flags);
+
+// Background silent progress sync serialized on TaskDomain::WeRead (never cancels active reads).
+void UploadProgressAsync(UploadRequest request);
+void CheckProgressAsync(const std::string& account, const Book& book);
+void CancelUploads();
+bool TakeUploadNotice(UploadNotice& out);
+bool TakeCloudCheckNotice(CloudCheckNotice& out);
 
 // UI thread only. Replacing or cancelling a request detaches old publications.
 bool Start(Request request);

@@ -1,12 +1,16 @@
 #include <algorithm>
+#include <cstring>
 #include <vector>
 #include "src/draw/lv_draw_private.h"
+#include "src/draw/lv_image_decoder_private.h"
 #include "src/draw/sw/blend/lv_draw_sw_blend_private.h"
 #include "src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.h"
 #include "src/draw/sw/blend/lv_draw_sw_blend_to_i1.h"
 #include "src/draw/sw/blend/lv_draw_sw_blend_to_l8.h"
 #include "src/misc/lv_area_private.h"
+#include "infra/image/raster_image.h"
 #include "epd_content_policy.h"
+#include "epd_i1_solid_fill.h"
 #include "ui/common/drawing/ui_theme.h"
 
 static EpdContentRole ContentRole(lv_obj_t* object);
@@ -41,6 +45,9 @@ static bool ImageHasGray(lv_obj_t* object) {
         return true;
     }
     const auto* image = static_cast<const lv_image_dsc_t*>(source);
+    if (image->header.cf == LV_COLOR_FORMAT_I1) {
+        return false;
+    }
     if (image->header.cf != LV_COLOR_FORMAT_L8) {
         return true;
     }
@@ -160,6 +167,93 @@ static void BlendI1ImageMask(const lv_draw_sw_blend_fill_dsc_t& fill) {
     }
 }
 
+// 不透明 I1→L8 字节级展开（供含插图页面切入 L8 灰度通道时直接绘制二值正文）。
+static __attribute__((noinline, optimize("O3"))) void BlitI1ToL8Fast(uint8_t* dst, const uint8_t* src, int src_x,
+                                                                     int width, int height, int dst_stride,
+                                                                     int src_stride, bool invert) {
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    const uint8_t xor_byte = invert ? 0xffu : 0x00u;
+    for (int y = 0; y < height; ++y) {
+        uint8_t* d = dst + size_t(y) * dst_stride;
+        const uint8_t* s = src + size_t(y) * src_stride;
+        int x = 0;
+        int sx = src_x;
+        while (x < width && (sx & 7) != 0) {
+            const uint8_t b = static_cast<uint8_t>(s[sx >> 3] ^ xor_byte);
+            d[x] = ((b >> (7 - (sx & 7))) & 1u) ? 255u : 0u;
+            ++x;
+            ++sx;
+        }
+        for (; x + 8 <= width; x += 8, sx += 8) {
+            const uint8_t b = static_cast<uint8_t>(s[sx >> 3] ^ xor_byte);
+            if (b == 0xffu) {
+                std::memset(d + x, 0xff, 8);
+            } else if (b == 0x00u) {
+                std::memset(d + x, 0x00, 8);
+            } else {
+                d[x + 0] = (b & 0x80u) ? 255u : 0u;
+                d[x + 1] = (b & 0x40u) ? 255u : 0u;
+                d[x + 2] = (b & 0x20u) ? 255u : 0u;
+                d[x + 3] = (b & 0x10u) ? 255u : 0u;
+                d[x + 4] = (b & 0x08u) ? 255u : 0u;
+                d[x + 5] = (b & 0x04u) ? 255u : 0u;
+                d[x + 6] = (b & 0x02u) ? 255u : 0u;
+                d[x + 7] = (b & 0x01u) ? 255u : 0u;
+            }
+        }
+        while (x < width) {
+            const uint8_t b = static_cast<uint8_t>(s[sx >> 3] ^ xor_byte);
+            d[x] = ((b >> (7 - (sx & 7))) & 1u) ? 255u : 0u;
+            ++x;
+            ++sx;
+        }
+    }
+}
+
+// 不透明 L8→L8 字节级直写（支持深色反相与二值阈值），绕开逐像素 AL88 临时行转换。
+static __attribute__((noinline, optimize("O3"))) void BlitL8ToL8Fast(uint8_t* dst, const uint8_t* src, int width,
+                                                                     int height, int dst_stride, int src_stride,
+                                                                     bool preserve, bool invert) {
+    for (int y = 0; y < height; ++y) {
+        uint8_t* d = dst + size_t(y) * dst_stride;
+        const uint8_t* s = src + size_t(y) * src_stride;
+        int x = 0;
+        if (preserve && invert) {
+            for (; x + 4 <= width; x += 4) {
+                uint32_t v;
+                std::memcpy(&v, s + x, 4);
+                v = ~v;
+                std::memcpy(d + x, &v, 4);
+            }
+            for (; x < width; ++x) {
+                d[x] = static_cast<uint8_t>(255u - s[x]);
+            }
+        } else {
+            for (; x + 4 <= width; x += 4) {
+                uint32_t v;
+                std::memcpy(&v, s + x, 4);
+                if (((v ^ (v >> 1)) & 0x7f7f7f7fu) == 0) {
+                    if (invert) {
+                        v = ~v;
+                    }
+                    std::memcpy(d + x, &v, 4);
+                } else {
+                    for (int k = 0; k < 4; ++k) {
+                        unsigned lum = invert ? (255u - s[x + k]) : s[x + k];
+                        d[x + k] = lum > 16u ? 255u : 0u;
+                    }
+                }
+            }
+            for (; x < width; ++x) {
+                unsigned lum = invert ? (255u - s[x]) : s[x];
+                d[x] = lum > 16u ? 255u : 0u;
+            }
+        }
+    }
+}
+
 // 仅黑白 UI 和需要反色的图像逐行转换，灰度内容直接交给 LVGL 混合。
 static void Blend(lv_draw_task_t* task, const lv_draw_sw_blend_dsc_t* dsc) {
     if (dsc->opa <= LV_OPA_MIN || (dsc->mask_buf && dsc->mask_res == LV_DRAW_SW_MASK_RES_TRANSP)) {
@@ -265,6 +359,18 @@ static void Blend(lv_draw_task_t* task, const lv_draw_sw_blend_dsc_t* dsc) {
     const int sx = area.x1 - dsc->src_area->x1;
     const int sy = area.y1 - dsc->src_area->y1;
     const auto* source = static_cast<const uint8_t*>(dsc->src_buf) + size_t(sy) * dsc->src_stride;
+    if (!mask && dsc->src_color_format == LV_COLOR_FORMAT_I1 && dsc->blend_mode == LV_BLEND_MODE_NORMAL &&
+        dsc->opa >= LV_OPA_MAX) {
+        if (binary) {
+            epd_i1_i1_copy_ex(dest, source, width, height, dest_stride, dsc->src_stride,
+                              static_cast<unsigned>(relative.x1 & 7), static_cast<unsigned>(sx), invert ? 1 : 0);
+            return;
+        }
+        if (!argb) {
+            BlitI1ToL8Fast(dest, source, sx, width, height, dest_stride, dsc->src_stride, invert);
+            return;
+        }
+    }
     if (preserve && !invert) {
         image.dest_buf = dest;
         image.dest_h = height;
@@ -280,6 +386,19 @@ static void Blend(lv_draw_task_t* task, const lv_draw_sw_blend_dsc_t* dsc) {
         image.mask_stride = mask_stride;
         blend_image();
         return;
+    }
+
+    if (!mask && dsc->src_color_format == LV_COLOR_FORMAT_L8 && dsc->blend_mode == LV_BLEND_MODE_NORMAL &&
+        dsc->opa >= LV_OPA_MAX) {
+        if (binary && invert) {
+            epd_i1_l8_copy_ex(dest, source + sx, width, height, dest_stride, dsc->src_stride,
+                              static_cast<unsigned>(relative.x1 & 7), LV_DRAW_SW_I1_LUM_THRESHOLD, 1);
+            return;
+        }
+        if (!binary && !argb) {
+            BlitL8ToL8Fast(dest, source + sx, width, height, dest_stride, dsc->src_stride, preserve, invert);
+            return;
+        }
     }
 
     static std::vector<uint8_t> row;
@@ -396,7 +515,69 @@ bool EpdVisibleContentNeedsGray(lv_display_t* display) {
     return false;
 }
 
+// 零拷贝内存 I1 解码器：仅认领带 kRasterImageDirectI1Flag 的原始 1-bit 位图，绕开 LVGL 默认展开为 ARGB8888。
+static lv_result_t DirectI1Info(lv_image_decoder_t*, lv_image_decoder_dsc_t* dsc, lv_image_header_t* header) {
+    if (dsc->src_type != LV_IMAGE_SRC_VARIABLE) {
+        return LV_RESULT_INVALID;
+    }
+    const auto* source = static_cast<const lv_image_dsc_t*>(dsc->src);
+    const auto& h = source->header;
+    const uint32_t min_stride = (static_cast<uint32_t>(h.w) + 7u) >> 3;
+    if (h.magic != LV_IMAGE_HEADER_MAGIC || h.cf != LV_COLOR_FORMAT_I1 ||
+        (h.flags & kRasterImageDirectI1Flag) == 0 || !h.w || !h.h || !source->data ||
+        h.stride < min_stride || source->data_size < size_t(h.stride) * h.h) {
+        return LV_RESULT_INVALID;
+    }
+    *header = h;
+    return LV_RESULT_OK;
+}
+
+static lv_result_t DirectI1Open(lv_image_decoder_t*, lv_image_decoder_dsc_t* dsc) {
+    const auto* source = static_cast<const lv_image_dsc_t*>(dsc->src);
+    auto* buf = static_cast<lv_draw_buf_t*>(lv_malloc_zeroed(sizeof(lv_draw_buf_t)));
+    if (!buf) {
+        return LV_RESULT_INVALID;
+    }
+    buf->header = dsc->header;
+    buf->data = const_cast<uint8_t*>(source->data);
+    buf->data_size = source->data_size;
+    buf->unaligned_data = buf->data;
+    buf->handlers = lv_draw_buf_get_image_handlers();
+    dsc->user_data = buf;
+    dsc->args.no_cache = true;
+    dsc->args.flush_cache = false;
+    dsc->decoded = buf;
+    return LV_RESULT_OK;
+}
+
+static void DirectI1Close(lv_image_decoder_t*, lv_image_decoder_dsc_t* dsc) {
+    if (dsc->user_data) {
+        lv_free(dsc->user_data);
+        dsc->user_data = nullptr;
+    }
+    dsc->decoded = nullptr;
+}
+
+static bool RegisterDirectI1Decoder() {
+    static lv_image_decoder_t* decoder = nullptr;
+    if (decoder) {
+        return true;
+    }
+    decoder = lv_image_decoder_create();
+    if (!decoder) {
+        return false;
+    }
+    lv_image_decoder_set_info_cb(decoder, DirectI1Info);
+    lv_image_decoder_set_open_cb(decoder, DirectI1Open);
+    lv_image_decoder_set_close_cb(decoder, DirectI1Close);
+    decoder->name = "EPD_I1";
+    return true;
+}
+
 bool EpdContentBlendInit() {
+    if (!RegisterDirectI1Decoder()) {
+        return false;
+    }
     lv_draw_sw_custom_blend_handler_t handler{LV_COLOR_FORMAT_L8, Blend};
     if (!lv_draw_sw_register_blend_handler(&handler)) {
         return false;

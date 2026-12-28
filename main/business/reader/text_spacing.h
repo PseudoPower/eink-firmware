@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include "lvgl.h"
 #include "text_encoding.h"
 #include "vertical_text.h"
@@ -64,7 +65,7 @@ struct TextLineSpacing {
 };
 
 /** @brief 生成分页、位图及标签共用的字距；仅收紧真实空白，不缩放字形。 */
-inline TextLineSpacing MakeTextLineSpacing(const lv_font_t* font, const std::string& text, int available, bool justify,
+inline TextLineSpacing MakeTextLineSpacing(const lv_font_t* font, std::string_view text, int available, bool justify,
                                            bool vertical = false, int letter_gap = 0) {
     TextLineSpacing spacing;
     if (!font) {

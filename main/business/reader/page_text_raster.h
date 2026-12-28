@@ -42,3 +42,30 @@ int EstimatePageTextHeight(const Page& page, const lv_font_t* font, int spacing_
 
 /** @brief 页内是否仅有文本（可走页光栅） */
 bool PageIsTextOnly(const Page& page);
+
+/** @brief 一行已定位的 UTF-8 文本切片，供各阅读器共用 L8 离屏光栅化。 */
+struct RasterTextLine {
+    const char* text = nullptr;
+    size_t length = 0;       // UTF-8 字节长度（零拷贝切片）
+    int16_t x = 0;           // 页内起点 X，像素
+    int16_t y = 0;           // 页内行顶 Y，像素
+    int16_t max_width = 0;   // 两端对齐可用宽度，<=0 时取 page_w - x
+    bool justify = false;    // 是否两端对齐拉伸字距
+    bool faux_bold = false;  // 是否横向 +1px 伪加粗（用于标题）
+};
+
+/**
+ * @brief 将一组已定位的 UTF-8 文本行直接光栅化到 L8 位图（0xFF 白底 / 0x00 黑字）
+ * @note 复用正文光栅化与抗锯齿管线，线程安全，支持按 cancelled 标志随时中断。
+ */
+bool RasterPositionedLinesToL8(const RasterTextLine* lines, size_t line_count, const lv_font_t* font, int page_w,
+                               int page_h, RasterImage& out, bool antialias = false, int letter_gap = 0,
+                               int aa_strength = 1, const std::atomic<bool>* cancelled = nullptr);
+
+/**
+ * @brief 将一组已定位的 UTF-8 文本行直接光栅化到 1-bit MSB-first I1 位图（1=白 / 0=黑）
+ * @note 专用于非抗锯齿阅读预渲：内存降至 L8 的 1/8，并由零拷贝 I1 解码器直通绘制。
+ */
+bool RasterPositionedLinesToI1(const RasterTextLine* lines, size_t line_count, const lv_font_t* font, int page_w,
+                               int page_h, RasterImage& out, int letter_gap = 0,
+                               const std::atomic<bool>* cancelled = nullptr);

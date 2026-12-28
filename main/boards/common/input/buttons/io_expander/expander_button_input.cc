@@ -18,9 +18,10 @@
 
 #define TAG "ExpanderButtonInput"
 
-static constexpr int64_t kDebounceUs = 30000;
+static constexpr int64_t kDebounceUs = 15000;
 static constexpr int64_t kPowerLongUs = static_cast<int64_t>(kPowerLongPressMs) * 1000LL;
-static constexpr uint32_t kWaitMs = 50;  // 兼作 BOOT/长按轮询节拍
+static constexpr uint32_t kWaitMs = 50;        // 空闲兜底轮询节拍
+static constexpr uint32_t kActiveWaitMs = 15;  // 按键按下或去抖窗口内的响应节拍
 
 struct ExpanderKeySlot {
     InputKey key;             // 公共逻辑按键
@@ -29,8 +30,6 @@ struct ExpanderKeySlot {
     bool prev_down;           // 去抖后的按下状态
     int64_t last_change_us;   // 最近有效边沿
     int64_t down_us = 0;      // 本次按下起点，零表示启动或恢复时屏蔽
-    int64_t click_us = 0;     // 等待合并单击或双击的松手时刻
-    uint8_t clicks = 0;       // 等待分发的连续点击次数
     bool standby = false;     // 待机按下的手势不再交付前台
     bool long_fired = false;  // 本次长按已交付或已屏蔽
 };
@@ -93,9 +92,6 @@ static void apply_edge(ExpanderKeySlot& k, bool down, int64_t now) {
 
     if (down) {
         k.standby = InputIsStandby();
-        if (k.standby) {
-            k.clicks = 0;
-        }
     }
     InputPostEvent(k.key, down ? InputPressDown : InputPressUp);
     if (k.standby) {
@@ -112,15 +108,13 @@ static void apply_edge(ExpanderKeySlot& k, bool down, int64_t now) {
             g_power_click = true;
         }
     } else if (k.down_us && !k.long_fired) {
-        if (k.clicks < 3) {
-            ++k.clicks;
-        }
-        k.click_us = now;
+        // 无独立双击功能；松手立即交付单击，避免白等 180~230ms 双击窗口。
+        InputPostEvent(k.key, InputClick);
     }
     k.down_us = 0;
 }
 
-static void sample_all() {
+static bool sample_all() {
     const int64_t now = esp_timer_get_time();
     const bool fresh = refresh_p1();
     if (!fresh && !g_sample_failed) {
@@ -130,7 +124,6 @@ static void sample_all() {
                 continue;
             }
             key.down_us = 0;
-            key.clicks = 0;
             key.long_fired = true;
             InputPostEvent(key.key, InputCancel);
         }
@@ -139,11 +132,15 @@ static void sample_all() {
         ESP_LOGI(TAG, "operation=sample stage=i2c result=recovered");
     }
     g_sample_failed = !fresh;
+    bool active = false;
     for (auto& k : g_keys) {
         if (k.io >= 0 && !fresh) {
             continue;
         }
         apply_edge(k, is_down(k), now);
+        if (k.prev_down || (now - k.last_change_us < kDebounceUs)) {
+            active = true;
+        }
         if (k.standby) {
             continue;
         }
@@ -155,16 +152,10 @@ static void sample_all() {
         }
         if (k.prev_down && k.down_us != 0 && !k.long_fired && now - k.down_us >= int64_t(kBootLongPressMs) * 1000) {
             k.long_fired = true;
-            k.clicks = 0;
             InputPostEvent(k.key, InputLongPress);
         }
-        if (!k.prev_down && k.clicks && now - k.click_us >= int64_t(CONFIG_BUTTON_SHORT_PRESS_TIME_MS) * 1000) {
-            if (k.clicks <= 2) {
-                InputPostEvent(k.key, k.clicks == 1 ? InputClick : InputDoubleClick);
-            }
-            k.clicks = 0;
-        }
     }
+    return active;
 }
 
 static void IRAM_ATTR boot_isr(void* /*arg*/) {
@@ -192,8 +183,9 @@ static void setup_boot_gpio() {
 
 static void keys_task(void* /*arg*/) {
     g_keys_task = xTaskGetCurrentTaskHandle();
+    uint32_t wait_ms = kWaitMs;
     while (true) {
-        const bool irq = epd_board_adapter_ioexp_irq_wait(kWaitMs);
+        const bool irq = epd_board_adapter_ioexp_irq_wait(wait_ms);
         if (ulTaskNotifyTake(pdTRUE, 0) > 0 || irq) {
             while (epd_board_adapter_ioexp_irq_wait(0)) {
             }
@@ -201,9 +193,7 @@ static void keys_task(void* /*arg*/) {
             }
         }
         std::lock_guard<std::mutex> lock(g_sample_mu);
-        if (g_ready.load()) {
-            sample_all();
-        }
+        wait_ms = (g_ready.load() && sample_all()) ? kActiveWaitMs : kWaitMs;
     }
 }
 
@@ -213,8 +203,6 @@ static void reset_key_samples() {
         k.prev_down = is_down(k);
         k.standby = k.prev_down;
         k.down_us = 0;
-        k.click_us = 0;
-        k.clicks = 0;
         k.long_fired = k.prev_down;
         k.last_change_us = esp_timer_get_time();
     }

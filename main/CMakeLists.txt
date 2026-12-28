@@ -461,6 +461,7 @@ set(FIRMWARE_SRCS
 
         "ui/common/drawing/font/font_loader.c"
         "ui/common/drawing/font/fontpack_lvgl.cc"
+        "ui/common/drawing/font/rom_font.cc"
         "ui/common/drawing/font/ui_fonts.cc"
         "ui/common/drawing/font/epdfont.cc"
         "ui/common/drawing/font/ttf_convert.cc"

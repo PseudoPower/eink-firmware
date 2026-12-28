@@ -58,7 +58,7 @@
 
 // 控制口输出包含屏幕电源、马达、功放及音频选路，其他位保留为输入。
 #define CFG_P0_PMIC_OUT_MASK (CFG_PIN_VCOM_CTRL | CFG_PIN_PWRUP | CFG_PIN_WAKEUP)
-#if !CONFIG_METALIO_LINKUI
+#if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
 #define CFG_P0_OUTPUT_MASK (CFG_P0_PMIC_OUT_MASK | CFG_PIN_MOTOR | CFG_PIN_PA_EN | CFG_PIN_CAM_SCR | CFG_PIN_AUDIO_SEL)
 #else
 // Keep P0.6 as input, matching the LinkUI expander direction.

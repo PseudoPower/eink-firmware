@@ -97,6 +97,8 @@ struct EpdRefreshStats {
     uint32_t test_ms;          // 测试耗时，毫秒
     uint32_t test_frames;      // 测试帧数
     int test_mode;             // 测试刷新模式
+    uint32_t last_prep_ms;     // 最近提交到物理起波前的准备耗时，毫秒
+    int64_t last_done_us;      // 最近一次提交完成时间戳，微秒
 };
 
 /** @brief 初始化选中后端的刷新协调。 */
@@ -104,6 +106,15 @@ bool EpdRefreshInit();
 
 /** @brief 获取界面独占的绘制缓冲，调用方不得释放。 */
 uint8_t* EpdRenderBuffer();
+
+/**
+ * @brief 按本次物理刷新覆盖范围获取绘制缓冲；单趟刷新若完全覆盖陈旧区则跳过全帧补同步。
+ * @param cov_bx1/cov_py1/cov_bx2/cov_py2 本次必然完整覆写的物理字节矩形（不含半字节边缘）
+ * @param touch_bx1/touch_py1/touch_bx2/touch_py2 本次实际触达的物理字节矩形（含半字节边缘）
+ * @param single_pass 本次是否为单条带整帧刷新
+ */
+uint8_t* EpdRenderBufferForRect(int cov_bx1, int cov_py1, int cov_bx2, int cov_py2, int touch_bx1, int touch_py1,
+                                int touch_bx2, int touch_py2, bool single_pass);
 struct EpdFrameBuffer {
     uint8_t* pixels;     // UI上下文借用的像素缓冲
     int width;           // 面板物理列数

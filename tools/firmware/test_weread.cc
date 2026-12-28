@@ -12,8 +12,14 @@ using namespace WeRead;
 
 namespace {
 std::map<std::string, std::string> kv;
-int scans, polls, refreshes, batches;
+int scans, polls, refreshes, batches, feature_calls, upload_calls;
 bool missing_list, fail_last_batch, offline;
+
+const char* Header(const wr_http_req_t* req, const char* name) {
+    for (size_t i = 0; i < req->header_count; ++i)
+        if (!std::strcmp(req->headers[i].name, name)) return req->headers[i].value;
+    return nullptr;
+}
 
 wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_body_cb body,
               void* ctx, wr_http_resp_t* resp) {
@@ -31,6 +37,8 @@ wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_
         assert(req->timeout_ms >= 60000);
         s = polls++ ? R"({"wx_errcode":405,"wx_code":"test"})" : R"({"wx_errcode":404})";
     } else if (url.find("/login") != std::string::npos) {
+        assert(Header(req, "appver") && !std::strcmp(Header(req, "appver"), "2.1.2.10245900"));
+        assert(Header(req, "basever") && !std::strcmp(Header(req, "basever"), "2.1.2.10245900"));
         if (payload.find("refreshToken") != std::string::npos) {
             ++refreshes;
             s = R"({"vid":91,"accessToken":"next","refreshToken":"renewed"})";
@@ -38,21 +46,25 @@ wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_
             s = R"({"vid":91,"accessToken":"first","refreshToken":"test","name":"读者"})";
         }
     } else if (url.find("/shelf/sync?") != std::string::npos) {
-        s = R"({"bookCount":21,"bookIds":[)";
-        for (int i = 0; i <= 20; ++i) s += (i ? ",\"B" : "\"B") + std::to_string(i) + "\"";
-        s += "]}";
+        assert(Header(req, "appver") && !std::strcmp(Header(req, "appver"), "8.3.0.10164151"));
+        assert(Header(req, "basever") && !std::strcmp(Header(req, "basever"), "2.1.2.10245900"));
+        s = R"({"bookCount":22,"bookIds":[{"bookId":"B0","type":0},{"bookId":"L999","type":1})";
+        for (int i = 1; i < 20; ++i) s += ",\"B" + std::to_string(i) + "\"";
+        s += R"(,{"bookId":"CB_20","type":0}]})";
         if (missing_list) s = "{}";
     } else if (url.find("/shelf/syncbook") != std::string::npos) {
+        assert(Header(req, "appver") && !std::strcmp(Header(req, "appver"), "2.1.2.10245900"));
+        assert(payload.find("L999") == std::string::npos);
         if (kv["access_token"] == "first") {
             resp->status_code = 401;
             s = R"({"errcode":-2012})";
         } else {
             ++batches;
-            const bool last = payload.find("\"B20\"") != std::string::npos;
+            const bool last = payload.find("\"CB_20\"") != std::string::npos;
             if (last && fail_last_batch) return WR_ERR_HTTP;
             s = R"({"books":[)";
             int count = 0;
-            for (int i = 0; i <= 20; ++i) {
+            for (int i = 0; i < 20; ++i) {
                 std::string id = "\"B" + std::to_string(i) + "\"";
                 if (payload.find(id) == std::string::npos) continue;
                 if (count++) s += ",";
@@ -60,10 +72,31 @@ wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_
                      R"(,"title":"测试\n书","author":"甲","version":7,"format":"epub","chapterSize":2,)"
                      R"("cover":"https://static.reader.qq.com/cover/1?private=secret"})";
             }
+            if (payload.find("\"CB_20\"") != std::string::npos) {
+                if (count++) s += ",";
+                s += R"({"bookId":"CB_20","title":"自传文本","author":"","version":0,"format":"txt","chapterSize":null,)"
+                     R"("cover":"https://weread-1258476243.file.myqcloud.com/app/assets/bookcover/book_cover_default_imported_eink.png"})";
+            }
             assert(count == (last ? 1 : 20));
-            s += R"(],"bookProgress":[{"bookId":"B0","progress":42}]})";
+            s += R"(],"bookProgress":[{"bookId":"B0","progress":42,"updateTime":1735000900}]})";
         }
-    } else if (url.find("https://static.reader.qq.com/cover/") == 0) {
+    } else if (url.find("/feature?synckey=0") != std::string::npos) {
+        ++feature_calls;
+        s = R"({"feature":{"guest_token":"tok_test_123"}})";
+    } else if (url.find("/book/read") != std::string::npos) {
+        assert(req->method == WR_HTTP_POST);
+        assert(payload.find(R"("bookId":"B0")") != std::string::npos);
+        assert(payload.find(R"("chapterUid":2)") != std::string::npos);
+        assert(payload.find(R"("chapterIdx":2)") != std::string::npos);
+        assert(payload.find(R"("chapterOffset":128)") != std::string::npos);
+        assert(payload.find(R"("readingTime":45)") != std::string::npos);
+        assert(payload.find(R"("summary":"测试摘要")") != std::string::npos);
+        assert(payload.find(R"("novalTime":)") != std::string::npos);
+        assert(payload.find(R"("signature":")") != std::string::npos);
+        ++upload_calls;
+        s = R"({"succ":1,"synckey":1735000010})";
+    } else if (url.find("https://static.reader.qq.com/cover/") == 0 ||
+               url.find("https://weread-1258476243.file.myqcloud.com/") == 0) {
         for (size_t i = 0; i < req->header_count; ++i)
             assert(std::strcmp(req->headers[i].name, "accessToken") && std::strcmp(req->headers[i].name, "vid"));
         // Test the cache envelope only. Pixel decoding runs on the actual board.
@@ -115,11 +148,29 @@ int main() {
     std::atomic<bool> stop{false};
     assert(FetchShelf(c.get(), stop, books) == WR_OK && books.size() == 21);
     assert(scans == 1 && refreshes == 1 && batches == 2 && kv["refresh_token"] == "renewed");
-    assert(books[0].progress == 42 && books[0].cover_key.size() == 32);
+    assert(books[0].progress == 42 && books[0].cloud_updated == 1735000900 && books[0].cover_key.size() == 32);
+    assert(books[0].shelf_order == 0 && books[20].shelf_order == 20);
+    assert(books[20].id == "CB_20" && books[20].format == WR_FORMAT_TXT && books[20].version == 0 &&
+           books[20].chapters == 0 && books[20].author.empty() && books[20].cover_key.size() == 32);
     assert(FetchCatalog(c.get(), stop, books[0], chapters) == WR_OK && chapters.size() == 2);
     assert(chapters[0].tar == "https://res.weread.qq.com/wrco/secret.tar");
     assert(chapters[1].paid && chapters[1].level == 2);
-    std::puts("PASS  QR flow, restored session, single 401 refresh, two batches, chapter list");
+
+    wr_progress_update_t upd{};
+    upd.book_version = 7;
+    upd.chapter_uid = 2;
+    upd.chapter_idx = 2;
+    upd.chapter_offset = 128;
+    upd.chapter_progress = 60;
+    upd.progress = 55;
+    upd.reading_time = 45;
+    upd.summary = "测试摘要";
+    upd.timezone = "+08:00";
+    assert(wr_book_update_progress(c.get(), "B0", &upd) == WR_OK);
+    assert(feature_calls == 1 && upload_calls == 1 && kv["guest_token"] == "tok_test_123");
+    assert(wr_book_update_progress(c.get(), "B0", &upd) == WR_OK);
+    assert(feature_calls == 1 && upload_calls == 2);
+    std::puts("PASS  QR flow, restored session, single 401 refresh, two batches, chapter list, progress upload");
 
     fail_last_batch = true;
     assert(FetchShelf(c.get(), stop, books) == WR_ERR_HTTP && books.size() == 21);
@@ -138,6 +189,10 @@ int main() {
     cover.version = books[0].version;
     char key[WR_IMAGE_KEY_LEN]{};
     assert(wr_book_cover(c.get(), &cover, key) == WR_OK && key == books[0].cover_key);
+    wr_book_t imported_cover{};
+    FillWrBook(books[20], imported_cover);
+    char imported_key[WR_IMAGE_KEY_LEN]{};
+    assert(wr_book_cover(c.get(), &imported_cover, imported_key) == WR_OK && imported_key == books[20].cover_key);
 
     using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
     File shelf(std::tmpfile(), std::fclose), toc(std::tmpfile(), std::fclose);
@@ -356,12 +411,94 @@ int main() {
     assert(WriteSnapshot(mark.get(), extended));
     std::rewind(mark.get());
     assert(ReadSnapshot(mark.get(), loaded) && loaded.uid == 57 && loaded.offset == 21);
-    assert(loaded.chapter == 2 && loaded.chapters == 3 && loaded.page == 4 && loaded.pages == 5 && loaded.sequence == 8);
+    assert(loaded.chapter == 2 && loaded.chapters == 3 && loaded.page == 4 && loaded.pages == 5 &&
+           loaded.sequence == 8 && loaded.updated == 0);
     assert(!std::fseek(mark.get(), 20, SEEK_SET) && std::fputc(3, mark.get()) != EOF);
     std::rewind(mark.get());
     assert(!ReadSnapshot(mark.get(), loaded) && loaded.page == 4);
     extended.page = 6;
     assert(!WriteSnapshot(mark.get(), extended));
+
+    // WRP3 with 64-bit Unix timestamp + CRC + truncation validation.
+    {
+        File mark3(std::tmpfile(), std::fclose);
+        Position wrp3{57, 21, 2, 3, 4, 5, 8, 1735000999LL};
+        Position out3{};
+        assert(mark3 && WriteSnapshot(mark3.get(), wrp3));
+        std::rewind(mark3.get());
+        assert(ReadSnapshot(mark3.get(), out3));
+        assert(out3.uid == 57 && out3.offset == 21 && out3.chapter == 2 && out3.chapters == 3 &&
+               out3.page == 4 && out3.pages == 5 && out3.sequence == 8 && out3.updated == 1735000999LL);
+        // Corrupt a byte inside the timestamp payload and verify CRC rejects it.
+        assert(!std::fseek(mark3.get(), 32, SEEK_SET) && std::fputc(0x55, mark3.get()) != EOF);
+        std::rewind(mark3.get());
+        assert(!ReadSnapshot(mark3.get(), out3) && out3.updated == 1735000999LL);
+        // Truncate WRP3 file and verify rejection.
+        assert(!ftruncate(fileno(mark3.get()), 40));
+        std::rewind(mark3.get());
+        assert(!ReadSnapshot(mark3.get(), out3));
+    }
+
+    // Recency sorting and restoring default server order (with aligned positions).
+    {
+        assert(NormalizeTimestampSec(1735000123456LL) == 1735000123LL);
+        assert(NormalizeTimestampSec(1735000123LL) == 1735000123LL);
+        assert(NormalizeTimestampSec(-10) == 0);
+
+        Shelf s(5);
+        std::vector<Position> p(5);
+        for (size_t i = 0; i < 5; ++i) {
+            s[i].id = "S" + std::to_string(i);
+            s[i].shelf_order = i;
+        }
+        // S1: cloud newer (in ms) than local
+        s[1].cloud_updated = 1735000200000LL;
+        p[1] = {11, 10, 1, 10, 1, 5, 2, 1735000100LL};
+        // S2: local newer than cloud (newest overall)
+        s[2].cloud_updated = 1735000150LL;
+        p[2] = {22, 20, 2, 10, 2, 5, 3, 1735000500LL};
+        // S3: legacy WRP2 local position without timestamp (sequence tie-break)
+        p[3] = {33, 30, 3, 10, 3, 5, 9, 0};
+
+        SortShelfByRecency(s, p);
+        assert(s[0].id == "S2" && p[0].uid == 22);
+        assert(s[1].id == "S1" && p[1].uid == 11);
+        assert(s[2].id == "S3" && p[2].uid == 33);
+        assert(s[3].id == "S0" && p[3].uid == -1);
+        assert(s[4].id == "S4" && p[4].uid == -1);
+
+        SortShelfByDefaultOrder(s, p);
+        for (size_t i = 0; i < 5; ++i) assert(s[i].id == "S" + std::to_string(i));
+        assert(p[0].uid == -1 && p[1].uid == 11 && p[2].uid == 22 && p[3].uid == 33 && p[4].uid == -1);
+
+        // CloudIsNewerThanLocal & ShelfCloudHint: two-way sync decision matrix.
+        Book b_hint{};
+        b_hint.cloud_uid = 20;
+        b_hint.cloud_index = 5;
+        b_hint.cloud_offset = 300;
+        b_hint.progress = 48;
+        b_hint.cloud_updated = 1735000800LL;
+        const wr_progress_t hint = ShelfCloudHint(b_hint);
+        assert(hint.present && hint.chapter_uid == 20 && hint.chapter_idx == 5 &&
+               hint.chapter_offset == 300 && hint.percent == 48 && hint.updated == 1735000800LL);
+        // 1) No local position -> adopt cloud
+        assert(CloudIsNewerThanLocal(hint, Position{}, -1));
+        // 2) Same chapter & exact same offset -> do not adopt
+        assert(!CloudIsNewerThanLocal(hint, Position{20, 100, 5, 10, 1, 5, 1, 1735000700LL}, 300));
+        // 3) WRP3 timestamped: phone newer (different chapter or different offset) -> adopt
+        assert(CloudIsNewerThanLocal(hint, Position{18, 50, 3, 10, 1, 5, 1, 1735000700LL}, 50));
+        assert(CloudIsNewerThanLocal(hint, Position{20, 50, 5, 10, 1, 5, 1, 1735000700LL}, 120));
+        // 4) WRP3 timestamped: local newer than phone -> do NOT adopt older phone position
+        assert(!CloudIsNewerThanLocal(hint, Position{18, 50, 3, 10, 1, 5, 1, 1735000900LL}, 50));
+        // 5) Legacy WRP2 (updated == 0): phone ahead by chapter or offset -> adopt; phone behind -> keep local
+        assert(CloudIsNewerThanLocal(hint, Position{18, 50, 3, 10, 1, 5, 1, 0}, 50));
+        assert(CloudIsNewerThanLocal(hint, Position{20, 50, 5, 10, 1, 5, 1, 0}, 120));
+        assert(!CloudIsNewerThanLocal(hint, Position{25, 50, 8, 10, 1, 5, 1, 0}, 50));
+        assert(!CloudIsNewerThanLocal(hint, Position{20, 50, 5, 10, 1, 5, 1, 0}, 450));
+        // 6) Absent cloud progress -> never adopt
+        assert(!CloudIsNewerThanLocal(wr_progress_t{}, Position{}, -1));
+        std::puts("PASS  WRP3 timestamp persistence, recency sort, default order and cloud-vs-local sync rules");
+    }
     Catalog batch(25);
     for (size_t i = 0; i < batch.size(); ++i) batch[i].uid = static_cast<int>(100 + i);
     const auto all = MissingChapters(batch, {100, 101, 104}, 0, 0);

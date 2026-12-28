@@ -36,6 +36,7 @@
 #include "ui/apps/settings/settings_log_upload.h"
 #include "ui/apps/settings/settings_network_tab.h"
 #include "ui/apps/settings/network/network_screen.h"
+#include "ui/common/drawing/font/rom_font.h"
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/runtime/haptic_feedback.h"
 #include "ui/apps/settings/bluetooth/bluetooth_screen.h"
@@ -449,7 +450,13 @@ static void CreateHomeRow(lv_obj_t* parent, SettingsTab id) {
             std::snprintf(summary, sizeof(summary), "%s", SettingsThemeTab_CurrentName());
             break;
         case SettingsTab::kFont:
-            std::snprintf(summary, sizeof(summary), "%s", UiFontFile()[0] ? UiFontFile() : LangString_SETTINGS_FONT_DEFAULT_FONT);
+            if (RomFontIsFile(UiFontFile())) {
+                const auto rom = RomFontQuery();
+                std::snprintf(summary, sizeof(summary), "%s (ROM)",
+                              rom.installed ? rom.display_name.c_str() : "ROM字体");
+            } else {
+                std::snprintf(summary, sizeof(summary), "%s", UiFontFile()[0] ? UiFontFile() : LangString_SETTINGS_FONT_DEFAULT_FONT);
+            }
             break;
         case SettingsTab::kFrontlight:
             if (Frontlight::GetInstance().cct() == FrontlightCct::kOff) {

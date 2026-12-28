@@ -43,3 +43,6 @@ void UiFontRestore();
 
 /** @brief 在 UI 线程处理启动恢复与 SD 介质变化，加载工作交给现有存储任务。 */
 void UiFontPoll();
+
+/** @brief 烧录或清除 ROM 字体前，如系统界面正在使用 ROM 字体则临时切回内置字体并释放 mmap 引用。 */
+bool UiFontReleaseRomForWrite();
