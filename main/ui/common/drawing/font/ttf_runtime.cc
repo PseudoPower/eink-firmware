@@ -537,11 +537,41 @@ static bool Send(TtfRuntime& font, TtfRuntimeRequest& request) {
     return request.ok;
 }
 
+static bool IsZeroWidthFormat(uint32_t cp) {
+    return cp == 0x00ADu || cp == 0xFEFFu ||
+           (cp >= 0x200Bu && cp <= 0x200Fu) ||
+           (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2060u && cp <= 0x206Fu) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu);
+}
+
+static uint16_t FallbackSpaceAdvance(uint32_t cp, int line_height) {
+    const uint16_t em = static_cast<uint16_t>(std::max(1, line_height));
+    if (cp == 0x2003u || cp == 0x3000u) {
+        return em;
+    }
+    if (cp == 0x2000u || cp == 0x2001u || cp == 0x2002u) {
+        return std::max<uint16_t>(1, em / 2);
+    }
+    if (cp == 0x00A0u || cp == 0x2028u || cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu ||
+        (cp >= 0x2004u && cp <= 0x200Au)) {
+        return std::max<uint16_t>(1, em / 3);
+    }
+    return 0;
+}
+
 static bool GetMetrics(const lv_font_t* lv_font, lv_font_glyph_dsc_t* output, uint32_t codepoint, uint32_t /*next*/) {
+    if (IsZeroWidthFormat(codepoint)) {
+        *output = {};
+        output->format = LV_FONT_GLYPH_FORMAT_A8;
+        return true;
+    }
     auto& font = *static_cast<TtfRuntime*>(const_cast<void*>(lv_font->dsc));
     const bool tab = codepoint == '\t';
     if (tab) {
         codepoint = ' ';
+    } else if (codepoint == 0x2011u) {
+        codepoint = '-';
     }
     std::lock_guard<std::mutex> lock(font.mutex);
     TtfRuntimeMetric value{};
@@ -556,6 +586,13 @@ static bool GetMetrics(const lv_font_t* lv_font, lv_font_glyph_dsc_t* output, ui
         metric = &value;
     }
     if (metric->glyph == 0) {
+        const uint16_t space_adv = FallbackSpaceAdvance(codepoint, lv_font->line_height);
+        if (space_adv > 0) {
+            *output = {};
+            output->adv_w = space_adv;
+            output->format = LV_FONT_GLYPH_FORMAT_A8;
+            return true;
+        }
         return false;
     }
     *output = {};
@@ -573,9 +610,14 @@ static bool GetMetrics(const lv_font_t* lv_font, lv_font_glyph_dsc_t* output, ui
 }
 
 static bool GetLayoutMetrics(const lv_font_t* lv_font, lv_font_glyph_dsc_t* output, uint32_t codepoint, uint32_t next) {
+    if (IsZeroWidthFormat(codepoint)) {
+        *output = {};
+        output->format = LV_FONT_GLYPH_FORMAT_A8;
+        return true;
+    }
     auto& font = *static_cast<TtfRuntime*>(const_cast<void*>(lv_font->dsc));
     const bool tab = codepoint == '\t';
-    const uint32_t key = tab ? ' ' : codepoint;
+    const uint32_t key = tab ? ' ' : (codepoint == 0x2011u ? '-' : codepoint);
     if (font.advances && key < kAdvanceCount) {
         std::lock_guard<std::mutex> lock(font.mutex);
         uint16_t advance = font.advances[key];
@@ -590,6 +632,13 @@ static bool GetLayoutMetrics(const lv_font_t* lv_font, lv_font_glyph_dsc_t* outp
             advance = metric.glyph == 0 ? kAdvanceMissing : metric.advance;
         }
         if (advance == kAdvanceMissing) {
+            const uint16_t space_adv = FallbackSpaceAdvance(key, lv_font->line_height);
+            if (space_adv > 0) {
+                *output = {};
+                output->adv_w = space_adv;
+                output->format = LV_FONT_GLYPH_FORMAT_A8;
+                return true;
+            }
             return false;
         }
         if (advance != kAdvanceUnknown) {

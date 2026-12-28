@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -153,19 +154,55 @@ static lv_font_glyph_format_t FormatForBpp(uint16_t bpp) {
     return LV_FONT_GLYPH_FORMAT_A4;
 }
 
+static bool IsZeroWidthFormat(uint32_t cp) {
+    return cp == 0x00ADu || cp == 0xFEFFu ||
+           (cp >= 0x200Bu && cp <= 0x200Fu) ||
+           (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2060u && cp <= 0x206Fu) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu);
+}
+
+static uint16_t FallbackSpaceAdvance(uint32_t cp, uint16_t size) {
+    if (cp == 0x2003u || cp == 0x3000u) {
+        return size;  // EM SPACE / IDEOGRAPHIC SPACE
+    }
+    if (cp == 0x2000u || cp == 0x2001u || cp == 0x2002u) {
+        return std::max<uint16_t>(1, size / 2);  // EN QUAD / EM QUAD / EN SPACE
+    }
+    if (cp == ' ' || cp == '\t' || cp == 0x00A0u || cp == 0x2028u || cp == 0x2029u ||
+        cp == 0x202Fu || cp == 0x205Fu || (cp >= 0x2004u && cp <= 0x200Au)) {
+        return std::max<uint16_t>(1, size / 3);
+    }
+    return 0;
+}
+
 static bool GetGlyphDscCb(const lv_font_t* font, lv_font_glyph_dsc_t* dsc_out, uint32_t letter,
                           uint32_t /*letter_next*/) {
     auto* f = static_cast<FontpackLvglFontpackLvFont*>(const_cast<void*>(font->dsc));
     if (f == nullptr || dsc_out == nullptr || (font != &f->sd && !font_loader_is_ready())) {
         return false;
     }
-    if (letter == '\t') {
+    if (IsZeroWidthFormat(letter)) {
+        *dsc_out = {};
+        dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+        return true;
+    }
+    if (letter == '\t' || letter == 0x2028u || letter == 0x2029u) {
         letter = ' ';
+    } else if (letter == 0x2011u) {
+        letter = '-';
     }
     GlyphInfo g{};
     GlyphData sd;
     bool sd_absent = false;
     if (!LookupGlyph(font, letter, &g, &sd, &sd_absent)) {
+        const uint16_t space_adv = FallbackSpaceAdvance(letter, f->size);
+        if (space_adv > 0) {
+            *dsc_out = {};
+            dsc_out->adv_w = space_adv;
+            dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+            return true;
+        }
         // 大字库文件不在卡上才提示。系统字体为 TTF 时不提示。
         if (sd_absent && letter >= 0x20 && UiFontFile()[0] == '\0') {
             epdfont_notify_missing_glyph(true);
