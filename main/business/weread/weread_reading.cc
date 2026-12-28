@@ -463,18 +463,76 @@ bool ReadSnapshot(FILE* f, ChapterText& chapter) {
     return true;
 }
 
+std::vector<size_t> MissingChapters(const Catalog& chapters, const std::vector<int>& ids,
+                                    size_t first, size_t count) {
+    std::vector<size_t> todo;
+    if (first >= chapters.size()) return todo;
+    const size_t end = count ? first + std::min(count, chapters.size() - first) : chapters.size();
+    for (size_t i = first; i < end; ++i) {
+        if (!std::binary_search(ids.begin(), ids.end(), chapters[i].uid)) todo.push_back(i);
+    }
+    return todo;
+}
+
+BatchProgress RunBatch(const Catalog& chapters, const std::vector<size_t>& todo,
+                       const std::atomic<bool>& stop, const CacheOne& save) {
+    BatchProgress progress;
+    unsigned consecutive_errors = 0;
+    for (const auto index : todo) {
+        if (stop.load()) break;
+        const auto rc = save(chapters.at(index), progress);
+        if (rc == WR_OK || rc == WR_ERR_NEED_PAY) {
+            consecutive_errors = 0;
+            if (rc == WR_OK) ++progress.saved;
+            else ++progress.skipped;
+        } else if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN || rc == WR_ERR_CAPTCHA_REQUIRED ||
+                   rc == WR_ERR_BOOK_VERSION || rc == WR_ERR_BOOK_SOLDOUT || rc == WR_ERR_STORAGE ||
+                   rc == WR_ERR_ABORTED || rc == WR_ERR_NOMEM) {
+            progress.error = rc;
+            break;
+        } else {
+            ++progress.failed;
+            if (++consecutive_errors >= 3) {
+                progress.error = rc;
+                break;
+            }
+        }
+    }
+    return progress;
+}
+
+static bool ValidSummary(const Position& p) {
+    return p.chapter && p.chapter <= p.chapters && p.chapters <= 16384 &&
+           p.page && p.page <= p.pages && p.pages <= kMaxTextBytes && p.sequence;
+}
+
 bool WriteSnapshot(FILE* f, const Position& pos) {
     if (pos.uid < 0 || pos.offset >= kMaxTextBytes) return false;
-    uint32_t data[4] = {0x31505257, uint32_t(pos.uid), pos.offset, 0};  // WRP1
-    data[3] = Checksum(data, 12);
+    if (!pos.sequence && !pos.chapter && !pos.chapters && !pos.page && !pos.pages) {
+        uint32_t data[] = {0x31505257, uint32_t(pos.uid), pos.offset, 0};  // WRP1
+        data[3] = Checksum(data, 12);
+        return std::fwrite(data, sizeof(data), 1, f) == 1;
+    }
+    if (!ValidSummary(pos)) return false;
+    uint32_t data[] = {0x32505257, uint32_t(pos.uid), pos.offset, pos.chapter, pos.chapters,
+                       pos.page, pos.pages, pos.sequence, 0};  // WRP2
+    data[8] = Checksum(data, 32);
     return std::fwrite(data, sizeof(data), 1, f) == 1;
 }
 
 bool ReadSnapshot(FILE* f, Position& pos) {
-    uint32_t data[4];
-    if (std::fread(data, sizeof(data), 1, f) != 1 || !End(f) || data[0] != 0x31505257 ||
-        data[1] > INT32_MAX || data[2] >= kMaxTextBytes || data[3] != Checksum(data, 12)) return false;
-    pos = {int(data[1]), data[2]};
+    uint32_t data[9]{};
+    if (std::fread(data, 4, 3, f) != 3 || data[1] > INT32_MAX || data[2] >= kMaxTextBytes) return false;
+    const bool extended = data[0] == 0x32505257;
+    const size_t words = extended ? 9 : 4;
+    if ((!extended && data[0] != 0x31505257) || std::fread(data + 3, 4, words - 3, f) != words - 3 ||
+        !End(f) || data[words - 1] != Checksum(data, 4 * (words - 1))) return false;
+    Position p{int(data[1]), data[2]};
+    if (extended) {
+        p = {p.uid, p.offset, data[3], data[4], data[5], data[6], data[7]};
+        if (!ValidSummary(p)) return false;
+    }
+    pos = p;
     return true;
 }
 

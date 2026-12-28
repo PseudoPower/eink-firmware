@@ -1,4 +1,5 @@
 #include "weread_reading.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <map>
@@ -350,6 +351,54 @@ int main() {
     std::rewind(mark.get());
     assert(!ReadSnapshot(mark.get(), loaded));
     assert(!WriteSnapshot(mark.get(), Position{-1, 0}));
+    std::rewind(mark.get());
+    Position extended{57, 21, 2, 3, 4, 5, 8};
+    assert(WriteSnapshot(mark.get(), extended));
+    std::rewind(mark.get());
+    assert(ReadSnapshot(mark.get(), loaded) && loaded.uid == 57 && loaded.offset == 21);
+    assert(loaded.chapter == 2 && loaded.chapters == 3 && loaded.page == 4 && loaded.pages == 5 && loaded.sequence == 8);
+    assert(!std::fseek(mark.get(), 20, SEEK_SET) && std::fputc(3, mark.get()) != EOF);
+    std::rewind(mark.get());
+    assert(!ReadSnapshot(mark.get(), loaded) && loaded.page == 4);
+    extended.page = 6;
+    assert(!WriteSnapshot(mark.get(), extended));
+    Catalog batch(25);
+    for (size_t i = 0; i < batch.size(); ++i) batch[i].uid = static_cast<int>(100 + i);
+    const auto all = MissingChapters(batch, {100, 101, 104}, 0, 0);
+    assert(all.size() == 22 && all.front() == 2 && all.back() == 24);
+    const auto resume = MissingChapters(batch, {102, 103, 104}, 2, 20);
+    assert(resume.size() == 17 && resume.front() == 5 && resume.back() == 21);
+    assert(MissingChapters(batch, {123, 124}, 23, 20).empty());
+    assert(MissingChapters(batch, {}, 25, 0).empty());
+    assert(MissingChapters(batch, {123}, 23, 20) == std::vector<size_t>{24});
+    std::vector<int> committed;
+    auto plan = [&] { return MissingChapters(batch, committed, 0, 5); };
+    auto paused = RunBatch(batch, plan(), stop, [&](const Chapter& ch, const BatchProgress& p) {
+        assert(p.Done() == committed.size());
+        committed.push_back(ch.uid);
+        if (committed.size() == 2) stop = true;
+        return WR_OK;
+    });
+    assert(paused.saved == 2 && plan().size() == 3);
+    stop = false;
+    auto partial = RunBatch(batch, plan(), stop, [&](const Chapter& ch, const BatchProgress&) {
+        if (ch.uid == 102) return WR_ERR_HTTP;
+        if (ch.uid == 103) return WR_ERR_NEED_PAY;
+        committed.push_back(ch.uid);
+        return WR_OK;
+    });
+    assert(partial.error == WR_OK && partial.saved == 1 && partial.failed == 1 && partial.skipped == 1);
+    assert((plan() == std::vector<size_t>{2, 3}));
+    auto no_space = RunBatch(batch, plan(), stop, [](const Chapter&, const BatchProgress&) { return WR_ERR_STORAGE; });
+    assert(no_space.error == WR_ERR_STORAGE && no_space.saved == 0 && plan().size() == 2);
+    auto retry = RunBatch(batch, plan(), stop, [&](const Chapter& ch, const BatchProgress&) {
+        committed.insert(std::lower_bound(committed.begin(), committed.end(), ch.uid), ch.uid);
+        return WR_OK;
+    });
+    assert(retry.saved == 2 && plan().empty());
+    auto network = RunBatch(batch, all, stop, [](const Chapter&, const BatchProgress&) { return WR_ERR_HTTP; });
+    assert(network.error == WR_ERR_HTTP && network.failed == 3);
+    std::puts("PASS  WRP1/2, invalid summary, pause/resume, bounded windows and retry");
     assert(!WriteSnapshot(body.get(), ChapterText{"\xf4\x90\x80\x80"}));
     assert(!WriteSnapshot(body.get(), ChapterText{std::string(kMaxTextBytes + 1, 'a')}));
     assert(!WriteSnapshot(body.get(), ChapterText{" \n\t"}));

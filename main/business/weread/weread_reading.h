@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "weread_library.h"
 
 namespace WeRead {
@@ -41,8 +42,25 @@ struct ChapterText {
 
 struct Position {
     int uid = -1;
-    uint32_t offset = 0;  // UTF-8 byte offset of the first visible line
+    uint32_t offset = 0;  // UTF-8 anchor, independent of pagination
+    uint32_t chapter = 0, chapters = 0, page = 0, pages = 0;  // one-based summary
+    uint32_t sequence = 0;  // relative recency, even without a synchronized clock
 };
+
+// Count is a stable window starting at first. Zero means the entire remainder.
+// Rebuilding the plan after a pause can only select missing chapters in this window.
+std::vector<size_t> MissingChapters(const Catalog&, const std::vector<int>& sorted_uids,
+                                    size_t first, size_t count);
+
+struct BatchProgress {
+    size_t saved = 0, skipped = 0, failed = 0;
+    wr_err_t error = WR_OK;
+    size_t Done() const { return saved + skipped + failed; }
+};
+
+using CacheOne = std::function<wr_err_t(const Chapter&, const BatchProgress&)>;
+BatchProgress RunBatch(const Catalog&, const std::vector<size_t>& todo,
+                       const std::atomic<bool>& stop, const CacheOne& save);
 
 void NormalizeText(std::string& text);
 bool ParseImageDimensions(const uint8_t* data, size_t len, int& width, int& height);

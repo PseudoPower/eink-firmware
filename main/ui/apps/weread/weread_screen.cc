@@ -68,13 +68,26 @@ struct View {
     std::shared_ptr<const Catalog> catalog;
     Publication images;
     Publication chapter_images;
+    Publication next;
+    int reader_flags = kPrefetch;
+    bool preload_pending = false;
+    uint32_t opened_at = 0;
     std::shared_ptr<const ChapterText> chapter;
     Pagination layout;
     Position position;
+    std::vector<Position> positions;
+    size_t latest = SIZE_MAX;
+    uint32_t sequence = 0;
+    bool resume_latest = false;
+    bool library_open = false, confirm_remove = false, paused = false, retry = false;
+    size_t library_page = 0, download_limit = 0;
+    unsigned cache_mount = 0;
+    uint64_t cache_bytes = 0, free_bytes = UINT64_MAX;
+    std::vector<CachedBook> library;
     std::vector<int> stored_uids;
     bool epub_ready = false;
     std::string epub_path;
-    uint32_t epub_bytes = 0;
+    size_t batch_cached = 0;
     size_t download_done = 0, download_total = 0;
     SaveTicket save;
     std::string catalog_status, source;
@@ -96,15 +109,17 @@ struct View {
     }
     size_t Count() const {
         if (in_catalog) return catalog ? catalog->size() : 0;
+        if (library_open) return library.size();
         return shelf ? shelf->size() : 0;
     }
-    size_t& Page() { return in_catalog ? catalog_page : shelf_page; }
+    size_t& Page() { return in_catalog ? catalog_page : (library_open ? library_page : shelf_page); }
     size_t Rows() const { return in_catalog ? 10 : 5; }
     size_t Pages() const { return std::max<size_t>(1, (Count() + Rows() - 1) / Rows()); }
 } view;
 
 void Draw();
-void RelayoutChapter(Entry entry, bool remember);
+void ShowChapter(const Publication& result);
+bool RelayoutChapter(Entry entry, bool remember);
 
 void ClearReaderWidgets() {
     if (reader_root && lv_obj_is_valid(reader_root)) lv_obj_clean(reader_root);
@@ -158,9 +173,11 @@ std::string CurrentFontSummary() {
     return name;
 }
 
-std::string FormatBytes(uint32_t bytes) {
+std::string FormatBytes(uint64_t bytes) {
     char buf[32];
-    if (bytes >= 1024 * 1024) {
+    if (bytes >= 1024ULL * 1024 * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.1f GB", double(bytes) / (1024.0 * 1024 * 1024));
+    } else if (bytes >= 1024 * 1024) {
         std::snprintf(buf, sizeof(buf), "%.1f MB", double(bytes) / (1024.0 * 1024.0));
     } else if (bytes >= 1024) {
         std::snprintf(buf, sizeof(buf), "%u KB", unsigned((bytes + 512) / 1024));
@@ -256,22 +273,26 @@ void SetChrome(bool reading, bool menu) {
     }
 }
 
+bool DownloadAction(Action action) {
+    return action == Action::CacheChapters || action == Action::BuildEpub || action == Action::ExportEpub ||
+           action == Action::Inspect || action == Action::Remove;
+}
+
 void Begin(Action action) {
     Request req;
     req.action = action;
-    if (action == Action::Catalog || action == Action::Covers ||
-        action == Action::CacheChapters || action == Action::BuildEpub || action == Action::ExportEpub) {
+    if (action == Action::Catalog || action == Action::Covers || action == Action::Library || DownloadAction(action))
         req.account = view.account;
-    }
-    if (action == Action::Catalog || action == Action::CacheChapters ||
-        action == Action::BuildEpub || action == Action::ExportEpub) {
-        req.book = view.shelf->at(view.book);
-    }
-    if (action == Action::CacheChapters || action == Action::BuildEpub || action == Action::ExportEpub) {
+    if (action == Action::Catalog || DownloadAction(action)) req.book = view.shelf->at(view.book);
+    if (DownloadAction(action)) {
         req.catalog = view.catalog;
+        req.mount = view.cache_mount;
+        view.download_done = view.download_total = 0;
     }
+    if (action == Action::Library) req.shelf = view.shelf;
+    if (action == Action::Catalog) req.local_only = view.library_open;
     if (action == Action::Covers) {
-        if (!view.shelf || view.shelf->empty() || view.in_catalog || view.busy || view.chapter) return;
+        if (!view.shelf || view.shelf->empty() || view.in_catalog || view.library_open || view.busy || view.chapter) return;
         req.shelf = view.shelf;
         req.first = view.shelf_page * view.Rows();
         req.count = view.Rows();
@@ -279,15 +300,15 @@ void Begin(Action action) {
         view.message = action == Action::Login ? "正在获取二维码" :
                        action == Action::Logout ? "正在退出登录" :
                        action == Action::Catalog ? "正在读取目录" :
+                       action == Action::Remove ? "正在清除本书缓存" :
+                       action == Action::Inspect || action == Action::Library ? "正在统计缓存" :
                        action == Action::CacheChapters ? "准备批量缓存" :
                        action == Action::BuildEpub ? "准备生成完整 EPUB" :
                        action == Action::ExportEpub ? "正在导出到本机书库" : "正在读取书架";
         view.dirty = true;
     }
     view.action = action;
-    if (action != Action::CacheChapters && action != Action::BuildEpub && action != Action::ExportEpub) {
-        view.images.reset();
-    }
+    if (!DownloadAction(action)) view.images.reset();
     const bool started = Start(std::move(req));
     view.busy = started && action != Action::Covers;
     if (!started && action != Action::Covers) view.message = "任务繁忙，请重试";
@@ -304,11 +325,22 @@ void StartBatchCache(size_t count) {
     req.first = (count > 0 && resume != SIZE_MAX) ? resume : 0;
     req.count = count;
     view.action = Action::CacheChapters;
+    view.paused = view.retry = false;
+    view.download_limit = count;
+    view.batch_cached = view.stored_uids.size();
     view.download_done = 0;
     view.download_total = count > 0 ? std::min(count, view.catalog->size()) : view.catalog->size();
     view.busy = Start(std::move(req));
     view.message = view.busy ? "正在准备缓存任务" : "任务繁忙，请重试";
     view.dirty = true;
+}
+
+void OpenDownloads() {
+    view.download_open = true;
+    view.confirm_remove = view.paused = view.retry = false;
+    view.cache_bytes = 0;
+    view.free_bytes = UINT64_MAX;
+    Begin(Action::Inspect);
 }
 
 void StartBuildEpub() {
@@ -318,16 +350,25 @@ void StartBuildEpub() {
     Begin(Action::BuildEpub);
 }
 
-void Remember() {
+void Remember(bool preserve_anchor = false) {
     if (!view.catalog || !view.shelf || view.current >= view.catalog->size() ||
         view.book >= view.shelf->size() || !view.layout.Pages()) return;
-    view.position = {view.catalog->at(view.current).uid, view.layout.Start(view.page)};
+    if (!preserve_anchor)
+        view.position = {view.catalog->at(view.current).uid, view.layout.Start(view.page)};
+    view.position.chapter = view.current + 1;
+    view.position.chapters = view.catalog->size();
+    view.position.page = view.page + 1;
+    view.position.pages = view.layout.Pages();
+    view.position.sequence = ++view.sequence;
+    view.latest = view.book;
+    if (view.book < view.positions.size()) view.positions[view.book] = view.position;
     view.save = SavePosition(view.account, view.shelf->at(view.book), view.position);
     view.save_failed = !view.save;
 }
 
 void ReadChapter(size_t index, Entry entry) {
-    if (!view.catalog || index >= view.catalog->size() || (view.action == Action::Read && view.busy)) return;
+    if (!view.catalog || index >= view.catalog->size() ||
+        ((view.action == Action::Read || view.action == Action::Prefetch) && view.busy)) return;
     Request req;
     req.action = Action::Read;
     req.account = view.account;
@@ -336,14 +377,55 @@ void ReadChapter(size_t index, Entry entry) {
     req.uid = req.chapter.uid;
     view.target = index;
     view.entry = entry;
-    view.action = Action::Read;
     view.menu_open = false;
     view.font_picker = false;
     view.footnote_open = false;
     view.download_open = false;
+    if (view.chapter && index == view.current + 1) {
+        if (view.next) {
+            auto loaded = std::move(view.next);
+            view.action = Action::Read;
+            ShowChapter(loaded);
+            return;
+        }
+        if (view.action == Action::Prefetch) {
+            // Promote the in-flight load instead of cancelling and downloading twice.
+            view.busy = view.dirty = true;
+            view.message = "正在读取正文";
+            return;
+        }
+    }
+    view.next.reset();
+    view.preload_pending = false;
+    view.action = Action::Read;
     view.busy = Start(std::move(req));
     view.message = view.busy ? "正在读取正文" : "任务繁忙，请重试";
     view.dirty = true;
+}
+
+void MaybePreload() {
+    if (!view.preload_pending || view.busy || !view.chapter || view.menu_open || view.footnote_open ||
+        lv_tick_elaps(view.opened_at) < 500) return;
+    view.preload_pending = false;
+    if (!(view.reader_flags & kPrefetch) || view.current + 1 >= view.catalog->size()) return;
+    Request req;
+    req.action = Action::Prefetch;
+    req.account = view.account;
+    req.book = view.shelf->at(view.book);
+    req.chapter = view.catalog->at(view.current + 1);
+    const bool cached = view.epub_ready ||
+        std::binary_search(view.stored_uids.begin(), view.stored_uids.end(), req.chapter.uid);
+    if (!cached && (req.chapter.paid || !view.catalog_online)) return;
+    if (Start(std::move(req))) view.action = Action::Prefetch;
+}
+
+void DropPreload() {
+    if (view.action == Action::Prefetch) {
+        Cancel();
+        view.action = Action::Read;
+    }
+    view.next.reset();
+    view.preload_pending = false;
 }
 
 int MeasureGlyph(uint32_t cp, const void* font) {
@@ -358,7 +440,7 @@ LayoutConfig BuildLayoutConfig(const lv_font_t* font, int& ml, int& mr, int& mt,
     mb = BookReaderPrefsMarginBottom();
     LayoutConfig cfg;
     cfg.width = std::max<int>(80, LV_HOR_RES - ml - mr);
-    cfg.height = std::max<int>(80, LV_VER_RES - mt - mb - kReaderFooterH);
+    cfg.height = std::max<int>(80, LV_VER_RES - mt - mb - ((view.reader_flags & kFooter) ? kReaderFooterH : 0));
     cfg.line_height = std::max<int>(16, font->line_height);
     const int custom_line = BookReaderPrefsTextValue(BookTextOption::LineGap);
     cfg.line_gap = custom_line >= 0
@@ -372,8 +454,8 @@ LayoutConfig BuildLayoutConfig(const lv_font_t* font, int& ml, int& mr, int& mt,
     return cfg;
 }
 
-void RelayoutChapter(Entry entry, bool remember) try {
-    if (!view.chapter || !view.catalog || view.current >= view.catalog->size()) return;
+bool RelayoutChapter(Entry entry, bool remember) try {
+    if (!view.chapter || !view.catalog || view.current >= view.catalog->size()) return false;
     EnsureReaderFont();
     const auto* font = ActiveReaderFont();
     const auto* layout_font = ActiveLayoutFont();
@@ -383,7 +465,7 @@ void RelayoutChapter(Entry entry, bool remember) try {
     if (!layout.Pages()) {
         view.message = "本章没有文字";
         view.dirty = true;
-        return;
+        return false;
     }
     const auto uid = view.catalog->at(view.current).uid;
     size_t page = 0;
@@ -393,27 +475,44 @@ void RelayoutChapter(Entry entry, bool remember) try {
     view.page = page;
     view.layout = std::move(layout);
     view.dirty = true;
-    if (remember) Remember();
+    // Reflow may move the first line backwards. Keep the actual reading anchor
+    // until the user turns a page, even across multiple changes and cold boots.
+    if (remember) Remember(entry == Entry::Resume && view.position.uid == uid &&
+                           view.position.offset <= view.chapter->text.size());
+    return true;
 } catch (const std::bad_alloc&) {
     view.message = "本章过长，内存不足";
     view.dirty = true;
+    return false;
+}
+
+void MarkStored(int uid) {
+    auto it = std::lower_bound(view.stored_uids.begin(), view.stored_uids.end(), uid);
+    if (it == view.stored_uids.end() || *it != uid) view.stored_uids.insert(it, uid);
 }
 
 void ShowChapter(const Publication& result) {
+    const size_t old_index = view.current;
+    const auto old_chapter = view.chapter;
     view.chapter = result->chapter;
-    view.chapter_images = result;
     view.current = view.target;
+    view.footnote_open = false;
+    if (!RelayoutChapter(view.entry, true)) {
+        view.current = old_index;
+        view.chapter = old_chapter;
+        return;
+    }
+    view.opened_at = lv_tick_get();
+    view.preload_pending = true;
+    view.chapter_images = result;
     view.catalog_page = view.current / view.Rows();
     view.source = result->message;
-    const auto uid = view.catalog->at(view.target).uid;
-    auto it = std::lower_bound(view.stored_uids.begin(), view.stored_uids.end(), uid);
-    if (result->stored && (it == view.stored_uids.end() || *it != uid)) view.stored_uids.insert(it, uid);
+    if (result->stored) MarkStored(view.catalog->at(view.target).uid);
     view.message.clear();
-    view.footnote_open = false;
-    RelayoutChapter(view.entry, true);
 }
 
 void LeaveReaderToCatalog() {
+    DropPreload();
     Cancel();
     ClearReaderWidgets();
     DropReaderFont();
@@ -446,27 +545,34 @@ void Back(lv_event_t*) {
         view.dirty = true;
     } else if (view.chapter || (view.action == Action::Read && view.busy)) {
         LeaveReaderToCatalog();
-    } else if (view.download_open) {
-        if (view.busy) {
-            Cancel();
-            view.busy = false;
-            view.message = "已取消，已保存内容保留";
-            view.dirty = true;
-        } else {
-            view.download_open = false;
-            view.message = view.catalog_status;
-            view.dirty = true;
-        }
+    } else if (view.confirm_remove) {
+        view.confirm_remove = false;
+        view.dirty = true;
+    } else if (view.download_open && view.busy) {
+        if (view.action == Action::Remove || view.action == Action::Inspect) return;
+        view.paused = view.action == Action::CacheChapters;
+        Cancel();
+        Begin(Action::Inspect);
+    } else if (view.download_open && !view.library_open) {
+        view.download_open = false;
+        view.message = view.catalog_status;
+        view.dirty = true;
     } else if (view.in_catalog) {
         Cancel();
+        view.download_open = view.resume_latest = false;
         view.position = {};
-        view.save.reset();
         view.catalog.reset();
         view.epub_ready = false;
         view.epub_path.clear();
-        view.epub_bytes = 0;
         view.catalog_online = false;
         view.in_catalog = view.busy = false;
+        view.dirty = true;
+        view.message = view.shelf_status;
+        Begin(view.library_open ? Action::Library : Action::Covers);
+    } else if (view.library_open) {
+        Cancel();
+        view.busy = view.library_open = false;
+        view.library.clear();
         view.dirty = true;
         view.message = view.shelf_status;
         Begin(Action::Covers);
@@ -477,7 +583,7 @@ void Back(lv_event_t*) {
 
 void Turn(int step) {
     if (view.confirm || view.download_open || view.account.empty()) return;
-    if (view.busy && view.action == Action::Read) return;
+    if (view.busy && (view.action == Action::Read || view.action == Action::Prefetch)) return;
     if (view.chapter) {
         if (view.footnote_open) {
             view.footnote_open = false;
@@ -509,22 +615,26 @@ void Turn(int step) {
     Begin(Action::Covers);
 }
 
-void Select(lv_event_t* e) {
-    const size_t index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
+void SelectBook(size_t index, bool resume = false) {
     if (!view.shelf || index >= view.shelf->size() || view.in_catalog || view.confirm) return;
-    view.shelf_status = view.busy ? "本地书架" : view.message;
+    if (!view.library_open) view.shelf_status = view.busy ? "本地书架" : view.message;
+    view.resume_latest = resume;
+    if (resume) view.shelf_page = index / view.Rows();
     view.book = index;
     view.in_catalog = true;
     view.download_open = false;
     view.catalog_online = false;
     view.epub_ready = false;
     view.epub_path.clear();
-    view.epub_bytes = 0;
     view.catalog_page = 0;
     view.position = {};
     view.stored_uids.clear();
     view.catalog_status.clear();
     Begin(Action::Catalog);
+}
+
+void Select(lv_event_t* e) {
+    SelectBook(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
 }
 
 void Text(lv_obj_t* parent, const std::string& value, int x, int y, int width,
@@ -656,6 +766,17 @@ void DrawRow(size_t i, int y, int h) {
     lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_width(row, 1, 0);
     lv_obj_set_style_border_color(row, UiColorForeground(), 0);
+    if (!view.in_catalog && view.library_open) {
+        const auto& entry = view.library.at(i);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, Select, LV_EVENT_CLICKED, reinterpret_cast<void*>(entry.row));
+        Text(row, view.shelf->at(entry.row).title, 0, -h / 6, kWidth, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
+        const auto caption = std::to_string(entry.chapters) + " / " + std::to_string(entry.total) + " 章" +
+                             (entry.epub ? "  ·  EPUB" : "") + "  ·  " + FormatBytes(entry.bytes);
+        Text(row, caption, 0, h / 6, kWidth - UiSx(72), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
+        Text(row, "管理", kWidth - UiSx(72), h / 6, UiSx(72), UiFontRole::Caption, LV_TEXT_ALIGN_RIGHT);
+        return;
+    }
     if (view.in_catalog) {
         const auto& ch = view.catalog->at(i);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
@@ -685,8 +806,15 @@ void DrawRow(size_t i, int y, int h) {
     else Text(row, std::to_string(i + 1), 0, 0, x, UiFontRole::Large);
     Text(row, b.title, x, -h / 4, kWidth - x, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     Text(row, b.author, x, 0, kWidth - x, UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
-    const std::string detail = (b.chapters > 0 ? std::to_string(b.chapters) + " 章  ·  " : "") +
+    std::string detail = (b.chapters > 0 ? std::to_string(b.chapters) + " 章  ·  " : "") +
                                "已读 " + std::to_string(b.progress) + "%  ·  查看目录";
+    if (i < view.positions.size() && view.positions[i].uid >= 0) {
+        const auto& p = view.positions[i];
+        detail = i == view.latest ? "最近阅读" : "本地进度";
+        if (p.chapter) detail += "  ·  第 " + std::to_string(p.chapter) + " / " + std::to_string(p.chapters) + " 章";
+        if (p.pages) detail += "  ·  " + std::to_string(p.page) + " / " + std::to_string(p.pages) + " 页";
+        if (i == view.latest && view.save_failed) detail = "阅读进度未保存";
+    }
     Text(row, detail, x, h / 4, kWidth - x, UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
 }
 
@@ -757,12 +885,27 @@ void DrawDownloadPanel() {
     if (!view.shelf || !view.catalog || view.book >= view.shelf->size()) return;
     const auto& book = view.shelf->at(view.book);
     const size_t total = view.catalog->size();
-    const size_t cached = view.epub_ready ? total : view.stored_uids.size();
+    const bool downloading = view.busy && view.action == Action::CacheChapters;
+    const size_t cached = view.epub_ready ? total : downloading ? view.batch_cached : view.stored_uids.size();
     const char* fmt = book.format == WR_FORMAT_TXT ? "TXT" : book.format == WR_FORMAT_PDF ? "PDF" : "EPUB";
 
     int y = 0;
     const int back_w = UiSx(84);
-    Button(view.busy ? "取消" : "返回", kWidth - back_w, y, back_w, Back);
+    if (view.confirm_remove) {
+        const int half = (kWidth - kGap) / 2;
+        Text(body, book.title, 0, -3 * kButton, kWidth, UiFontRole::Emphasis);
+        Text(body, "清除本书的章节和离线 EPUB？", 0, -2 * kButton, kWidth);
+        Text(body, "保留阅读进度、目录和已导出的书籍", 0, -kButton, kWidth, UiFontRole::Caption);
+        Button("取消", 0, height / 2, half, Back);
+        Button("确认清除", half + kGap, height / 2, half, [](lv_event_t*) {
+            view.confirm_remove = view.paused = view.retry = false;
+            Begin(Action::Remove);
+        });
+        return;
+    }
+    if (!view.busy || (view.action != Action::Inspect && view.action != Action::Remove))
+        Button(view.busy ? (view.action == Action::CacheChapters ? "暂停" : "取消") : "返回",
+               kWidth - back_w, y, back_w, Back);
     PosText(body, "离线下载管理", 0, y, kWidth - back_w - kGap, kButton, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     y += kButton + UiSy(12);
 
@@ -788,10 +931,10 @@ void DrawDownloadPanel() {
                       std::to_string(total) + " 章",
             card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
-    const std::string epub_info = view.epub_ready
-                                      ? ("完整 EPUB: 已下载 (" + FormatBytes(view.epub_bytes) + ")")
-                                      : "完整 EPUB: 未生成";
-    PosText(card, epub_info, card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
+    auto storage = std::string(view.epub_ready ? "含 EPUB  ·  " : "") + "本书 " + FormatBytes(view.cache_bytes);
+    if (view.free_bytes != UINT64_MAX) storage += "  ·  剩余 " + FormatBytes(view.free_bytes);
+    if (downloading) storage = "仅下载有权限的章节，暂停后可继续";
+    PosText(card, storage, card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
     PosText(card, view.message.empty() ? (view.catalog_online ? "已联网，可缓存章节或生成完整 EPUB" : "当前离线")
                                        : view.message,
@@ -812,25 +955,26 @@ void DrawDownloadPanel() {
     }
     y += card_h + UiSy(22);
 
-    const int btn_h = UiSy(52);
-    const int btn_gap = UiSy(14);
+    const int btn_h = UiSy(46);
+    const int btn_gap = UiSy(12);
     if (view.busy) {
-        SheetButton(body, "暂停 / 取消当前任务", 0, y, kWidth, btn_h, false, [](lv_event_t*) {
-            Cancel();
-            view.busy = false;
-            view.message = "已取消，已保存内容保留";
-            view.dirty = true;
-        });
+        if (view.action != Action::Inspect && view.action != Action::Remove)
+            SheetButton(body, view.action == Action::CacheChapters ? "暂停下载" : "取消任务",
+                        0, y, kWidth, btn_h, false, Back);
         return;
     }
 
     if (view.catalog_online && book.format != WR_FORMAT_PDF) {
-        SheetButton(body, "缓存后续 20 章（含插图与注释）", 0, y, kWidth, btn_h, false,
-                    [](lv_event_t*) { StartBatchCache(20); });
-        y += btn_h + btn_gap;
-        SheetButton(body, "缓存全书未下载章节（断点续传）", 0, y, kWidth, btn_h, false,
-                    [](lv_event_t*) { StartBatchCache(0); });
-        y += btn_h + btn_gap;
+        if (cached < total) {
+            const char* all = !view.download_limit && view.retry ? "重试全书未缓存章节" :
+                              (cached || (!view.download_limit && view.paused)) ? "继续缓存全书" : "缓存全书";
+            SheetButton(body, all, 0, y, kWidth, btn_h, true, [](lv_event_t*) { StartBatchCache(0); });
+            y += btn_h + btn_gap;
+            SheetButton(body, view.download_limit && view.retry ? "重试后续 20 章" :
+                              view.download_limit && view.paused ? "继续后续 20 章" : "从阅读位置缓存 20 章",
+                        0, y, kWidth, btn_h, false, [](lv_event_t*) { StartBatchCache(20); });
+            y += btn_h + btn_gap;
+        }
         SheetButton(body, view.epub_ready ? "重新生成完整 EPUB 3" : "生成完整 EPUB 3（含封面与插图）",
                     0, y, kWidth, btn_h, false, [](lv_event_t*) { StartBuildEpub(); });
         y += btn_h + btn_gap;
@@ -848,7 +992,12 @@ void DrawDownloadPanel() {
         y += btn_h + btn_gap;
         SheetButton(body, "导出 EPUB 到本机书库目录", 0, y, kWidth, btn_h, false,
                     [](lv_event_t*) { Begin(Action::ExportEpub); });
+        y += btn_h + btn_gap;
     }
+    if (view.cache_bytes && !view.busy)
+        SheetButton(body, "清除本书缓存", 0, y, kWidth, btn_h, false, [](lv_event_t*) {
+            view.confirm_remove = view.dirty = true;
+        });
 }
 
 void DrawReaderOverlay(const std::vector<size_t>& page_notes) {
@@ -917,7 +1066,7 @@ void DrawReaderOverlay(const std::vector<size_t>& page_notes) {
         sheet_h = 2 * sheet_pad + row_h + row_gap + int(visible) * (row_h + row_gap) +
                   (total > kFontPickerPageSize ? row_h + row_gap : 0) + (hint ? UiSy(36) : 0);
     } else {
-        sheet_h = 2 * sheet_pad + 6 * row_h + 5 * row_gap;
+        sheet_h = 2 * sheet_pad + 7 * row_h + 6 * row_gap;
     }
 
     auto* sheet = lv_obj_create(reader_root);
@@ -1070,6 +1219,7 @@ void DrawReaderOverlay(const std::vector<size_t>& page_notes) {
     draw_four("行距", kSpacingNames, sp, [](lv_event_t* e) {
         lv_event_stop_bubbling(e);
         const int preset = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+        BookReaderPrefsSetTextValue(BookTextOption::LineGap, -1);
         BookReaderPrefsSetSpacingPreset(preset);
         RelayoutChapter(Entry::Resume, true);
     });
@@ -1097,6 +1247,9 @@ void DrawReaderOverlay(const std::vector<size_t>& page_notes) {
     draw_four("边距", kMarginNames, mp, [](lv_event_t* e) {
         lv_event_stop_bubbling(e);
         const int preset = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+        for (auto opt : {BookTextOption::Margin, BookTextOption::MarginTop, BookTextOption::MarginBottom,
+                         BookTextOption::MarginLeft, BookTextOption::MarginRight})
+            BookReaderPrefsSetTextValue(opt, -1);
         BookReaderPrefsSetMarginPreset(preset);
         RelayoutChapter(Entry::Resume, true);
     });
@@ -1133,6 +1286,27 @@ void DrawReaderOverlay(const std::vector<size_t>& page_notes) {
         lv_event_stop_bubbling(e);
         BookReaderPrefsSetAntialias(BookReaderPrefsAntialias() ? 0 : 1);
         BookReaderPrefsSyncGlyphAa(1);
+        view.dirty = true;
+    });
+
+    y += row_h + row_gap;
+    const int half = (inner_w - kGap) / 2;
+    const bool footer = view.reader_flags & kFooter;
+    const bool preload = view.reader_flags & kPrefetch;
+    SheetButton(sheet, footer ? "页脚已显示" : "沉浸阅读", sheet_pad, y, half, row_h, !footer, [](lv_event_t* e) {
+        lv_event_stop_bubbling(e);
+        view.reader_flags ^= kFooter;
+        SaveReaderFlags(view.reader_flags);
+        RelayoutChapter(Entry::Resume, true);
+    });
+    SheetButton(sheet, preload ? "下一章预载已开" : "下一章预载已关",
+                sheet_pad + half + kGap, y, half, row_h, preload, [](lv_event_t* e) {
+        lv_event_stop_bubbling(e);
+        if (view.busy) return;
+        view.reader_flags ^= kPrefetch;
+        SaveReaderFlags(view.reader_flags);
+        if (view.reader_flags & kPrefetch) view.preload_pending = true;
+        else DropPreload();
         view.dirty = true;
     });
 }
@@ -1206,7 +1380,12 @@ void DrawReader() {
     }
 
     const auto page_notes = view.layout.PageFootnotes(*view.chapter, view.page);
-    if (!view.menu_open) {
+    if (!view.menu_open && !(view.reader_flags & kFooter) && (!view.message.empty() || view.save_failed)) {
+        SheetButton(reader_root, view.save_failed ? "进度未保存" : view.message.c_str(),
+                    kGap, LV_VER_RES - kReaderFooterH, LV_HOR_RES - 2 * kGap, kReaderFooterH, true,
+                    [](lv_event_t*) { view.menu_open = view.dirty = true; });
+    }
+    if (!view.menu_open && (view.reader_flags & kFooter)) {
         const int footer_y = LV_VER_RES - kReaderFooterH;
         const auto& ch = view.catalog->at(view.current);
         const auto left_text = view.message.empty() ? ch.title : view.message;
@@ -1277,11 +1456,14 @@ void Draw() {
                    [](lv_event_t*) { Begin(Action::Login); });
         return;
     }
-    constexpr int action_w = UiSx(84);
+    const int action_w = UiSx(view.in_catalog ? 84 : 58);
     const std::string heading = view.in_catalog ? view.shelf->at(view.book).title :
-                                (view.name.empty() ? "我的书架" : view.name + " 的书架");
+                                view.library_open ? "缓存管理" : (view.name.empty() ? "我的书架" : view.name + " 的书架");
     int available = kWidth;
-    if (!view.in_catalog) {
+    if (!view.in_catalog && view.library_open) {
+        available -= action_w + kGap;
+        Button("返回", available + kGap, 0, action_w, Back);
+    } else if (!view.in_catalog) {
         available -= action_w + kGap;
         Button("退出", available + kGap, 0, action_w, [](lv_event_t*) {
             view.confirm = view.dirty = true;
@@ -1293,19 +1475,31 @@ void Draw() {
             ReadChapter(view.ResumeIndex(), Entry::Resume);
         });
     }
+    // Keep shelf shortcuts stationary while an online refresh finishes.
+    if (view.busy && !view.in_catalog && !view.library_open) available -= action_w + kGap;
     if (!view.busy) {
         available -= action_w + kGap;
         Button("刷新", available + kGap, 0, action_w, [](lv_event_t*) {
-            Begin(view.in_catalog ? Action::Catalog : Action::Refresh);
+            Begin(view.in_catalog ? Action::Catalog : (view.library_open ? Action::Library : Action::Refresh));
         });
     }
-    if (view.in_catalog && !view.busy && view.catalog && !view.catalog->empty() &&
-        (view.catalog_online || view.epub_ready)) {
+    if (!view.in_catalog && !view.library_open && view.shelf) {
+        available -= action_w + kGap;
+        Button("缓存", available + kGap, 0, action_w, [](lv_event_t*) {
+            view.shelf_status = view.busy ? "本地书架" : view.message;
+            view.library_open = true;
+            view.library_page = 0;
+            Begin(Action::Library);
+        });
+        if (view.latest != SIZE_MAX) {
+            available -= action_w + kGap;
+            Button("续读", available + kGap, 0, action_w, [](lv_event_t*) { SelectBook(view.latest, true); });
+        }
+    }
+    if (view.in_catalog && !view.busy && view.catalog && !view.catalog->empty()) {
         available -= action_w + kGap;
         Button(view.epub_ready ? "EPUB" : "离线", available + kGap, 0, action_w, [](lv_event_t*) {
-            view.download_open = true;
-            view.message.clear();
-            view.dirty = true;
+            OpenDownloads();
         });
     }
     Text(body, heading, 0, (kButton - height) / 2, available, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
@@ -1316,7 +1510,7 @@ void Draw() {
     for (size_t i = first; i < std::min(first + view.Rows(), view.Count()); ++i)
         DrawRow(i, kTop + int(i - first) * row_h, row_h);
     if (!view.Count() && !view.busy && (view.in_catalog ? bool(view.catalog) : bool(view.shelf)))
-        Text(body, view.in_catalog ? "暂无章节" : "书架为空", 0, 0, kWidth);
+        Text(body, view.in_catalog ? "暂无章节" : view.library_open ? "书架中暂无缓存" : "书架为空", 0, 0, kWidth);
     constexpr int w = UiSx(105);
     if (view.Page()) Button("上一页", 0, footer, w, [](lv_event_t*) { Turn(-1); });
     if (view.Page() + 1 < view.Pages())
@@ -1328,8 +1522,17 @@ void Draw() {
 void Update() {
     if (view.standby_paused) return;
     if (auto result = Take()) {
-        if (result->font_mode >= 0) view.font_mode = result->font_mode;
-        if (view.action == Action::Read && result->signed_in && result->account == view.account) {
+        if (view.action == Action::Prefetch && result->signed_in && result->account == view.account) {
+            view.action = Action::Read;
+            if (view.busy) {
+                view.busy = false;
+                if (result->chapter) ShowChapter(result);
+                else ReadChapter(view.target, view.entry);
+            } else if (result->chapter) {
+                view.next = result;
+                if (result->stored) MarkStored(view.catalog->at(view.current + 1).uid);
+            }
+        } else if (view.action == Action::Read && result->signed_in && result->account == view.account) {
             view.busy = false;
             view.dirty = true;
             if (result->chapter) ShowChapter(result);
@@ -1339,8 +1542,17 @@ void Update() {
                 view.images = result;
                 view.dirty = true;
             }
-        } else if (view.action == Action::CacheChapters || view.action == Action::BuildEpub ||
-                   view.action == Action::ExportEpub) {
+        } else if (view.action == Action::Library && result->signed_in && result->account == view.account) {
+            view.busy = false;
+            view.library = result->library;
+            view.library_page = std::min(view.library_page, view.Pages() - 1);
+            view.message = result->message;
+            if (view.message.empty()) {
+                view.message = std::to_string(view.Count()) + " 本  ·  " + FormatBytes(result->cache_bytes);
+                if (result->free_bytes != UINT64_MAX) view.message += "  ·  剩余 " + FormatBytes(result->free_bytes);
+            }
+            view.dirty = true;
+        } else if (DownloadAction(view.action)) {
             if (!result->signed_in || result->account != view.account) {
                 const Action action = view.action;
                 const int saved_font_mode = view.font_mode;
@@ -1353,11 +1565,19 @@ void Update() {
             } else {
                 view.busy = !result->done;
                 view.message = result->message;
-                if (!result->stored_uids.empty() || result->done) view.stored_uids = result->stored_uids;
-                if (result->done || result->epub_ready) {
+                if (view.action == Action::Inspect && view.paused && view.message.empty())
+                    view.message = "下载已暂停，可继续缓存";
+                if (view.action == Action::CacheChapters) {
+                    view.batch_cached = result->stored_count;
+                    if (result->done) view.retry = result->retry;
+                }
+                if (result->scanned) {
+                    view.cache_bytes = result->cache_bytes;
+                    view.cache_mount = result->mount;
+                    view.free_bytes = result->free_bytes;
+                    view.stored_uids = result->stored_uids;
                     view.epub_ready = result->epub_ready;
                     view.epub_path = result->epub_path;
-                    view.epub_bytes = result->epub_bytes;
                 }
                 view.download_done = result->progress_done;
                 view.download_total = result->progress_total;
@@ -1373,11 +1593,25 @@ void Update() {
                 view.font_mode = saved_font_mode;
             }
             view.busy = !result->done;
+            if (result->reader_flags >= 0) view.reader_flags = result->reader_flags;
+            if (result->font_mode >= 0) view.font_mode = result->font_mode;
             view.account = result->account;
             view.name = result->name;
             view.message = result->message;
             view.images = result->qr ? result : nullptr;
-            if (result->shelf) view.shelf = result->shelf;
+            if (result->shelf) {
+                view.shelf = result->shelf;
+                view.positions = result->positions;
+                view.latest = SIZE_MAX;
+                view.sequence = 0;
+                for (size_t i = 0; i < view.positions.size(); ++i) {
+                    const auto& p = view.positions[i];
+                    if (p.uid >= 0 && (view.latest == SIZE_MAX || p.sequence > view.sequence)) {
+                        view.latest = i;
+                        view.sequence = p.sequence;
+                    }
+                }
+            }
             if (result->catalog) {
                 const bool first_catalog = !view.catalog;
                 view.catalog = result->catalog;
@@ -1385,12 +1619,23 @@ void Update() {
                 view.stored_uids = result->stored_uids;
                 view.epub_ready = result->epub_ready;
                 view.epub_path = result->epub_path;
-                view.epub_bytes = result->epub_bytes;
                 view.catalog_online = result->online;
                 view.catalog_status = result->done ? result->message : "本地目录";
                 if (first_catalog) {
                     const size_t resume = view.ResumeIndex();
                     if (resume != SIZE_MAX) view.catalog_page = resume / view.Rows();
+                }
+                const auto index = view.ResumeIndex();
+                if (view.resume_latest && index != SIZE_MAX &&
+                    (result->done || view.epub_ready ||
+                     std::binary_search(view.stored_uids.begin(), view.stored_uids.end(), view.position.uid))) {
+                    view.resume_latest = false;
+                    ReadChapter(index, Entry::Resume);
+                } else if (result->done && view.library_open) {
+                    OpenDownloads();
+                } else if (result->done && view.resume_latest) {
+                    view.resume_latest = false;
+                    view.message = "目录已更新，请选择章节";
                 }
             }
             view.Page() = std::min(view.Page(), view.Pages() - 1);
@@ -1401,18 +1646,19 @@ void Update() {
     if (view.save && view.save->load() != SaveState::Pending) {
         if (view.save->load() == SaveState::Failed) {
             view.save_failed = true;
-            if (view.chapter) view.dirty = true;
+            view.dirty = true;
         }
         view.save.reset();
     }
+    MaybePreload();
     if (view.dirty) Draw();
 }
 
 void Power(UiPagePowerEvent event) {
     if (event == UiPagePowerEvent::StopTransfers || event == UiPagePowerEvent::PauseApplications) {
         if (view.busy && view.action != Action::Covers) {
-            if (view.action == Action::CacheChapters || view.action == Action::BuildEpub ||
-                view.action == Action::ExportEpub) {
+            if (DownloadAction(view.action)) {
+                view.paused = view.action == Action::CacheChapters;
                 view.message = "待机已暂停任务，可重新继续";
             } else {
                 view.resume_interrupted = true;
@@ -1421,6 +1667,7 @@ void Power(UiPagePowerEvent event) {
             view.busy = false;
         }
         view.standby_paused = true;
+        DropPreload();
         Cancel();
     } else if (event == UiPagePowerEvent::PauseViews) {
         view.standby_paused = true;
@@ -1435,10 +1682,18 @@ void Power(UiPagePowerEvent event) {
         const Action resume_action = view.resume_action;
         view.resume_interrupted = false;
         if (view.chapter && view.catalog) {
+            view.preload_pending = true;
             RelayoutChapter(Entry::Resume, false);
             Draw();
         } else if (interrupted && resume_action == Action::Read && view.catalog) {
             ReadChapter(view.target, view.entry);
+            Draw();
+        } else if (view.download_open && view.catalog) {
+            view.confirm_remove = false;
+            Begin(Action::Inspect);
+            Draw();
+        } else if (view.library_open && !view.in_catalog) {
+            Begin(Action::Library);
             Draw();
         } else if (view.in_catalog) {
             if (view.catalog) {

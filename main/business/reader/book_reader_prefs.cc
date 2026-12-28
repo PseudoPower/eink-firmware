@@ -1028,7 +1028,8 @@ int BookReaderPrefsTextValue(BookTextOption option) {
 bool BookReaderPrefsSetTextValue(BookTextOption option, int value) {
     BookReaderPrefsEnsureLoaded();
     const int index = static_cast<int>(option);
-    if (index < 0 || index >= kTextOptionCount || value < kTextMin[index] || value > kTextMax[index]) {
+    if (index < 0 || index >= kTextOptionCount ||
+        (value != kTextDefaults[index] && (value < kTextMin[index] || value > kTextMax[index]))) {
         return false;
     }
     if (s_text_values[index] == value) {
