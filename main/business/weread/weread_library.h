@@ -18,6 +18,7 @@ struct Book {
 
 struct Chapter {
     std::string title;
+    std::string tar;  // Only present after an online catalog refresh, never written to disk
     int uid = 0;
     int index = 0;
     int level = 0;
@@ -26,6 +27,9 @@ struct Chapter {
 
 using Shelf = std::vector<Book>;
 using Catalog = std::vector<Chapter>;
+
+void FillWrBook(const Book& book, wr_book_t& out);
+void FillWrChapter(const Chapter& ch, wr_chapter_t& out);
 
 // Never publish partial responses. Each call starts from a zero sync key.
 wr_err_t FetchShelf(wr_client_t* client, const std::atomic<bool>& stop, Shelf& out);

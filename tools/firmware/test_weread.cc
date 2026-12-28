@@ -4,6 +4,8 @@
 #include <map>
 #include <memory>
 #include <unistd.h>
+#include <vector>
+#include <zlib.h>
 
 using namespace WeRead;
 
@@ -67,7 +69,7 @@ wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_
         s = "\xff\xd8\xff" "stub-image-bytes" "\xff\xd9";
     } else if (url.find("/book/chapterInfos") != std::string::npos) {
         s = missing_list ? R"({"data":[{}]})" :
-            R"({"data":[{"bookId":"B0","updated":[{"chapterUid":1,"chapterIdx":1,"title":"第一章"},)"
+            R"({"data":[{"bookId":"B0","updated":[{"chapterUid":1,"chapterIdx":1,"title":"第一章","tar":"https://res.weread.qq.com/wrco/secret.tar"},)"
             R"({"chapterUid":2,"chapterIdx":2,"level":2,"title":"第二章","paid":1}]}]})";
     } else {
         assert(false);
@@ -114,6 +116,7 @@ int main() {
     assert(scans == 1 && refreshes == 1 && batches == 2 && kv["refresh_token"] == "renewed");
     assert(books[0].progress == 42 && books[0].cover_key.size() == 32);
     assert(FetchCatalog(c.get(), stop, books[0], chapters) == WR_OK && chapters.size() == 2);
+    assert(chapters[0].tar == "https://res.weread.qq.com/wrco/secret.tar");
     assert(chapters[1].paid && chapters[1].level == 2);
     std::puts("PASS  QR flow, restored session, single 401 refresh, two batches, chapter list");
 
@@ -164,6 +167,7 @@ int main() {
     std::puts("PASS  cover cache reuse offline and separation by account");
     std::rewind(toc.get());
     assert(ReadSnapshot(toc.get(), chapters) && chapters[1].uid == 2 && chapters[1].title == "第二章");
+    assert(chapters[0].tar.empty());  // Signed/remote tar URLs are never persisted to snapshots.
     std::rewind(toc.get());
     assert(!ReadSnapshot(toc.get(), books));
     const char* field = std::strstr(data, "B0");
@@ -191,6 +195,146 @@ int main() {
     assert(flat == "墨水屏上的风。One two three海上升明月。");
     const std::string words = "We read";
     assert(Paginate(words, 5, 1, width, nullptr).Page(words, 0) == "We ");
+    // Paragraph gap, first-line indent (avoiding double indent), and Unicode normalization.
+    std::string dirty = "\xef\xbb\xbf甲\xe2\x80\x8b乙\xe2\x80\x83丙\xc2\xa0丁\xe2\x80\x91戊\xe2\x80\xa8\r\n\n己\xef\xb8\x8f";
+    NormalizeText(dirty);
+    assert(dirty == "甲乙\xe3\x80\x80丙 丁-戊\n己");
+    LayoutConfig rich{12, 40, 10, 2, 8, 4, 0, true, 0};
+    std::string two_paras = "第一段测试文字很长需要折行。\n\xe3\x80\x80\xe3\x80\x80第二段已有缩进。\n第三段无缩进。";
+    auto styled = Paginate(two_paras, rich, width, nullptr);
+    assert(styled.Pages() >= 2);
+    assert(styled.lines[0].para_start && styled.lines[0].x == 4 && styled.lines[0].y == 0 && styled.lines[0].wrapped);
+    assert(!styled.lines[1].para_start && styled.lines[1].x == 0 && styled.lines[1].y == 12);
+    bool saw_preindented = false, saw_autoindented = false;
+    for (const auto& ln : styled.lines) {
+        const std::string piece(two_paras, ln.offset, ln.length);
+        if (piece.find("第二段") != std::string::npos) saw_preindented = ln.para_start && ln.x == 0;
+        if (piece.find("第三段") != std::string::npos) saw_autoindented = ln.para_start && ln.x == 4;
+    }
+    assert(saw_preindented && saw_autoindented);
+    for (size_t i = 0; i < styled.Pages(); ++i) assert(styled.PageAt(styled.Start(i)) == i);
+
+    // Image header probing (PNG IHDR & JPEG SOF0) and rich chapter layout (headings, images, footnotes).
+    const uint8_t png_hdr[24] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                                 0, 0, 0x01, 0x90, 0, 0, 0x00, 0xc8};  // 400 x 200
+    const uint8_t jpg_hdr[16] = {0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 7, 8, 0x01, 0x2c, 0x02};
+    uint8_t jpg_valid[17] = {0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 7, 8, 0x01, 0x2c, 0x02, 0x58};  // 600 x 300
+    int iw = 0, ih = 0;
+    assert(ParseImageDimensions(png_hdr, sizeof(png_hdr), iw, ih) && iw == 400 && ih == 200);
+    assert(!ParseImageDimensions(jpg_hdr, sizeof(jpg_hdr), iw, ih));
+    assert(ParseImageDimensions(jpg_valid, sizeof(jpg_valid), iw, ih) && iw == 600 && ih == 300);
+
+    ChapterText rich_ch;
+    rich_ch.text = "卷首标题\n正文第一段[注1]。\n正文第二段。";
+    rich_ch.headings.push_back({0, 12, 1});
+    const uint32_t fn_pos = static_cast<uint32_t>(rich_ch.text.find("[注1]"));
+    rich_ch.footnotes.push_back({fn_pos, "这是注释内容"});
+    const uint32_t img_pos = static_cast<uint32_t>(rich_ch.text.find("正文第二段"));
+    rich_ch.images.push_back({img_pos, "i1-0.png", "示例图", ImageOrigin::Offline, false, 400, 200});
+    rich_ch.rich = true;
+    LayoutConfig rich_cfg{40, 60, 10, 2, 6, 4, 0, true, 30};
+    auto rich_pages = Paginate(rich_ch, rich_cfg, width, nullptr);
+    assert(rich_pages.Pages() >= 2);
+    assert(rich_pages.lines[0].heading && rich_pages.lines[0].x == 0);
+    bool saw_image_block = false, saw_footnote = false;
+    for (size_t p = 0; p < rich_pages.Pages(); ++p) {
+        for (size_t li = rich_pages.PageBegin(p); li < rich_pages.PageEnd(p); ++li) {
+            if (rich_pages.lines[li].image_index == 0) {
+                saw_image_block = true;
+                assert(rich_pages.lines[li].draw_w <= 40 && rich_pages.lines[li].draw_h <= 30);
+            }
+        }
+        auto notes = rich_pages.PageFootnotes(rich_ch, p);
+        if (!notes.empty()) {
+            assert(notes.size() == 1 && notes[0] == 0);
+            saw_footnote = true;
+        }
+    }
+    assert(saw_image_block && saw_footnote);
+    rich_cfg.show_images = false;
+    auto no_img_pages = Paginate(rich_ch, rich_cfg, width, nullptr);
+    for (const auto& ln : no_img_pages.lines) assert(ln.image_index < 0);
+
+    // Real libweread ZIP32 STORE (.wrc and .epub) round-trip with heading, footnote and PNG illustration.
+    {
+        auto put16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(uint8_t(x)); v.push_back(uint8_t(x >> 8));
+        };
+        auto put32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+            put16(v, uint16_t(x)); put16(v, uint16_t(x >> 16));
+        };
+        auto make_zip = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries) {
+            std::vector<uint8_t> out, cd;
+            for (const auto& [name, data] : entries) {
+                const uint32_t off = uint32_t(out.size());
+                const uint32_t crc = uint32_t(crc32(0, data.data(), uInt(data.size())));
+                put32(out, 0x04034b50); put16(out, 20); put16(out, 0); put16(out, 0); put16(out, 0); put16(out, 33);
+                put32(out, crc); put32(out, uint32_t(data.size())); put32(out, uint32_t(data.size()));
+                put16(out, uint16_t(name.size())); put16(out, 0);
+                out.insert(out.end(), name.begin(), name.end());
+                out.insert(out.end(), data.begin(), data.end());
+                put32(cd, 0x02014b50); put16(cd, 20); put16(cd, 20); put16(cd, 0); put16(cd, 0); put16(cd, 0); put16(cd, 33);
+                put32(cd, crc); put32(cd, uint32_t(data.size())); put32(cd, uint32_t(data.size()));
+                put16(cd, uint16_t(name.size())); put16(cd, 0); put16(cd, 0); put16(cd, 0); put16(cd, 0); put32(cd, 0);
+                put32(cd, off);
+                cd.insert(cd.end(), name.begin(), name.end());
+            }
+            const uint32_t cd_off = uint32_t(out.size());
+            out.insert(out.end(), cd.begin(), cd.end());
+            put32(out, 0x06054b50); put16(out, 0); put16(out, 0);
+            put16(out, uint16_t(entries.size())); put16(out, uint16_t(entries.size()));
+            put32(out, uint32_t(cd.size())); put32(out, cd_off); put16(out, 0);
+            return out;
+        };
+        // Minimal valid 1x1 grayscale PNG (67 bytes, valid signature + IHDR + IDAT + IEND).
+        const std::vector<uint8_t> png = {
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x7e, 0x9b, 0x55,
+            0x00, 0x00, 0x00, 0x0a, 'I', 'D', 'A', 'T', 0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01,
+            0xe5, 0x27, 0xde, 0xfc, 0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82
+        };
+        const std::string xhtml =
+            "<html><body><h1>第一章 渡口</h1>"
+            "<p>第一段正文<img class=\"qqreader-footnote\" alt=\"河岸注释说明\"/>继续。</p>"
+            "<figure><img class=\"figure\" src=\"images/i1-0.png\" alt=\"渡船插图\"/></figure>"
+            "<p>第二段正文。</p></body></html>";
+        const auto zip_bytes = make_zip({
+            {"OEBPS/c1.xhtml", {xhtml.begin(), xhtml.end()}},
+            {"OEBPS/images/i1-0.png", png},
+        });
+        wr_book_t wb{};
+        FillWrBook(books[0], wb);
+        char wrc_path[256] = {};
+        assert(wr_offline_path(c.get(), &wb, 1, wrc_path, sizeof(wrc_path)) == WR_OK);
+        {
+            File wf(std::fopen(wrc_path, "wb"), std::fclose);
+            assert(wf && std::fwrite(zip_bytes.data(), 1, zip_bytes.size(), wf.get()) == zip_bytes.size());
+        }
+        ChapterText wrc_ch;
+        assert(ReadOfflineChapter(c.get(), stop, books[0], 1, wrc_ch) == WR_OK);
+        assert(wrc_ch.rich && wrc_ch.headings.size() == 1 && wrc_ch.footnotes.size() == 1 && wrc_ch.images.size() == 1);
+        assert(wrc_ch.footnotes[0].note == "河岸注释说明");
+        assert(wrc_ch.text.find("[注1]") != std::string::npos);
+        assert(wrc_ch.images[0].origin == ImageOrigin::Offline && wrc_ch.images[0].key == "i1-0.png");
+        size_t img_bytes = 0;
+        assert(wr_offline_read_image(c.get(), &wb, 1, wrc_ch.images[0].key.c_str(), collect, &img_bytes) == WR_OK);
+        assert(img_bytes == png.size());
+
+        char epub_path[256] = {};
+        assert(wr_epub_path(c.get(), &wb, epub_path, sizeof(epub_path)) == WR_OK);
+        {
+            File ef(std::fopen(epub_path, "wb"), std::fclose);
+            assert(ef && std::fwrite(zip_bytes.data(), 1, zip_bytes.size(), ef.get()) == zip_bytes.size());
+        }
+        ChapterText epub_ch;
+        assert(ReadLocalEpubChapter(c.get(), stop, books[0], 1, epub_ch) == WR_OK);
+        assert(epub_ch.rich && epub_ch.headings.size() == 1 && epub_ch.footnotes.size() == 1 && epub_ch.images.size() == 1);
+        assert(epub_ch.images[0].origin == ImageOrigin::Epub && epub_ch.images[0].key == "i1-0.png");
+        img_bytes = 0;
+        assert(wr_epub_read_image(c.get(), &wb, epub_ch.images[0].key.c_str(), collect, &img_bytes) == WR_OK);
+        assert(img_bytes == png.size());
+        std::puts("PASS  rich chapter elements, headings, footnotes, .wrc and .epub local reading");
+    }
     File body(std::tmpfile(), std::fclose), mark(std::tmpfile(), std::fclose);
     Position saved{42, pages.Start(1)}, loaded;
     assert(body && mark && WriteSnapshot(body.get(), sample) && WriteSnapshot(mark.get(), saved));

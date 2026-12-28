@@ -23,15 +23,97 @@ uint32_t Next(const std::string& s, size_t& at) {
     return cp;
 }
 
+bool IsZeroWidthFormat(uint32_t cp) {
+    return cp == 0x00adu || cp == 0xfeffu ||
+           (cp >= 0x200bu && cp <= 0x200fu) ||
+           (cp >= 0x202au && cp <= 0x202eu) ||
+           (cp >= 0x2060u && cp <= 0x206fu) ||
+           (cp >= 0xfe00u && cp <= 0xfe0fu);
+}
+
+bool IsBlankCodepoint(uint32_t cp) {
+    return cp <= 32 || cp == 0x00a0u || cp == 0x3000u || cp == 0x202fu || cp == 0x205fu ||
+           (cp >= 0x2000u && cp <= 0x200au) || IsZeroWidthFormat(cp);
+}
+
 bool Valid(const std::string& s) {
     if (s.empty() || s.size() > kMaxTextBytes) return false;
     bool ink = false;
     for (size_t i = 0; i < s.size();) {
         const auto cp = Next(s, i);
         if (!cp) return false;
-        ink |= cp > 32 && cp != 0x3000 && cp != 0xfeff;
+        ink |= !IsBlankCodepoint(cp);
     }
     return ink;
+}
+
+bool ValidUtf8AllowEmpty(const std::string& s) {
+    if (s.size() > kMaxTextBytes) return false;
+    for (size_t i = 0; i < s.size();) {
+        if (!Next(s, i)) return false;
+    }
+    return true;
+}
+
+bool HasLeadingIndent(const std::string& text, size_t pos) {
+    if (pos + 3 <= text.size() && text.compare(pos, 3, "\xe3\x80\x80") == 0) return true;
+    if (pos + 2 <= text.size() && text[pos] == ' ' && text[pos + 1] == ' ') return true;
+    return false;
+}
+
+void AppendNormalizedInline(std::string& dst, const std::string& src, size_t offset, size_t length, size_t limit) {
+    const size_t end = std::min(src.size(), offset + length);
+    for (size_t i = offset; i < end && dst.size() < limit;) {
+        const size_t start = i;
+        const uint32_t cp = Next(src, i);
+        if (!cp || IsZeroWidthFormat(cp)) continue;
+        if (cp == '\r' || cp == '\n' || cp == 0x2028u || cp == 0x2029u) {
+            if (!dst.empty() && dst.back() != ' ' && dst.back() != '\n') dst.push_back(' ');
+            continue;
+        }
+        if (cp == 0x2003u) {
+            if (dst.size() + 3 <= limit) dst.append("\xe3\x80\x80", 3);
+            continue;
+        }
+        if (cp == '\t' || cp == 0x00a0u || cp == 0x202fu || cp == 0x205fu ||
+            (cp >= 0x2000u && cp <= 0x200au)) {
+            dst.push_back(' ');
+            continue;
+        }
+        if (cp == 0x2011u) {
+            dst.push_back('-');
+            continue;
+        }
+        const size_t n = i - start;
+        if (dst.size() + n > limit) break;
+        dst.append(src, start, n);
+    }
+}
+
+std::string CleanSnippet(const char* raw, size_t max_len) {
+    if (!raw || !*raw) return {};
+    std::string tmp(raw, strnlen(raw, max_len * 2));
+    if (!ValidUtf8AllowEmpty(tmp)) return {};
+    std::string out;
+    out.reserve(std::min(tmp.size(), max_len));
+    AppendNormalizedInline(out, tmp, 0, tmp.size(), max_len);
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    size_t lead = 0;
+    while (lead < out.size() && out[lead] == ' ') ++lead;
+    if (lead) out.erase(0, lead);
+    return out;
+}
+
+ImageOrigin MapImageSource(wr_image_source_t src) {
+    switch (src) {
+        case WR_IMAGE_EPUB: return ImageOrigin::Epub;
+        case WR_IMAGE_OFFLINE: return ImageOrigin::Offline;
+        case WR_IMAGE_CACHE:
+        case WR_IMAGE_EMBEDDED:
+        case WR_IMAGE_TAR:
+        case WR_IMAGE_REMOTE: return ImageOrigin::Cache;
+        default: return ImageOrigin::None;
+    }
 }
 
 struct Sink {
@@ -54,6 +136,209 @@ struct Sink {
     }
 };
 
+struct RichCollector {
+    const std::atomic<bool>& stop;
+    std::string raw;
+    ChapterText chapter;
+    bool in_heading = false;
+    uint8_t heading_level = 1;
+    uint32_t heading_start = 0;
+    size_t resolved_images = 0;
+    bool full = false;
+    bool saw_elements = false;
+
+    void EnsureBreak() {
+        if (!chapter.text.empty() && chapter.text.back() != '\n' && chapter.text.size() < kMaxTextBytes) {
+            chapter.text.push_back('\n');
+        }
+    }
+
+    static bool OnText(const uint8_t* bytes, size_t n, void* ctx) noexcept {
+        auto& self = *static_cast<RichCollector*>(ctx);
+        if (self.stop.load()) return false;
+        if (!n) return true;
+        if (n <= kMaxTextBytes - self.raw.size()) {
+            try {
+                self.raw.append(reinterpret_cast<const char*>(bytes), n);
+                return true;
+            } catch (const std::bad_alloc&) {}
+        }
+        self.full = true;
+        return false;
+    }
+
+    static bool OnElement(const wr_element_t* e, void* ctx) noexcept {
+        auto& self = *static_cast<RichCollector*>(ctx);
+        if (self.stop.load()) return false;
+        if (!e) return true;
+        self.saw_elements = true;
+        try {
+            switch (e->type) {
+                case WR_ELEMENT_PARAGRAPH_BEGIN:
+                    self.EnsureBreak();
+                    self.in_heading = false;
+                    break;
+                case WR_ELEMENT_HEADING:
+                    self.EnsureBreak();
+                    self.in_heading = true;
+                    self.heading_level = static_cast<uint8_t>(std::clamp(e->level, 1, 6));
+                    self.heading_start = static_cast<uint32_t>(self.chapter.text.size());
+                    break;
+                case WR_ELEMENT_TEXT:
+                    if (e->offset + e->length <= self.raw.size()) {
+                        AppendNormalizedInline(self.chapter.text, self.raw, e->offset, e->length, kMaxTextBytes);
+                    }
+                    break;
+                case WR_ELEMENT_LINE_BREAK:
+                    self.EnsureBreak();
+                    break;
+                case WR_ELEMENT_PARAGRAPH_END:
+                    if (self.in_heading && self.chapter.text.size() > self.heading_start) {
+                        while (self.chapter.text.size() > self.heading_start &&
+                               (self.chapter.text.back() == ' ' || self.chapter.text.back() == '\n')) {
+                            self.chapter.text.pop_back();
+                        }
+                        if (self.chapter.text.size() > self.heading_start) {
+                            self.chapter.headings.push_back(
+                                {self.heading_start,
+                                 static_cast<uint32_t>(self.chapter.text.size() - self.heading_start),
+                                 self.heading_level});
+                        }
+                    }
+                    self.in_heading = false;
+                    self.EnsureBreak();
+                    break;
+                case WR_ELEMENT_FOOTNOTE:
+                    if (self.chapter.footnotes.size() < kMaxFootnotes) {
+                        std::string note = CleanSnippet(e->note, 1024);
+                        if (!note.empty()) {
+                            const uint32_t off = static_cast<uint32_t>(self.chapter.text.size());
+                            const std::string tag = "[注" + std::to_string(self.chapter.footnotes.size() + 1) + "]";
+                            if (self.chapter.text.size() + tag.size() <= kMaxTextBytes) {
+                                self.chapter.text.append(tag);
+                                self.chapter.footnotes.push_back({off, std::move(note)});
+                            }
+                        }
+                    }
+                    break;
+                case WR_ELEMENT_IMAGE:
+                case WR_ELEMENT_INLINE_IMAGE:
+                    if (self.chapter.images.size() < kMaxChapterImages) {
+                        const bool is_inline = (e->type == WR_ELEMENT_INLINE_IMAGE);
+                        if (!is_inline) self.EnsureBreak();
+                        ChapterImage img;
+                        img.text_offset = static_cast<uint32_t>(self.chapter.text.size());
+                        img.alt = CleanSnippet(e->alt, 192);
+                        img.is_inline = is_inline;
+                        self.chapter.images.push_back(std::move(img));
+                    }
+                    break;
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            self.full = true;
+            return false;
+        }
+    }
+
+    static bool OnImage(const wr_image_ref_t* ref, void* ctx) noexcept {
+        auto& self = *static_cast<RichCollector*>(ctx);
+        if (self.stop.load()) return false;
+        if (!ref) return true;
+        try {
+            if (self.resolved_images < self.chapter.images.size()) {
+                auto& img = self.chapter.images[self.resolved_images++];
+                img.key = ref->key;
+                img.origin = MapImageSource(ref->source);
+                if (img.alt.empty() && ref->alt) img.alt = CleanSnippet(ref->alt, 192);
+            } else if (self.chapter.images.size() < kMaxChapterImages) {
+                ChapterImage img;
+                img.text_offset = static_cast<uint32_t>(std::min<size_t>(ref->text_offset, self.chapter.text.size()));
+                img.key = ref->key;
+                img.origin = MapImageSource(ref->source);
+                if (ref->alt) img.alt = CleanSnippet(ref->alt, 192);
+                self.chapter.images.push_back(std::move(img));
+                ++self.resolved_images;
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            self.full = true;
+            return false;
+        }
+    }
+
+    wr_err_t Finalize(wr_err_t rc, ChapterText& out) {
+        if (stop.load()) return WR_ERR_ABORTED;
+        if (full) return WR_ERR_NOMEM;
+        if (rc != WR_OK) return rc;
+        if (!saw_elements && !raw.empty()) {
+            chapter.text.swap(raw);
+            NormalizeText(chapter.text);
+        } else {
+            while (!chapter.text.empty() && chapter.text.back() == '\n') chapter.text.pop_back();
+            for (auto& img : chapter.images) {
+                if (img.text_offset > chapter.text.size()) {
+                    img.text_offset = static_cast<uint32_t>(chapter.text.size());
+                }
+            }
+        }
+        if (!ValidUtf8AllowEmpty(chapter.text)) return WR_ERR_ARCHIVE;
+        if (chapter.text.empty() && chapter.images.empty()) return WR_ERR_ARCHIVE;
+        if (chapter.images.empty() && !Valid(chapter.text)) return WR_ERR_ARCHIVE;
+        chapter.rich = true;
+        out = std::move(chapter);
+        return WR_OK;
+    }
+};
+
+bool IsHeadingAt(const ChapterText& chapter, uint32_t pos) {
+    for (const auto& h : chapter.headings) {
+        if (pos >= h.offset && pos < h.offset + h.length) return true;
+        if (h.offset > pos) break;
+    }
+    return false;
+}
+
+void ComputeImageBox(const ChapterImage& img, int max_w, int max_h, int line_h, int& out_w, int& out_h) {
+    if (img.is_inline) {
+        const int cap_w = std::min(max_w, std::max(line_h * 3, 96));
+        const int cap_h = std::min(max_h, std::max(line_h * 2, 72));
+        if (img.width > 0 && img.height > 0) {
+            int w = img.width, h = img.height;
+            if (w > cap_w) { h = std::max(1, h * cap_w / w); w = cap_w; }
+            if (h > cap_h) { w = std::max(1, w * cap_h / h); h = cap_h; }
+            out_w = std::max(16, w);
+            out_h = std::max(16, h);
+        } else {
+            out_w = std::min(max_w, line_h * 2);
+            out_h = line_h + 4;
+        }
+        return;
+    }
+    if (img.width > 0 && img.height > 0) {
+        // Keep crisp proportions without blowing up tiny diagrams.
+        const int max_scale_w = img.width < 160 ? std::min(max_w, img.width * 2) : max_w;
+        int w = img.width;
+        int h = img.height;
+        if (w > max_scale_w) {
+            h = std::max(1, int(int64_t(h) * max_scale_w / w));
+            w = max_scale_w;
+        }
+        if (h > max_h) {
+            w = std::max(1, int(int64_t(w) * max_h / h));
+            h = max_h;
+        }
+        out_w = std::clamp(w, 24, max_w);
+        out_h = std::clamp(h, 24, max_h);
+    } else if (!img.key.empty()) {
+        out_w = std::min(max_w, 320);
+        out_h = std::min(max_h, 200);
+    } else {
+        out_w = max_w;
+        out_h = std::min(max_h, line_h + 16);
+    }
+}
+
 // Both the ESP32-S31 and host fixtures are little endian. No struct padding on disk.
 uint32_t Checksum(const void* data, size_t n) {
     return crc32(0, static_cast<const Bytef*>(data), n);
@@ -61,15 +346,47 @@ uint32_t Checksum(const void* data, size_t n) {
 bool End(FILE* f) { return std::fgetc(f) == EOF && !std::ferror(f); }
 }  // namespace
 
+bool ParseImageDimensions(const uint8_t* data, size_t len, int& width, int& height) {
+    return wr_image_probe_size(data, len, &width, &height);
+}
+
+void NormalizeText(std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        const size_t start = i;
+        const uint32_t cp = Next(text, i);
+        if (!cp || IsZeroWidthFormat(cp)) continue;
+        if (cp == '\r' || cp == '\n' || cp == 0x2028u || cp == 0x2029u) {
+            if (!out.empty() && out.back() != '\n') out.push_back('\n');
+            continue;
+        }
+        if (cp == 0x2003u) {
+            out.append("\xe3\x80\x80", 3);
+            continue;
+        }
+        if (cp == '\t' || cp == 0x00a0u || cp == 0x202fu || cp == 0x205fu ||
+            (cp >= 0x2000u && cp <= 0x200au)) {
+            out.push_back(' ');
+            continue;
+        }
+        if (cp == 0x2011u) {
+            out.push_back('-');
+            continue;
+        }
+        out.append(text, start, i - start);
+    }
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    text.swap(out);
+}
+
 wr_err_t FetchText(wr_client_t* client, const std::atomic<bool>& stop, const Book& book, int uid,
                    ChapterText& out) {
     if (stop.load()) return WR_ERR_ABORTED;
     wr_book_t input{};
     if (book.id.empty() || book.id.size() >= sizeof(input.book_id) || uid < 0 ||
         book.format == WR_FORMAT_PDF) return WR_ERR_INVALID_ARG;
-    std::memcpy(input.book_id, book.id.data(), book.id.size());
-    input.version = book.version;
-    input.format = book.format;
+    FillWrBook(book, input);
     wr_download_opts_t opts{};
     opts.strip_html_to_text = true;
     Sink sink{stop, {}};
@@ -79,24 +396,58 @@ wr_err_t FetchText(wr_client_t* client, const std::atomic<bool>& stop, const Boo
     if (rc != WR_OK) return rc;
     auto& text = sink.data;
     if (!Valid(text)) return WR_ERR_ARCHIVE;
-    // CRLF and repeated HTML paragraph separators each consume just one break.
-    size_t used = 0;
-    for (size_t i = text.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0; i < text.size(); ++i) {
-        char c = text[i];
-        if (c == '\r') c = '\n';
-        if (c == '\n' && (!used || text[used - 1] == '\n')) continue;
-        text[used++] = c == '\t' ? ' ' : c;
-    }
-    while (used && text[used - 1] == '\n') --used;
-    text.resize(used);
+    NormalizeText(text);
+    if (!Valid(text)) return WR_ERR_ARCHIVE;
+    out = {};
     out.text.swap(text);
     return WR_OK;
+}
+
+wr_err_t ReadLocalEpubChapter(wr_client_t* client, const std::atomic<bool>& stop, const Book& book, int uid,
+                              ChapterText& out) {
+    if (stop.load()) return WR_ERR_ABORTED;
+    if (book.id.empty() || uid < 0 || book.format == WR_FORMAT_PDF) return WR_ERR_INVALID_ARG;
+    wr_book_t input{};
+    FillWrBook(book, input);
+    RichCollector collector{stop, {}, {}, false, 1, 0, 0, false, false};
+    wr_reader_t reader{nullptr, RichCollector::OnText, RichCollector::OnImage, &collector};
+    const auto rc = wr_epub_read_chapter(client, &input, uid, &reader, RichCollector::OnElement);
+    return collector.Finalize(rc, out);
+}
+
+wr_err_t ReadOfflineChapter(wr_client_t* client, const std::atomic<bool>& stop, const Book& book, int uid,
+                            ChapterText& out) {
+    if (stop.load()) return WR_ERR_ABORTED;
+    if (book.id.empty() || uid < 0 || book.format == WR_FORMAT_PDF) return WR_ERR_INVALID_ARG;
+    wr_book_t input{};
+    FillWrBook(book, input);
+    RichCollector collector{stop, {}, {}, false, 1, 0, 0, false, false};
+    wr_reader_t reader{nullptr, RichCollector::OnText, RichCollector::OnImage, &collector};
+    const auto rc = wr_offline_read_chapter(client, &input, uid, &reader, RichCollector::OnElement);
+    return collector.Finalize(rc, out);
+}
+
+wr_err_t FetchRichChapter(wr_client_t* client, const std::atomic<bool>& stop, const Book& book,
+                          const Chapter& ch, ChapterText& out) {
+    if (stop.load()) return WR_ERR_ABORTED;
+    if (book.id.empty() || ch.uid < 0 || book.format == WR_FORMAT_PDF) return WR_ERR_INVALID_ARG;
+    if (book.format == WR_FORMAT_TXT) return FetchText(client, stop, book, ch.uid, out);
+    wr_book_t wr_book{};
+    wr_chapter_t wr_ch{};
+    FillWrBook(book, wr_book);
+    FillWrChapter(ch, wr_ch);
+    wr_download_opts_t opts{};
+    opts.strip_html_to_text = true;
+    RichCollector collector{stop, {}, {}, false, 1, 0, 0, false, false};
+    wr_reader_t reader{nullptr, RichCollector::OnText, RichCollector::OnImage, &collector};
+    const auto rc = wr_book_read_elements(client, &wr_book, &wr_ch, &opts, &reader, RichCollector::OnElement);
+    return collector.Finalize(rc, out);
 }
 
 bool WriteSnapshot(FILE* f, const ChapterText& chapter) {
     const auto& s = chapter.text;
     if (!Valid(s)) return false;
-    const uint32_t header[] = {0x31545257, uint32_t(s.size()), Checksum(s.data(), s.size())}; // WRT1
+    const uint32_t header[] = {0x31545257, uint32_t(s.size()), Checksum(s.data(), s.size())};  // WRT1
     return std::fwrite(header, sizeof(header), 1, f) == 1 && std::fwrite(s.data(), 1, s.size(), f) == s.size();
 }
 
@@ -107,13 +458,14 @@ bool ReadSnapshot(FILE* f, ChapterText& chapter) {
     std::string s(header[1], '\0');
     if (std::fread(s.data(), 1, s.size(), f) != s.size() || !End(f) ||
         Checksum(s.data(), s.size()) != header[2] || !Valid(s)) return false;
+    chapter = {};
     chapter.text.swap(s);
     return true;
 }
 
 bool WriteSnapshot(FILE* f, const Position& pos) {
     if (pos.uid < 0 || pos.offset >= kMaxTextBytes) return false;
-    uint32_t data[4] = {0x31505257, uint32_t(pos.uid), pos.offset, 0}; // WRP1
+    uint32_t data[4] = {0x31505257, uint32_t(pos.uid), pos.offset, 0};  // WRP1
     data[3] = Checksum(data, 12);
     return std::fwrite(data, sizeof(data), 1, f) == 1;
 }
@@ -126,41 +478,180 @@ bool ReadSnapshot(FILE* f, Position& pos) {
     return true;
 }
 
-Pagination Paginate(const std::string& text, int width, size_t rows, Measure measure, const void* font) {
-    Pagination result{{}, std::max<size_t>(1, rows)};
+Pagination Paginate(const ChapterText& chapter, const LayoutConfig& config, Measure measure, const void* font) {
+    Pagination result;
+    const auto& text = chapter.text;
+    if ((text.empty() && chapter.images.empty()) || config.width <= 0 || config.line_height <= 0 || !measure) {
+        return result;
+    }
+    const int line_h = std::max(1, config.line_height);
+    const int line_gap = std::max(0, config.line_gap);
+    const int para_gap = std::max(0, config.para_gap);
+    const int page_h = std::max(line_h, config.height);
+    const int indent_px = (config.indent_px > 0 && config.indent_px < config.width / 2) ? config.indent_px : 0;
+    const int max_img_h = config.max_image_height > 0
+                              ? std::min(page_h, config.max_image_height)
+                              : std::max(line_h * 3, (page_h * 55) / 100);
+
+    size_t img_idx = 0;
+    int y = 0;
+
+    auto emit_images_up_to = [&](size_t offset) {
+        while (img_idx < chapter.images.size() && chapter.images[img_idx].text_offset <= offset) {
+            const auto& img = chapter.images[img_idx];
+            if (config.show_images && (!img.is_inline || !img.key.empty())) {
+                int dw = 0, dh = 0;
+                ComputeImageBox(img, config.width, max_img_h, line_h, dw, dh);
+                if (result.pages.empty()) {
+                    result.pages.push_back(0);
+                    y = 0;
+                }
+                const bool first_on_page = result.lines.size() == result.pages.back();
+                const int img_gap = std::max(line_gap, para_gap / 2);
+                int img_y = y + (first_on_page ? 0 : img_gap);
+                if (!first_on_page && img_y + dh > page_h) {
+                    result.pages.push_back(static_cast<uint32_t>(result.lines.size()));
+                    img_y = 0;
+                }
+                LayoutLine item{};
+                item.offset = static_cast<uint32_t>(img.text_offset);
+                item.length = 0;
+                item.x = static_cast<int16_t>(std::max(0, (config.width - dw) / 2));
+                item.y = static_cast<int16_t>(img_y);
+                item.image_index = static_cast<int16_t>(img_idx);
+                item.draw_w = static_cast<int16_t>(dw);
+                item.draw_h = static_cast<int16_t>(dh);
+                result.lines.push_back(item);
+                y = img_y + dh + img_gap;
+            }
+            ++img_idx;
+        }
+    };
+
+    bool at_para_start = true;
     for (size_t pos = 0; pos < text.size();) {
+        emit_images_up_to(pos);
         const size_t start = pos;
-        result.lines.push_back(start);
+        const bool is_heading = IsHeadingAt(chapter, static_cast<uint32_t>(start));
+        const int line_x =
+            (!is_heading && at_para_start && indent_px > 0 && !HasLeadingIndent(text, pos)) ? indent_px : 0;
+        const int avail_w = std::max(1, config.width - line_x);
         VerticalBreakState breaks;
         int used = 0;
+        size_t line_end = start;
+        bool wrapped = false;
+        bool next_para = true;
         while (pos < text.size()) {
             const size_t before = pos;
             const uint32_t cp = Next(text, pos);
-            if (cp == '\n') break;
+            if (!cp) break;
+            if (cp == '\n') {
+                line_end = before;
+                next_para = true;
+                break;
+            }
             breaks.Observe(cp, before, before - start, true);
-            const int advance = std::max(1, measure(cp, font));
-            if (used + advance > width && before > start) {
+            const int advance = std::max(1, measure(cp, font) + config.letter_gap);
+            if (used + advance > avail_w && before > start) {
                 pos = breaks.valid ? breaks.offset : before;
+                line_end = pos;
+                wrapped = true;
+                next_para = false;
                 break;
             }
             used += advance;
+            line_end = pos;
         }
+        if (wrapped && pos < text.size() && text[pos] == '\n') {
+            ++pos;
+            wrapped = false;
+            next_para = true;
+        }
+        if (result.pages.empty()) {
+            result.pages.push_back(0);
+            y = 0;
+        }
+        const bool first_on_page = result.lines.size() == result.pages.back();
+        const int gap_before = at_para_start && !first_on_page ? para_gap : 0;
+        int line_y = y + gap_before;
+        if (!first_on_page && line_y + line_h > page_h) {
+            result.pages.push_back(static_cast<uint32_t>(result.lines.size()));
+            line_y = 0;
+        }
+        LayoutLine line{};
+        line.offset = static_cast<uint32_t>(start);
+        line.length = static_cast<uint32_t>(line_end - start);
+        line.x = static_cast<int16_t>(line_x);
+        line.y = static_cast<int16_t>(line_y);
+        line.para_start = at_para_start;
+        line.wrapped = wrapped && !is_heading;
+        line.image_index = -1;
+        line.heading = is_heading;
+        result.lines.push_back(line);
+        y = line_y + line_h + line_gap + (is_heading && next_para ? para_gap / 2 : 0);
+        at_para_start = next_para;
     }
+    emit_images_up_to(text.size());
     return result;
 }
 
+Pagination Paginate(const std::string& text, const LayoutConfig& config, Measure measure, const void* font) {
+    ChapterText plain;
+    plain.text = text;
+    return Paginate(plain, config, measure, font);
+}
+
+Pagination Paginate(const std::string& text, int width, size_t rows, Measure measure, const void* font) {
+    LayoutConfig cfg;
+    cfg.width = width;
+    cfg.height = static_cast<int>(std::max<size_t>(1, rows));
+    cfg.line_height = 1;
+    cfg.line_gap = 0;
+    cfg.para_gap = 0;
+    cfg.indent_px = 0;
+    cfg.letter_gap = 0;
+    return Paginate(text, cfg, measure, font);
+}
+
 size_t Pagination::PageAt(uint32_t offset) const {
-    if (lines.empty()) return 0;
-    return (std::upper_bound(lines.begin(), lines.end(), offset) - lines.begin() - 1) / rows;
+    if (pages.empty()) return 0;
+    auto it = std::upper_bound(pages.begin(), pages.end(), offset, [&](uint32_t off, uint32_t idx) {
+        return off < lines[idx].offset;
+    });
+    return it == pages.begin() ? 0 : static_cast<size_t>((it - pages.begin()) - 1);
 }
 
 std::string Pagination::Page(const std::string& text, size_t page) const {
     std::string out;
-    for (size_t i = page * rows; i < std::min(lines.size(), (page + 1) * rows); ++i) {
-        size_t end = i + 1 < lines.size() ? lines[i + 1] : text.size();
-        if (end > lines[i] && text[end - 1] == '\n') --end;
-        if (i != page * rows) out.push_back('\n');
-        out.append(text, lines[i], end - lines[i]);
+    const size_t begin = PageBegin(page);
+    const size_t end = PageEnd(page);
+    for (size_t i = begin; i < end; ++i) {
+        if (lines[i].image_index >= 0) continue;
+        if (!out.empty()) out.push_back('\n');
+        out.append(text, lines[i].offset, lines[i].length);
+    }
+    return out;
+}
+
+std::vector<size_t> Pagination::PageFootnotes(const ChapterText& chapter, size_t page) const {
+    std::vector<size_t> out;
+    if (chapter.footnotes.empty() || page >= pages.size()) return out;
+    const size_t begin = PageBegin(page);
+    const size_t end = PageEnd(page);
+    if (begin >= end) return out;
+    const uint32_t range_begin = lines[begin].offset;
+    uint32_t range_end = range_begin;
+    for (size_t i = begin; i < end; ++i) {
+        range_end = std::max<uint32_t>(range_end, lines[i].offset + lines[i].length);
+    }
+    const uint32_t next_page_start =
+        page + 1 < pages.size() ? lines[pages[page + 1]].offset : static_cast<uint32_t>(chapter.text.size());
+    const uint32_t limit = std::max(range_end, next_page_start);
+    for (size_t i = 0; i < chapter.footnotes.size(); ++i) {
+        const uint32_t off = chapter.footnotes[i].text_offset;
+        const bool in_range = (page + 1 < pages.size()) ? (off >= range_begin && off < limit)
+                                                        : (off >= range_begin && off <= limit);
+        if (in_range) out.push_back(i);
     }
     return out;
 }

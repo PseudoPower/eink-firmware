@@ -56,7 +56,7 @@ bool AddBook(const wr_book_t* item, void* ctx) {
 
 bool AddChapter(const wr_chapter_t* item, void* ctx) {
     return static_cast<Collector<Catalog>*>(ctx)->Append([&] {
-        return Chapter{item->title, item->chapter_uid, item->chapter_idx, item->level, item->paid};
+        return Chapter{item->title, item->tar, item->chapter_uid, item->chapter_idx, item->level, item->paid};
     });
 }
 
@@ -159,6 +159,28 @@ bool Load(FILE* file, Rows& out, const char* kind, int limit) {
     return true;
 }
 }  // namespace
+
+void FillWrBook(const Book& book, wr_book_t& out) {
+    out = {};
+    std::snprintf(out.book_id, sizeof(out.book_id), "%s", book.id.c_str());
+    std::snprintf(out.title, sizeof(out.title), "%s", book.title.c_str());
+    std::snprintf(out.author, sizeof(out.author), "%s", book.author.c_str());
+    std::snprintf(out.cover, sizeof(out.cover), "%s", book.cover_url.c_str());
+    out.version = book.version;
+    out.chapter_size = book.chapters;
+    out.progress_percent = book.progress;
+    out.format = book.format == WR_FORMAT_UNKNOWN ? WR_FORMAT_EPUB : book.format;
+}
+
+void FillWrChapter(const Chapter& ch, wr_chapter_t& out) {
+    out = {};
+    out.chapter_uid = ch.uid;
+    out.chapter_idx = ch.index;
+    out.level = ch.level;
+    out.paid = ch.paid;
+    std::snprintf(out.title, sizeof(out.title), "%s", ch.title.c_str());
+    std::snprintf(out.tar, sizeof(out.tar), "%s", ch.tar.c_str());
+}
 
 wr_err_t FetchShelf(wr_client_t* client, const std::atomic<bool>& stop, Shelf& out) {
     if (stop.load()) return WR_ERR_ABORTED;
