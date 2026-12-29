@@ -195,8 +195,52 @@ struct TurnPerf {
     uint32_t seq_target = 0;
 } perf;
 
+struct OpenPerf {
+    bool active = false;
+    bool draw_done = false;
+    bool flushed = false;
+    bool in_render = false;
+    bool fast_open = false;
+    bool from_catalog = false;
+    bool cf_i1 = true;
+    bool src_i1 = false;
+    bool dark = false;
+    unsigned stripes = 0;
+    std::string book_id;
+    int uid = -1;
+    size_t page = 0;
+    size_t pages = 0;
+    std::string src;
+    const char* cache_source = "miss";
+    int64_t t_tap_us = 0;
+    int64_t t_svc_start_us = 0;
+    int64_t t_svc_pub_us = 0;
+    int64_t t_ui_recv_us = 0;
+    int64_t svc_init_us = 0;
+    int64_t svc_mark_us = 0;
+    int64_t svc_toc_us = 0;
+    int64_t svc_read_us = 0;
+    int64_t svc_img_us = 0;
+    int64_t font_us = 0;
+    int64_t adv_us = 0;
+    int64_t layout_us = 0;
+    int64_t t_draw_start_us = 0;
+    int64_t t_draw_end_us = 0;
+    int64_t t_render_start_us = 0;
+    int64_t t_phase_us = 0;
+    int64_t lvgl_us = 0;
+    int64_t flush_us = 0;
+    int64_t t_flush_us = 0;
+    int64_t prewarm_us = 0;
+    int64_t raster_us = 0;
+    uint32_t seq_before = 0;
+    uint32_t seq_target = 0;
+} open_perf;
+
 ScreenPaintCoalesce s_weread_paint;
 ScreenUiCompletion s_prerender_wake;
+ScreenUiCompletion s_service_wake;
+std::atomic<bool> s_service_wake_queued{false};
 
 enum class Entry { Resume, First, Last, Cloud };
 
@@ -210,6 +254,8 @@ struct FontChoice {
 struct View {
     Action action = Action::Open;
     bool busy = false, dirty = true, confirm = false, in_catalog = false;
+    bool catalog_scanned = false;
+    uint32_t splash_defer_until_ms = 0;
     bool standby_paused = false, menu_open = false, font_picker = false;
     bool footnote_open = false, download_open = false, catalog_online = false;
     bool settings_open = false, settings_layout_dirty = false;
@@ -291,6 +337,7 @@ struct View {
 } view;
 
 void Draw();
+void Update();
 void Turn(int step);
 void ShowChapter(const Publication& result);
 bool RelayoutChapter(Entry entry, bool remember, bool mark_dirty = false);
@@ -321,6 +368,30 @@ void RequestDraw() {
         s_weread_paint.paint = PaintCoalesced;
         ScreenPaintCoalesceRequest(&s_weread_paint);
     }
+}
+
+void NotifyServiceReady() {
+    if (!s_service_wake_queued.exchange(true, std::memory_order_acq_rel)) {
+        s_service_wake.apply = [](ScreenUiCompletion*) {
+            s_service_wake_queued.store(false, std::memory_order_release);
+            if (body && lv_obj_is_valid(body) && !view.standby_paused) Update();
+        };
+        ScreenCompleteWork(&s_service_wake, false);
+    }
+}
+
+void RecordOpenPerfFromResult(const Publication& result) {
+    if (!result || !open_perf.active || open_perf.draw_done) return;
+    open_perf.t_ui_recv_us = esp_timer_get_time();
+    open_perf.t_svc_start_us = result->t_worker_start_us;
+    open_perf.t_svc_pub_us = result->t_publish_us;
+    open_perf.svc_init_us = result->svc_init_us;
+    open_perf.svc_mark_us = result->svc_mark_us;
+    open_perf.svc_toc_us = result->svc_toc_us;
+    open_perf.svc_read_us = result->svc_read_us;
+    open_perf.svc_img_us = result->svc_img_us;
+    open_perf.fast_open = result->fast_opened;
+    if (!result->perf_src.empty()) open_perf.src = result->perf_src;
 }
 
 void ClearReaderWidgets() {
@@ -713,7 +784,15 @@ void Begin(Action action) {
         view.download_done = view.download_total = 0;
     }
     if (action == Action::Library) req.shelf = view.shelf;
-    if (action == Action::Catalog) req.local_only = view.library_open;
+    if (action == Action::Catalog) {
+        req.local_only = view.library_open;
+        req.fast_open = view.resume_latest && !view.library_open;
+        req.reader_flags = view.reader_flags;
+        BookReaderPrefsEnsureLoaded();
+        req.show_images = BookReaderPrefsInlineImages() != 0;
+        if (open_perf.active && !open_perf.draw_done) req.t_submit_us = open_perf.t_tap_us;
+    }
+    const bool defer_splash = (action == Action::Catalog && req.fast_open);
     if (action == Action::Covers) {
         if (!view.shelf || view.shelf->empty() || view.in_catalog || view.library_open || view.busy || view.chapter) return;
         req.shelf = view.shelf;
@@ -730,13 +809,22 @@ void Begin(Action action) {
                        action == Action::CacheChapters ? "准备批量缓存" :
                        action == Action::BuildEpub ? "准备生成完整 EPUB" :
                        action == Action::ExportEpub ? "正在导出到本机书库" : "正在读取书架";
-        view.dirty = true;
+        if (defer_splash) {
+            view.splash_defer_until_ms = lv_tick_get() + 300u;
+        } else {
+            view.splash_defer_until_ms = 0;
+            view.dirty = true;
+        }
     }
     view.action = action;
     if (!DownloadAction(action) && action != Action::Covers) view.images.reset();
     const bool started = Start(std::move(req));
     view.busy = started && action != Action::Covers;
-    if (!started && action != Action::Covers) view.message = "任务繁忙，请重试";
+    if (!started && action != Action::Covers) {
+        view.splash_defer_until_ms = 0;
+        view.message = "任务繁忙，请重试";
+        view.dirty = true;
+    }
 }
 
 void MaybeBeginCovers() {
@@ -849,6 +937,17 @@ void ReadChapter(size_t index, Entry entry) {
     req.book = view.shelf->at(view.book);
     req.chapter = view.catalog->at(index);
     req.uid = req.chapter.uid;
+    BookReaderPrefsEnsureLoaded();
+    req.show_images = BookReaderPrefsInlineImages() != 0;
+    if (!view.chapter && !open_perf.active) {
+        open_perf = {};
+        open_perf.active = true;
+        open_perf.from_catalog = true;
+        if (view.shelf && view.book < view.shelf->size()) open_perf.book_id = view.shelf->at(view.book).id;
+        open_perf.uid = req.chapter.uid;
+        open_perf.t_tap_us = esp_timer_get_time();
+    }
+    if (open_perf.active && !open_perf.draw_done) req.t_submit_us = open_perf.t_tap_us;
     view.target = index;
     view.cloud_open = false;
     view.entry = entry;
@@ -870,12 +969,19 @@ void ReadChapter(size_t index, Entry entry) {
             return;
         }
     }
+    const bool likely_local = !view.chapter && (view.epub_ready ||
+        std::binary_search(view.stored_uids.begin(), view.stored_uids.end(), req.chapter.uid));
     view.next.reset();
     view.preload_pending = false;
     view.action = Action::Read;
     view.busy = Start(std::move(req));
     view.message = view.busy ? "正在读取正文" : "任务繁忙，请重试";
-    view.dirty = true;
+    if (view.busy && likely_local) {
+        view.splash_defer_until_ms = lv_tick_get() + 300u;
+    } else {
+        view.splash_defer_until_ms = 0;
+        view.dirty = true;
+    }
 }
 
 void MaybePreload() {
@@ -888,7 +994,9 @@ void MaybePreload() {
     req.account = view.account;
     req.book = view.shelf->at(view.book);
     req.chapter = view.catalog->at(view.current + 1);
-    const bool cached = view.epub_ready ||
+    BookReaderPrefsEnsureLoaded();
+    req.show_images = BookReaderPrefsInlineImages() != 0;
+    const bool cached = view.epub_ready || !view.catalog_scanned ||
         std::binary_search(view.stored_uids.begin(), view.stored_uids.end(), req.chapter.uid);
     if (!cached && (req.chapter.paid || !view.catalog_online)) return;
     if (Start(std::move(req))) view.action = Action::Prefetch;
@@ -1147,9 +1255,15 @@ void PreRenderWorker(void* arg) {
                     Pagination next_layout;
                     bool ok = false;
                     try {
-                        next_layout = Paginate(*job->next_pub->chapter, job->layout_cfg, MeasureGlyph,
-                                               job->sig.layout_font);
-                        ok = next_layout.Pages() > 0;
+                        if (job->uses_book_font) {
+                            PrewarmBookFontAdvances(job->next_pub->chapter->text.data(),
+                                                    job->next_pub->chapter->text.size(), &prerender.cancel);
+                        }
+                        if (!prerender.cancel.load(std::memory_order_acquire)) {
+                            next_layout = Paginate(*job->next_pub->chapter, job->layout_cfg, MeasureGlyph,
+                                                   job->sig.layout_font);
+                            ok = next_layout.Pages() > 0;
+                        }
                     } catch (const std::bad_alloc&) {
                         ok = false;
                     }
@@ -1364,36 +1478,77 @@ const char* EpdModeName(int mode) {
 }
 
 void FlushPerfLog() {
-    if (!perf.active || !perf.flushed) return;
     const auto st = EpdGetStats();
-    if (static_cast<int32_t>(st.completed - perf.seq_target) < 0) return;
-    const int64_t wait_ms = std::max<int64_t>(0, (perf.t_draw_start_us - perf.t_turn_us) / 1000);
-    const int64_t draw_ms = std::max<int64_t>(0, (perf.t_draw_end_us - perf.t_draw_start_us) / 1000);
-    const int64_t pre_ms = perf.t_render_start_us > perf.t_draw_end_us
-                               ? (perf.t_render_start_us - perf.t_draw_end_us) / 1000
-                               : 0;
-    const int64_t lvgl_ms = std::max<int64_t>(0, perf.lvgl_us / 1000);
-    const int64_t flush_ms = std::max<int64_t>(0, perf.flush_us / 1000);
-    const int64_t sw_ms = std::max<int64_t>(0, (perf.t_flush_us - perf.t_turn_us) / 1000);
-    const int64_t wall_ms = st.last_done_us > perf.t_turn_us
-                                ? (st.last_done_us - perf.t_turn_us) / 1000
-                                : (sw_ms + static_cast<int64_t>(st.last_prep_ms) + static_cast<int64_t>(st.last_ms));
-    ESP_LOGI(kPerfTag,
-             "turn dir=%+d page=%u/%u cache=%s cf=%s src=%s dark=%d st=%u wait=%lldms draw=%lldms pre=%lldms lvgl=%lldms flush=%lldms prep=%ums epd=%ums(%s) sw=%lldms wall=%lldms prewarm=%lldms raster=%lldms coal=%u",
-             perf.dir, unsigned(perf.page + 1), unsigned(perf.pages), perf.source,
-             perf.cf_i1 ? "I1" : "L8", perf.src_i1 ? "I1" : "L8", perf.dark ? 1 : 0, perf.stripes,
-             static_cast<long long>(wait_ms), static_cast<long long>(draw_ms),
-             static_cast<long long>(pre_ms), static_cast<long long>(lvgl_ms),
-             static_cast<long long>(flush_ms), unsigned(st.last_prep_ms),
-             unsigned(st.last_ms), EpdModeName(st.mode),
-             static_cast<long long>(sw_ms), static_cast<long long>(wall_ms),
-             static_cast<long long>(perf.prewarm_us / 1000),
-             static_cast<long long>(perf.raster_us / 1000), perf.coalesced);
-    perf.active = false;
-    perf.draw_done = false;
-    perf.flushed = false;
-    perf.in_render = false;
-    perf.coalesced = 0;
+    if (perf.active && perf.flushed && static_cast<int32_t>(st.completed - perf.seq_target) >= 0) {
+        const int64_t wait_ms = std::max<int64_t>(0, (perf.t_draw_start_us - perf.t_turn_us) / 1000);
+        const int64_t draw_ms = std::max<int64_t>(0, (perf.t_draw_end_us - perf.t_draw_start_us) / 1000);
+        const int64_t pre_ms = perf.t_render_start_us > perf.t_draw_end_us
+                                   ? (perf.t_render_start_us - perf.t_draw_end_us) / 1000
+                                   : 0;
+        const int64_t lvgl_ms = std::max<int64_t>(0, perf.lvgl_us / 1000);
+        const int64_t flush_ms = std::max<int64_t>(0, perf.flush_us / 1000);
+        const int64_t sw_ms = std::max<int64_t>(0, (perf.t_flush_us - perf.t_turn_us) / 1000);
+        const int64_t wall_ms = st.last_done_us > perf.t_turn_us
+                                    ? (st.last_done_us - perf.t_turn_us) / 1000
+                                    : (sw_ms + static_cast<int64_t>(st.last_prep_ms) + static_cast<int64_t>(st.last_ms));
+        ESP_LOGI(kPerfTag,
+                 "turn dir=%+d page=%u/%u cache=%s cf=%s src=%s dark=%d st=%u wait=%lldms draw=%lldms pre=%lldms lvgl=%lldms flush=%lldms prep=%ums epd=%ums(%s) sw=%lldms wall=%lldms prewarm=%lldms raster=%lldms coal=%u",
+                 perf.dir, unsigned(perf.page + 1), unsigned(perf.pages), perf.source,
+                 perf.cf_i1 ? "I1" : "L8", perf.src_i1 ? "I1" : "L8", perf.dark ? 1 : 0, perf.stripes,
+                 static_cast<long long>(wait_ms), static_cast<long long>(draw_ms),
+                 static_cast<long long>(pre_ms), static_cast<long long>(lvgl_ms),
+                 static_cast<long long>(flush_ms), unsigned(st.last_prep_ms),
+                 unsigned(st.last_ms), EpdModeName(st.mode),
+                 static_cast<long long>(sw_ms), static_cast<long long>(wall_ms),
+                 static_cast<long long>(perf.prewarm_us / 1000),
+                 static_cast<long long>(perf.raster_us / 1000), perf.coalesced);
+        perf.active = false;
+        perf.draw_done = false;
+        perf.flushed = false;
+        perf.in_render = false;
+        perf.coalesced = 0;
+    }
+    if (open_perf.active && open_perf.flushed && static_cast<int32_t>(st.completed - open_perf.seq_target) >= 0) {
+        const int64_t queue_ms = open_perf.t_svc_start_us > open_perf.t_tap_us
+                                     ? (open_perf.t_svc_start_us - open_perf.t_tap_us) / 1000
+                                     : 0;
+        const int64_t svc_ms = open_perf.t_svc_pub_us > open_perf.t_svc_start_us
+                                   ? (open_perf.t_svc_pub_us - open_perf.t_svc_start_us) / 1000
+                                   : 0;
+        const int64_t wake_ms = open_perf.t_ui_recv_us > open_perf.t_svc_pub_us
+                                    ? (open_perf.t_ui_recv_us - open_perf.t_svc_pub_us) / 1000
+                                    : 0;
+        const int64_t draw_ms = std::max<int64_t>(0, (open_perf.t_draw_end_us - open_perf.t_draw_start_us) / 1000);
+        const int64_t lvgl_ms = std::max<int64_t>(0, open_perf.lvgl_us / 1000);
+        const int64_t flush_ms = std::max<int64_t>(0, open_perf.flush_us / 1000);
+        const int64_t sw_ms = std::max<int64_t>(0, (open_perf.t_flush_us - open_perf.t_tap_us) / 1000);
+        const int64_t wall_ms = st.last_done_us > open_perf.t_tap_us
+                                    ? (st.last_done_us - open_perf.t_tap_us) / 1000
+                                    : (sw_ms + static_cast<int64_t>(st.last_prep_ms) + static_cast<int64_t>(st.last_ms));
+        ESP_LOGI(kPerfTag,
+                 "open_book book=%s uid=%d page=%u/%u fast=%d from=%s src=%s cf=%s/%s queue=%lldms svc=%lldms(init=%lld,mark=%lld,toc=%lld,read=%lld,img=%lld) wake=%lldms font=%lldms adv=%lldms layout=%lldms draw=%lldms(prewarm=%lld,raster=%lld) lvgl=%lldms flush=%lldms prep=%ums epd=%ums(%s) sw=%lldms wall=%lldms",
+                 open_perf.book_id.c_str(), open_perf.uid, unsigned(open_perf.page + 1), unsigned(open_perf.pages),
+                 open_perf.fast_open ? 1 : 0, open_perf.from_catalog ? "toc" : "shelf",
+                 open_perf.src.empty() ? "?" : open_perf.src.c_str(),
+                 open_perf.cf_i1 ? "I1" : "L8", open_perf.src_i1 ? "I1" : "L8",
+                 static_cast<long long>(queue_ms), static_cast<long long>(svc_ms),
+                 static_cast<long long>(open_perf.svc_init_us / 1000),
+                 static_cast<long long>(open_perf.svc_mark_us / 1000),
+                 static_cast<long long>(open_perf.svc_toc_us / 1000),
+                 static_cast<long long>(open_perf.svc_read_us / 1000),
+                 static_cast<long long>(open_perf.svc_img_us / 1000),
+                 static_cast<long long>(wake_ms),
+                 static_cast<long long>(open_perf.font_us / 1000),
+                 static_cast<long long>(open_perf.adv_us / 1000),
+                 static_cast<long long>(open_perf.layout_us / 1000),
+                 static_cast<long long>(draw_ms),
+                 static_cast<long long>(open_perf.prewarm_us / 1000),
+                 static_cast<long long>(open_perf.raster_us / 1000),
+                 static_cast<long long>(lvgl_ms), static_cast<long long>(flush_ms),
+                 unsigned(st.last_prep_ms), unsigned(st.last_ms), EpdModeName(st.mode),
+                 static_cast<long long>(sw_ms), static_cast<long long>(wall_ms));
+        open_perf = {};
+    }
 }
 
 void OnDisplayPerfEvent(lv_event_t* e) {
@@ -1404,16 +1559,28 @@ void OnDisplayPerfEvent(lv_event_t* e) {
     }
     const int64_t now = esp_timer_get_time();
     if (code == LV_EVENT_RENDER_START) {
+        auto* disp = static_cast<lv_display_t*>(lv_event_get_target(e));
+        const bool is_i1 = (disp && lv_display_get_color_format(disp) == LV_COLOR_FORMAT_I1);
+        const bool is_dark = UiThemeIsDark();
         if (perf.active && perf.draw_done && !perf.flushed) {
-            auto* disp = static_cast<lv_display_t*>(lv_event_get_target(e));
             perf.in_render = true;
             perf.t_render_start_us = now;
             perf.t_phase_us = now;
             perf.lvgl_us = 0;
             perf.flush_us = 0;
             perf.stripes = 0;
-            perf.cf_i1 = (disp && lv_display_get_color_format(disp) == LV_COLOR_FORMAT_I1);
-            perf.dark = UiThemeIsDark();
+            perf.cf_i1 = is_i1;
+            perf.dark = is_dark;
+        }
+        if (open_perf.active && open_perf.draw_done && !open_perf.flushed) {
+            open_perf.in_render = true;
+            open_perf.t_render_start_us = now;
+            open_perf.t_phase_us = now;
+            open_perf.lvgl_us = 0;
+            open_perf.flush_us = 0;
+            open_perf.stripes = 0;
+            open_perf.cf_i1 = is_i1;
+            open_perf.dark = is_dark;
         }
         return;
     }
@@ -1423,12 +1590,21 @@ void OnDisplayPerfEvent(lv_event_t* e) {
             perf.t_phase_us = now;
             ++perf.stripes;
         }
+        if (open_perf.in_render) {
+            open_perf.lvgl_us += (now - open_perf.t_phase_us);
+            open_perf.t_phase_us = now;
+            ++open_perf.stripes;
+        }
         return;
     }
     if (code == LV_EVENT_FLUSH_FINISH) {
         if (perf.in_render) {
             perf.flush_us += (now - perf.t_phase_us);
             perf.t_phase_us = now;
+        }
+        if (open_perf.in_render) {
+            open_perf.flush_us += (now - open_perf.t_phase_us);
+            open_perf.t_phase_us = now;
         }
         return;
     }
@@ -1437,12 +1613,22 @@ void OnDisplayPerfEvent(lv_event_t* e) {
         perf.lvgl_us += (now - perf.t_phase_us);
         perf.in_render = false;
     }
-    if (perf.active && perf.draw_done && !perf.flushed) {
+    if (open_perf.in_render) {
+        open_perf.lvgl_us += (now - open_perf.t_phase_us);
+        open_perf.in_render = false;
+    }
+    if ((perf.active && perf.draw_done && !perf.flushed) ||
+        (open_perf.active && open_perf.draw_done && !open_perf.flushed)) {
         const auto st = EpdGetStats();
-        if (st.submitted > perf.seq_before) {
+        if (perf.active && perf.draw_done && !perf.flushed && st.submitted > perf.seq_before) {
             perf.t_flush_us = now;
             perf.seq_target = st.submitted;
             perf.flushed = true;
+        }
+        if (open_perf.active && open_perf.draw_done && !open_perf.flushed && st.submitted > open_perf.seq_before) {
+            open_perf.t_flush_us = now;
+            open_perf.seq_target = st.submitted;
+            open_perf.flushed = true;
         }
     }
     if (view.chapter && !view.standby_paused && !view.dirty && !view.menu_open && !view.footnote_open &&
@@ -1453,7 +1639,10 @@ void OnDisplayPerfEvent(lv_event_t* e) {
 
 bool RelayoutChapter(Entry entry, bool remember, bool mark_dirty) try {
     if (!view.chapter || !view.catalog || view.current >= view.catalog->size()) return false;
+    PowerCpuWorkHold cpu_work;
+    const int64_t t_f0 = esp_timer_get_time();
     EnsureReaderFont();
+    const int64_t t_f1 = esp_timer_get_time();
     const auto* font = ActiveReaderFont();
     const auto* layout_font = ActiveLayoutFont();
     int ml = 0, mr = 0, mt = 0, mb = 0;
@@ -1461,8 +1650,23 @@ bool RelayoutChapter(Entry entry, bool remember, bool mark_dirty) try {
     const auto sig = BuildRenderSignature(cfg, font, layout_font);
     SyncRenderSignature(sig);
     ClearPreRenderCache(false);
+    int64_t adv_us = 0;
+    if (view.font_mode == 0) {
+        const int64_t t_a0 = esp_timer_get_time();
+        PrewarmBookFontAdvances(view.chapter->text.data(), view.chapter->text.size());
+        adv_us = esp_timer_get_time() - t_a0;
+    }
+    const int64_t t_p0 = esp_timer_get_time();
     auto layout = Paginate(*view.chapter, cfg, MeasureGlyph, layout_font);
+    const int64_t t_p1 = esp_timer_get_time();
+    if (open_perf.active && !open_perf.draw_done) {
+        open_perf.uid = view.catalog->at(view.current).uid;
+        open_perf.font_us = t_f1 - t_f0;
+        open_perf.adv_us = adv_us;
+        open_perf.layout_us = t_p1 - t_p0;
+    }
     if (!layout.Pages()) {
+        open_perf = {};
         view.message = "本章没有文字";
         RequestDraw();
         return false;
@@ -1614,7 +1818,8 @@ void LeaveReaderToCatalog() {
     Cancel();
     MaybeAutoUploadProgress();
     ClearReaderWidgets();
-    DropReaderFont();
+    StopPreRender(true);
+    ClearPreRenderCache(true);
     view.busy = false;
     view.menu_open = false;
     view.font_picker = false;
@@ -1623,6 +1828,8 @@ void LeaveReaderToCatalog() {
     view.settings_subpage = 0;
     view.tap_pick_cell = -1;
     view.resume_latest = false;
+    view.splash_defer_until_ms = 0;
+    open_perf = {};
     view.action = Action::Catalog;
     view.chapter.reset();
     view.chapter_images.reset();
@@ -1630,7 +1837,12 @@ void LeaveReaderToCatalog() {
     view.message = view.sync_conflict ? "云端位置有变，点进度选择" :
                    view.session_progress_dirty && !(view.reader_flags & kNoAutoUpload) ?
                    "本地进度待同步" : view.catalog_status;
-    RequestDraw();
+    if (view.catalog && !view.catalog_scanned) {
+        Begin(Action::Catalog);
+        RequestDraw();
+    } else {
+        RequestDraw();
+    }
 }
 
 void LeaveReaderToShelf() {
@@ -1639,8 +1851,11 @@ void LeaveReaderToShelf() {
     Cancel();
     MaybeAutoUploadProgress();
     ClearReaderWidgets();
-    DropReaderFont();
+    StopPreRender(true);
+    ClearPreRenderCache(true);
     view.busy = false;
+    view.splash_defer_until_ms = 0;
+    open_perf = {};
     view.menu_open = false;
     view.font_picker = false;
     view.footnote_open = false;
@@ -1650,6 +1865,7 @@ void LeaveReaderToShelf() {
     view.download_open = false;
     view.cloud_open = false;
     view.resume_latest = false;
+    view.catalog_scanned = false;
     view.chapter.reset();
     view.chapter_images.reset();
     view.layout = {};
@@ -1700,9 +1916,6 @@ void CloseSettingsPage() {
     if (need_relayout) {
         RelayoutChapter(Entry::Resume, true);
         return;
-    }
-    if (!view.chapter) {
-        DropReaderFont();
     }
     RequestDraw();
 }
@@ -1819,6 +2032,9 @@ void Back(lv_event_t*) {
     } else if (view.in_catalog) {
         Cancel();
         view.download_open = view.resume_latest = false;
+        view.splash_defer_until_ms = 0;
+        view.catalog_scanned = false;
+        open_perf = {};
         view.position = {};
         view.catalog.reset();
         view.epub_ready = false;
@@ -1937,6 +2153,8 @@ void SelectBook(size_t index, bool resume = false) {
     if (resume) view.shelf_page = index / view.Rows();
     view.book = index;
     view.in_catalog = true;
+    view.catalog_scanned = false;
+    view.splash_defer_until_ms = 0;
     view.download_open = false;
     view.catalog_online = false;
     view.epub_ready = false;
@@ -1946,6 +2164,15 @@ void SelectBook(size_t index, bool resume = false) {
     view.stored_uids.clear();
     view.offline_count = 0;
     view.catalog_status.clear();
+    if (resume && !view.library_open) {
+        open_perf = {};
+        open_perf.active = true;
+        open_perf.from_catalog = false;
+        open_perf.book_id = view.shelf->at(index).id;
+        open_perf.t_tap_us = esp_timer_get_time();
+    } else {
+        open_perf = {};
+    }
     Begin(Action::Catalog);
 }
 
@@ -3082,6 +3309,18 @@ void DrawReader() {
         perf.seq_before = EpdGetStats().submitted;
         perf.draw_done = true;
     }
+    if (open_perf.active && !open_perf.draw_done) {
+        open_perf.t_draw_start_us = draw_start_us;
+        open_perf.t_draw_end_us = esp_timer_get_time();
+        open_perf.page = view.page;
+        open_perf.pages = view.layout.Pages();
+        open_perf.cache_source = cache_source;
+        open_perf.src_i1 = active_src_i1;
+        open_perf.prewarm_us = prewarm_us;
+        open_perf.raster_us = raster_us;
+        open_perf.seq_before = EpdGetStats().submitted;
+        open_perf.draw_done = true;
+    }
 }
 
 void DrawSettingsTapZones() {
@@ -3712,9 +3951,15 @@ void Update() {
             }
         } else if (view.action == Action::Read && result->signed_in && result->account == view.account) {
             view.busy = false;
+            view.splash_defer_until_ms = 0;
             view.dirty = true;
-            if (result->chapter) ShowChapter(result);
-            else view.message = result->message;
+            if (result->chapter) {
+                RecordOpenPerfFromResult(result);
+                ShowChapter(result);
+            } else {
+                open_perf = {};
+                view.message = result->message;
+            }
         } else if (view.action == Action::Covers) {
             if (result->account == view.account && IngestCovers(result)) {
                 view.dirty = true;
@@ -3733,9 +3978,9 @@ void Update() {
             if (!result->signed_in || result->account != view.account) {
                 const Action action = view.action;
                 const int saved_font_mode = view.font_mode;
-                StopPreRender(true);
-                ClearPreRenderCache(true);
                 ClearReaderWidgets();
+                DropReaderFont();
+                open_perf = {};
                 view = {};
                 view.action = action;
                 view.font_mode = saved_font_mode;
@@ -3767,9 +4012,9 @@ void Update() {
             if (!result->signed_in || result->account != view.account) {
                 const Action action = view.action;
                 const int saved_font_mode = view.font_mode;
-                StopPreRender(true);
-                ClearPreRenderCache(true);
                 ClearReaderWidgets();
+                DropReaderFont();
+                open_perf = {};
                 view = {};
                 view.action = action;
                 view.font_mode = saved_font_mode;
@@ -3789,8 +4034,74 @@ void Update() {
             }
             IngestCovers(result);
             if (result->catalog) {
+                if (result->fast_opened && result->chapter && result->fast_open_index < result->catalog->size()) {
+                    view.busy = false;
+                    view.splash_defer_until_ms = 0;
+                    view.catalog = result->catalog;
+                    view.catalog_scanned = result->scanned;
+                    if (result->cloud_checked) {
+                        view.cloud = result->cloud;
+                        view.cloud_checked = true;
+                    }
+                    if (view.position.sequence != result->position.sequence) view.local_units = -1;
+                    view.position = result->position;
+                    view.sequence = std::max(view.sequence, view.position.sequence);
+                    view.session_progress_dirty = result->pending_sync;
+                    view.sync_conflict = result->sync_conflict;
+                    view.stored_uids = result->stored_uids;
+                    view.offline_count = result->offline_uids.size();
+                    view.epub_ready = result->epub_ready;
+                    view.epub_path = result->epub_path;
+                    view.catalog_online = result->online;
+                    view.catalog_status = "本地目录";
+                    view.resume_latest = false;
+                    view.target = result->fast_open_index;
+                    view.entry = result->fast_open_cloud
+                                     ? Entry::Cloud
+                                     : (view.position.uid >= 0 &&
+                                        view.catalog->at(view.target).uid == view.position.uid
+                                            ? Entry::Resume
+                                            : Entry::First);
+                    view.auto_synced_banner = result->fast_open_cloud && view.ResumeIndex() != SIZE_MAX;
+                    const bool auto_sync = !view.session_progress_dirty && !(view.reader_flags & kNoAutoUpload);
+                    view.need_bg_cloud_check =
+                        !result->cloud_checked && auto_sync && !view.library_open && view.catalog_online;
+                    view.action = Action::Read;
+                    RecordOpenPerfFromResult(result);
+                    ShowChapter(result);
+                    view.Page() = std::min(view.Page(), view.Pages() - 1);
+                    view.dirty = true;
+                } else if (result->fast_opened && !result->chapter) {
+                    view.busy = false;
+                    view.splash_defer_until_ms = 0;
+                    view.resume_latest = false;
+                    view.catalog = result->catalog;
+                    view.catalog_scanned = result->scanned;
+                    if (result->cloud_checked) {
+                        view.cloud = result->cloud;
+                        view.cloud_checked = true;
+                    }
+                    if (view.position.sequence != result->position.sequence) view.local_units = -1;
+                    view.position = result->position;
+                    view.sequence = std::max(view.sequence, view.position.sequence);
+                    view.session_progress_dirty = result->pending_sync;
+                    view.sync_conflict = result->sync_conflict;
+                    view.stored_uids = result->stored_uids;
+                    view.offline_count = result->offline_uids.size();
+                    view.epub_ready = result->epub_ready;
+                    view.epub_path = result->epub_path;
+                    view.catalog_online = result->online;
+                    view.catalog_status = result->message;
+                    view.message = result->message;
+                    const size_t resume = view.ResumeIndex();
+                    if (resume != SIZE_MAX) view.catalog_page = resume / view.Rows();
+                    open_perf = {};
+                    view.Page() = std::min(view.Page(), view.Pages() - 1);
+                    view.dirty = true;
+                } else {
                 const bool first_catalog = !view.catalog;
                 view.catalog = result->catalog;
+                view.catalog_scanned = result->scanned;
                 if (result->cloud_checked) {
                     view.cloud = result->cloud;
                     view.cloud_checked = true;
@@ -3857,15 +4168,30 @@ void Update() {
                     } else if (!view.catalog->empty()) {
                         ReadChapter(0, Entry::First);
                     } else {
+                        open_perf = {};
                         view.message = "暂无章节";
                     }
                 }
+                }
             } else if (result->done && view.resume_latest) {
                 view.resume_latest = false;
+                view.splash_defer_until_ms = 0;
+                open_perf = {};
             }
-            view.Page() = std::min(view.Page(), view.Pages() - 1);
+            if (!result->fast_opened) {
+                view.splash_defer_until_ms = 0;
+                view.Page() = std::min(view.Page(), view.Pages() - 1);
+                view.dirty = true;
+                if (result->done) MaybeBeginCovers();
+            }
+        }
+    }
+    if (view.splash_defer_until_ms != 0) {
+        if (!view.busy || view.chapter) {
+            view.splash_defer_until_ms = 0;
+        } else if (static_cast<int32_t>(lv_tick_get() - view.splash_defer_until_ms) >= 0) {
+            view.splash_defer_until_ms = 0;
             view.dirty = true;
-            if (result->done) MaybeBeginCovers();
         }
     }
     if (prerender.reclaim_pending.exchange(false, std::memory_order_acq_rel)) {
@@ -4081,7 +4407,9 @@ lv_obj_t* WeReadScreen::Create() {
     keys.volume_keys_turn_pages = [] { return true; };
     keys.on_page_key = [](const char* key, bool) { return Key(key); };
     VkKey_AttachScreen(scr, "WeRead", keys);
+    SetWakeCallback(NotifyServiceReady);
     lifecycle.Bind(scr, {Update, Power, [] {
+        SetWakeCallback(nullptr);
         if (perf_display) {
             lv_display_remove_event_cb_with_user_data(perf_display, OnDisplayPerfEvent, nullptr);
             perf_display = nullptr;
@@ -4090,6 +4418,7 @@ lv_obj_t* WeReadScreen::Create() {
         StopPreRender(true);
         ClearPreRenderCache(true);
         perf = {};
+        open_perf = {};
         CancelUploads();
         Cancel();
         ClearReaderWidgets();

@@ -8,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <sys/stat.h>
 #include <type_traits>
 #include <utility>
@@ -21,6 +22,7 @@
 #include <weread/weread_epub.h>
 #include <weread/weread_offline.h>
 #include <weread/weread_reader.h>
+#include <weread/weread_store.h>
 #include "boards/common/board/board.h"
 #include "boards/common/storage/sd_access.h"
 #include "business/reader/book_library.h"
@@ -35,6 +37,7 @@
 namespace WeRead {
 namespace {
 constexpr char kTag[] = "WeRead";
+constexpr char kPerfTag[] = "WeReadPerf";
 constexpr size_t kMaxChapterImageBytes = 512 * 1024;
 constexpr size_t kMaxChapterImagePixels = 2 * 1024 * 1024;
 constexpr size_t kMaxDecodedChapterImages = 32;
@@ -55,6 +58,61 @@ CloudCheckNotice pending_check_notice;
 bool has_check_notice = false;
 std::mutex migrate_mutex;
 unsigned migrated_mount = 0;
+std::mutex v2_migrate_mutex;
+unsigned v2_migrated_mount = 0;
+std::string v2_migrated_account;
+std::atomic<void (*)()> wake_callback{nullptr};
+
+struct CachedToc {
+    std::string account;
+    std::string book_key;
+    unsigned mount = 0;
+    std::shared_ptr<const Catalog> catalog;
+};
+std::mutex toc_cache_mutex;
+std::deque<CachedToc> toc_cache;
+constexpr size_t kMaxCachedTocs = 2;
+
+void EnsureTocCacheReclaimer() {
+    static FirmwareCacheReclaimer reclaimer([](void*) {
+        std::unique_lock<std::mutex> lock(toc_cache_mutex, std::try_to_lock);
+        if (lock.owns_lock()) toc_cache.clear();
+    }, nullptr);
+    (void)reclaimer;
+}
+
+std::shared_ptr<const Catalog> LookupTocCache(const std::string& account, const std::string& key, unsigned mount) {
+    if (account.empty() || key.empty() || !mount) return {};
+    std::lock_guard<std::mutex> lock(toc_cache_mutex);
+    for (auto it = toc_cache.begin(); it != toc_cache.end(); ++it) {
+        if (it->account == account && it->book_key == key && it->mount == mount) {
+            auto entry = std::move(*it);
+            toc_cache.erase(it);
+            auto result = entry.catalog;
+            toc_cache.push_front(std::move(entry));
+            return result;
+        }
+    }
+    return {};
+}
+
+void StoreTocCache(const std::string& account, const std::string& key, unsigned mount,
+                   std::shared_ptr<const Catalog> catalog) {
+    if (account.empty() || key.empty() || !mount || !catalog || catalog->empty()) return;
+    EnsureTocCacheReclaimer();
+    std::lock_guard<std::mutex> lock(toc_cache_mutex);
+    for (auto it = toc_cache.begin(); it != toc_cache.end();) {
+        if (it->mount != mount || (it->account == account && it->book_key == key)) it = toc_cache.erase(it);
+        else ++it;
+    }
+    toc_cache.push_front({account, key, mount, std::move(catalog)});
+    while (toc_cache.size() > kMaxCachedTocs) toc_cache.pop_back();
+}
+
+void ClearTocCache() {
+    std::lock_guard<std::mutex> lock(toc_cache_mutex);
+    toc_cache.clear();
+}
 
 void EnsureLegacyMigrated(unsigned mount) {
 #if !CONFIG_METALIO_LINKUI
@@ -116,22 +174,14 @@ std::string Key(const std::string& input) {
     return key;
 }
 
-std::string BookKey(const Book& book) {
-    return Key(book.id + "|" + std::to_string(book.version));
+std::string BookDirName(const std::string& id) {
+    char buf[72] = {};
+    return wr_store_book_dir_name(id.c_str(), buf, sizeof(buf)) ? std::string(buf) : std::string{};
 }
 
-std::string WrcKey(const Book& book, int uid) {
-    wr_book_t wb{};
-    FillWrBook(book, wb);
-    char key[WR_IMAGE_KEY_LEN] = {};
-    return wr_offline_key(&wb, uid, key) ? std::string(key) : std::string{};
-}
-
-std::string EpubKey(const Book& book) {
-    wr_book_t wb{};
-    FillWrBook(book, wb);
-    char key[WR_IMAGE_KEY_LEN] = {};
-    return wr_epub_key(&wb, key) ? std::string(key) : std::string{};
+std::string BookTag(const Book& book) {
+    const auto dir = BookDirName(book.id);
+    return dir.empty() ? std::string{} : (dir + "-v" + std::to_string(book.version));
 }
 
 std::string SafeFileName(const std::string& title, const std::string& fallback_id) {
@@ -215,6 +265,7 @@ struct Job {
     Position position;
     SyncRecord sync;
     int font_mode = -1, reader_flags = -1;
+    int64_t t_worker_start_us = 0;
 
     static bool Cancelled(void* ctx) { return static_cast<Job*>(ctx)->stop.load(); }
     static void SocketChanged(void* ctx, int fd) {
@@ -229,9 +280,23 @@ struct Job {
         if (socket >= 0) shutdown(socket, SHUT_RDWR);
     }
 
-    void Publish(std::shared_ptr<const Result> result) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!stop.load()) pending = std::move(result);
+    void Publish(std::shared_ptr<Result> result) {
+        bool published = false;
+        if (result) {
+            result->t_submit_us = request.t_submit_us;
+            result->t_worker_start_us = t_worker_start_us;
+            result->t_publish_us = esp_timer_get_time();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!stop.load()) {
+                pending = std::move(result);
+                published = true;
+            }
+        }
+        if (published) {
+            if (auto cb = wake_callback.load(std::memory_order_acquire)) cb();
+        }
     }
 
     std::shared_ptr<Result> Status(const char* message, bool done = true) const {
@@ -251,11 +316,13 @@ struct Job {
 
     bool Connected() {
         auto& board = Board::GetInstance();
-        if (request.action == Action::Prefetch) return board.IsNetworkReady() && !stop.load();
+        if (board.IsNetworkReady()) return !stop.load();
+        if (request.action == Action::Prefetch) return false;
         if (board.IsWifiConfigMode()) return false;
-        for (int i = 0; i < 6 && !stop.load(); ++i) {
-            if (board.IsNetworkReady() || board.EnsureNetworkReady(1000)) return !stop.load();
-            vTaskDelay(pdMS_TO_TICKS(100));
+        for (int i = 0; i < 24 && !stop.load(); ++i) {
+            if (board.IsNetworkReady() || board.EnsureNetworkReady(250)) return !stop.load();
+            if (stop.load()) return false;
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
         return false;
     }
@@ -265,6 +332,39 @@ struct Job {
     }
 
     std::string Folder() const { return std::string(SD_PATH_WEREAD) + "/" + account; }
+    std::string ShelfPath() const { return Folder() + "/shelf.jsonl"; }
+    std::string ProgressDir() const { return Folder() + "/progress"; }
+    std::string CoverThumbPath(const std::string& cover_key) const {
+        return Folder() + "/covers/" + cover_key + ".a2l8";
+    }
+    std::string BookVersionDir(const Book& book) const {
+        const auto dir = BookDirName(book.id);
+        return dir.empty() ? std::string{} : (Folder() + "/books/" + dir + "/v" + std::to_string(book.version));
+    }
+    std::string TocPath(const Book& book) const {
+        const auto vdir = BookVersionDir(book);
+        return vdir.empty() ? std::string{} : (vdir + "/toc.jsonl");
+    }
+    std::string EpubFilePath(const Book& book) const {
+        const auto vdir = BookVersionDir(book);
+        return vdir.empty() ? std::string{} : (vdir + "/book.epub");
+    }
+    std::string WrcFilePath(const Book& book, int uid) const {
+        const auto vdir = BookVersionDir(book);
+        if (vdir.empty() || uid < 0) return {};
+        const bool is_txt = (book.format == WR_FORMAT_TXT);
+        return vdir + "/chapters/" + std::to_string(uid / 256) + "/" + std::to_string(uid) +
+               (is_txt ? "t.wrc" : ".wrc");
+    }
+    std::string WrtFilePath(const Book& book, int uid) const {
+        const auto vdir = BookVersionDir(book);
+        if (vdir.empty() || uid < 0) return {};
+        return vdir + "/chapters/" + std::to_string(uid / 256) + "/" + std::to_string(uid) + ".wrt";
+    }
+    std::string MarkPath(const Book& book) const {
+        const auto tag = BookTag(book);
+        return tag.empty() ? std::string{} : (ProgressDir() + "/" + tag);
+    }
 
     bool EnsureFolder() const {
         if (account.empty() || !MediaReady()) return false;
@@ -274,17 +374,141 @@ struct Job {
         return SdEnsureDir(SD_PATH_WEREAD) && SdEnsureDir(Folder().c_str());
     }
 
-    bool PrepareClientCache(wr_client_t* client) const {
-        return EnsureFolder() && wr_client_set_cache_dir(client, SD_PATH_WEREAD) == WR_OK;
+    bool EnsureParentDir(const std::string& file_path) const {
+        if (!EnsureFolder()) return false;
+        const auto slash = file_path.rfind('/');
+        if (slash == std::string::npos || slash == 0) return true;
+        return wr_store_ensure_dir(file_path.substr(0, slash).c_str()) == WR_OK;
+    }
+
+    struct ClientCacheScope {
+        wr_client_t* client = nullptr;
+        bool active = false;
+        ClientCacheScope(const Job& job, wr_client_t* c) : client(c) {
+            if (client && job.EnsureFolder() && wr_client_set_cache_dir(client, SD_PATH_WEREAD) == WR_OK) {
+                active = true;
+            }
+        }
+        ~ClientCacheScope() {
+            if (active) wr_client_set_cache_dir(client, nullptr);
+        }
+        explicit operator bool() const { return active; }
+        ClientCacheScope(const ClientCacheScope&) = delete;
+        ClientCacheScope& operator=(const ClientCacheScope&) = delete;
+    };
+
+    __attribute__((noinline)) void SaveBookMeta(wr_client_t* client, const Book& book) const {
+        SdAccessTransaction access;
+        ClientCacheScope cache(*this, client);
+        if (!access || !cache) return;
+        auto wb = std::make_unique<wr_book_t>();
+        FillWrBook(book, *wb);
+        if (!book.cover_key.empty() && !wb->cover[0]) {
+            std::snprintf(wb->cover, sizeof(wb->cover), "%s", book.cover_key.c_str());
+        }
+        (void)wr_store_save_book_meta(client, wb.get());
+    }
+
+    __attribute__((noinline)) void EnsureLayoutV2(wr_client_t* client) {
+        if (account.empty() || !MediaReady()) return;
+        {
+            std::lock_guard<std::mutex> lock(v2_migrate_mutex);
+            if (v2_migrated_mount == mount && v2_migrated_account == account) return;
+        }
+        const std::string marker = Folder() + "/.layout_v2";
+        {
+            SdAccessTransaction access;
+            struct stat st{};
+            if (!access || !MediaReady()) return;
+            if (stat(marker.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                std::lock_guard<std::mutex> lock(v2_migrate_mutex);
+                v2_migrated_mount = mount;
+                v2_migrated_account = account;
+                return;
+            }
+        }
+        if (request.action != Action::Prefetch) {
+            Publish(Status("正在整理本地缓存目录...", false));
+        }
+        wr_err_t rc = WR_ERR_STORAGE;
+        {
+            std::lock_guard<std::mutex> lock(v2_migrate_mutex);
+            if (v2_migrated_mount == mount && v2_migrated_account == account) return;
+            SdAccessTransaction access;
+            ClientCacheScope cache(*this, client);
+            if (access && cache) {
+                rc = wr_store_migrate_v2(client);
+                if (rc == WR_OK) {
+                    v2_migrated_mount = mount;
+                    v2_migrated_account = account;
+                }
+            }
+        }
+        ESP_LOGI(kTag, "weread v2 layout migration rc=%d", int(rc));
+        if (rc == WR_OK) ClearTocCache();
     }
 
     template <class Rows>
     bool Load(const std::string& path, Rows& rows) const {
         SdAccessTransaction access;
         if (!access || !MediaReady() || path.empty()) return false;
+        constexpr bool buffered = std::is_same_v<Rows, Shelf> || std::is_same_v<Rows, Catalog>;
+        std::unique_ptr<char[]> io_buf;
+        if constexpr (buffered) io_buf.reset(new (std::nothrow) char[8192]);
         for (const auto& candidate : {path, path + ".bak"}) {
             File file(std::fopen(candidate.c_str(), "rb"), std::fclose);
-            if (file && ReadSnapshot(file.get(), rows)) return MediaReady();
+            if (!file) continue;
+            if (io_buf) std::setvbuf(file.get(), io_buf.get(), _IOFBF, 8192);
+            if (ReadSnapshot(file.get(), rows)) return MediaReady();
+        }
+        return false;
+    }
+
+    bool FileExists(const std::string& path) const {
+        struct stat st{};
+        return !path.empty() && stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    }
+
+    bool ChapterFileExists(const Book& book, int uid) const {
+        if (uid < 0 || book.id.empty() || !MediaReady()) return false;
+        if (FileExists(EpubFilePath(book))) return true;
+        if (FileExists(WrcFilePath(book, uid))) return true;
+        const auto wrt = WrtFilePath(book, uid);
+        return FileExists(wrt) || FileExists(wrt + ".bak");
+    }
+
+    bool TryReadLocalChapter(wr_client_t* client, int uid,
+                             ChapterText& chapter, const char*& source_label,
+                             const char*& perf_src, bool& from_epub, std::string& epub_path) const {
+        from_epub = false;
+        epub_path.clear();
+        {
+            SdAccessTransaction access;
+            ClientCacheScope cache(*this, client);
+            if (access && cache) {
+                const std::string epub_file = EpubFilePath(request.book);
+                if (FileExists(epub_file) &&
+                    ReadLocalEpubChapter(client, stop, request.book, uid, chapter) == WR_OK) {
+                    source_label = "本地 EPUB";
+                    perf_src = "epub";
+                    from_epub = true;
+                    epub_path = epub_file;
+                    return true;
+                }
+                const std::string wrc_file = WrcFilePath(request.book, uid);
+                if (!stop.load() && FileExists(wrc_file) &&
+                    ReadOfflineChapter(client, stop, request.book, uid, chapter) == WR_OK) {
+                    source_label = "本地缓存";
+                    perf_src = "wrc";
+                    return true;
+                }
+            }
+        }
+        const auto wrt_path = WrtFilePath(request.book, uid);
+        if (!stop.load() && Load(wrt_path, chapter)) {
+            source_label = "本地缓存";
+            perf_src = "wrt";
+            return true;
         }
         return false;
     }
@@ -292,12 +516,17 @@ struct Job {
     template <class Rows>
     bool Store(const std::string& path, const Rows& rows) const {
         SdAccessTransaction access;
-        if (!access || path.empty() || !EnsureFolder()) return false;
+        if (!access || path.empty() || !EnsureParentDir(path)) return false;
+        constexpr bool buffered = std::is_same_v<Rows, Shelf> || std::is_same_v<Rows, Catalog>;
+        std::unique_ptr<char[]> io_buf;
+        if constexpr (buffered) io_buf.reset(new (std::nothrow) char[8192]);
         const std::string tmp = path + ".tmp";
         File file(std::fopen(tmp.c_str(), "wb"), std::fclose);
         if (!file) return false;
+        if (io_buf) std::setvbuf(file.get(), io_buf.get(), _IOFBF, 8192);
         bool ok = WriteSnapshot(file.get(), rows) && !std::fflush(file.get()) && !fsync(fileno(file.get()));
         if (std::fclose(file.release())) ok = false;
+        io_buf.reset();
         if (ok && MediaReady() && SdCommitFile(tmp, path, true, path + ".bak") == SdCommitResult::Ok) return true;
         unlink(tmp.c_str());
         return false;
@@ -356,15 +585,14 @@ struct Job {
         return false;
     }
 
-    // Scan directory entries once per catalog: finds .wrt chapters, .wrc chapters and whole-book .epub.
-    // Index the account folder once. Match exact names derived from the current
-    // book version and catalog, never user-provided paths or wildcard prefixes.
+    // List only progress/ (typically 5-30 bookmark/queue files, never full book caches).
     using Files = std::vector<std::string>;
-    bool ListFiles(Files& files, bool positions_only = false) const {
+    bool ListProgressFiles(Files& files) const {
         SdAccessTransaction access;
         if (!access || !MediaReady()) return false;
-        std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(Folder().c_str()), closedir);
-        if (!dir) return false;
+        const auto dir_path = ProgressDir();
+        std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(dir_path.c_str()), closedir);
+        if (!dir) return errno == ENOENT;
         while (MediaReady()) {
             errno = 0;
             auto* de = readdir(dir.get());
@@ -373,9 +601,8 @@ struct Job {
                 std::sort(files.begin(), files.end());
                 return true;
             }
-            if (de->d_type == DT_DIR) continue;
-            if (positions_only && std::strncmp(de->d_name, "pos-", 4)) continue;
-            if (files.size() >= 32768) return false;
+            if (de->d_name[0] == '.' || de->d_type == DT_DIR) continue;
+            if (files.size() >= 8192) return false;
             files.emplace_back(de->d_name);
         }
         return false;
@@ -385,131 +612,129 @@ struct Job {
         return std::binary_search(files.begin(), files.end(), name);
     }
 
-    bool BookFiles(const Files& files, const Book& book, const Catalog& chapters,
-                   Result& r, bool measure, Files* removable = nullptr) const {
+    void Capacity(Result& r) const {
+        uint64_t total = 0, free = 0;
+        if (MediaReady() && esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free) == ESP_OK) r.free_bytes = free;
+    }
+
+    __attribute__((noinline)) bool Scan(wr_client_t* client, const Catalog& chapters, Result& r, bool measure = false) const {
+        (void)chapters;
+        if (measure) Capacity(r);
         SdAccessTransaction access;
-        const auto key = BookKey(book);
-        if (!access || !MediaReady() || key.empty() || book.id.empty()) return false;
-        const std::string folder = Folder() + "/";
-        bool ok = true;
-        auto match = [&](const std::string& name, bool epub = false) {
-            if (!Has(files, name) || !MediaReady()) return false;
-            if (measure || epub) {
-                struct stat st{};
-                const auto path = folder + name;
-                if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) {
-                    ok = false;
-                    return false;
-                }
-                if (removable) removable->push_back(path);
-                if (st.st_size <= 0) return false;
-                r.cache_bytes += st.st_size;
-                if (epub) {
-                    r.epub_ready = true;
-                    r.epub_path = path;
-                }
+        ClientCacheScope cache(*this, client);
+        if (!access || !MediaReady() || request.book.id.empty() || !cache) return false;
+        auto wb = std::make_unique<wr_book_t>();
+        FillWrBook(request.book, *wb);
+        struct ScanCtx {
+            Result* r;
+            const Job* job;
+        } sctx{&r, this};
+        auto cb = [](int32_t uid, bool is_wrc, uint32_t, void* p) noexcept -> bool {
+            auto* s = static_cast<ScanCtx*>(p);
+            if (!s->job->MediaReady()) return false;
+            try {
+                s->r->stored_uids.push_back(uid);
+                if (is_wrc) s->r->offline_uids.push_back(uid);
+                return true;
+            } catch (const std::bad_alloc&) {
+                return false;
             }
-            return true;
         };
-        const auto epub = EpubKey(book);
-        if (!epub.empty()) match(epub + ".epub", true);
-        const std::string prefix = "ch-" + key + "-";
-        for (const auto& ch : chapters) {
-            if (!MediaReady()) return false;
-            const auto plain = prefix + std::to_string(ch.uid) + ".wrt";
-            const auto rich = WrcKey(book, ch.uid);
-            bool exists = match(plain);
-            if (match(plain + ".bak")) exists = true;
-            if (!rich.empty() && match(rich + ".wrc")) {
-                exists = true;
-                r.offline_uids.push_back(ch.uid);
-            }
-            if (exists) r.stored_uids.push_back(ch.uid);
-        }
+        wr_store_book_stats_t stats{};
+        const auto rc = wr_store_scan_book(client, wb.get(), &stats, cb, &sctx);
+        if (rc != WR_OK || !MediaReady()) return false;
+        r.epub_ready = stats.epub_ready;
+        if (stats.epub_ready) r.epub_path = EpubFilePath(request.book);
+        r.cache_bytes = stats.total_bytes;
         auto& offline = r.offline_uids;
         std::sort(offline.begin(), offline.end());
         offline.erase(std::unique(offline.begin(), offline.end()), offline.end());
         auto& ids = r.stored_uids;
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        r.scanned = ok && MediaReady();
+        r.scanned = MediaReady();
         r.mount = mount;
         return r.scanned;
     }
 
-    void Capacity(Result& r) const {
-        uint64_t total = 0, free = 0;
-        if (MediaReady() && esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free) == ESP_OK) r.free_bytes = free;
-    }
-
-    bool Scan(const Catalog& chapters, Result& r, bool measure = false) const {
-        Files files;
-        if (measure) Capacity(r);
-        return ListFiles(files) && BookFiles(files, request.book, chapters, r, measure);
-    }
-
-    void Inspect() {
+    void Inspect(wr_client_t* client) {
         const bool remove = request.action == Action::Remove;
         auto result = Status("");
         if (!request.catalog || (remove && request.mount != mount)) {
             Publish(Status("存储卡已变化，请重新打开"));
             return;
         }
-        bool ok = true;
         if (remove) {
-            Files files, targets;
-            Result checked;
-            if (!ListFiles(files) || !BookFiles(files, request.book, *request.catalog, checked, true, &targets)) {
-                Publish(Status("无法核对缓存，请检查 SD 卡"));
-                return;
-            }
-            SdAccessTransaction access;
-            for (const auto& path : targets) {
-                if (!access || !MediaReady() || unlink(path.c_str()) != 0) {
-                    ok = false;
-                    break;
+            bool ok = false;
+            {
+                SdAccessTransaction access;
+                ClientCacheScope cache(*this, client);
+                if (access && cache) {
+                    auto wb = std::make_unique<wr_book_t>();
+                    FillWrBook(request.book, *wb);
+                    ok = wr_store_delete_book_cache(client, wb.get()) == WR_OK && MediaReady();
                 }
             }
             result->message = ok ? "缓存已清除，阅读进度已保留" : "部分文件未清除，请重试";
         }
-        if (!Scan(*request.catalog, *result, true)) result->message = "无法统计缓存，请检查 SD 卡";
+        if (!Scan(client, *request.catalog, *result, true)) result->message = "无法统计缓存，请检查 SD 卡";
         Publish(result);
     }
 
-    void Library() {
-        Files files;
+    void Library(wr_client_t* client) {
         auto r = Status("");
         Capacity(*r);
-        if (!request.shelf || !ListFiles(files)) {
+        if (!request.shelf || !MediaReady()) {
             Publish(Status("无法读取缓存，请检查 SD 卡"));
             return;
         }
         bool incomplete = false;
         for (size_t i = 0; i < request.shelf->size() && MediaReady(); ++i) {
             const auto& book = request.shelf->at(i);
-            const auto toc = "toc-" + BookKey(book) + ".jsonl";
-            if (!Has(files, toc) && !Has(files, toc + ".bak")) continue;
-            Catalog chapters;
-            Result item;
-            if (!Load(Folder() + "/" + toc, chapters) || !BookFiles(files, book, chapters, item, true)) {
-                incomplete = true;
-                continue;
+            const auto vdir = BookVersionDir(book);
+            if (vdir.empty()) continue;
+            {
+                SdAccessTransaction access;
+                struct stat st{};
+                if (!access || !MediaReady()) {
+                    incomplete = true;
+                    break;
+                }
+                if (stat(vdir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
             }
-            if (!item.cache_bytes) continue;
-            r->cache_bytes += item.cache_bytes;
-            r->library.push_back({i, item.epub_ready ? chapters.size() : item.offline_uids.size(),
-                                  chapters.size(), item.cache_bytes, item.epub_ready});
+            auto wb = std::make_unique<wr_book_t>();
+            FillWrBook(book, *wb);
+            wr_store_book_stats_t stats{};
+            {
+                SdAccessTransaction access;
+                ClientCacheScope cache(*this, client);
+                if (!access || !cache ||
+                    wr_store_scan_book(client, wb.get(), &stats, nullptr, nullptr) != WR_OK) {
+                    incomplete = true;
+                    continue;
+                }
+            }
+            if (!stats.total_bytes) continue;
+            size_t total = book.chapters > 0 ? size_t(book.chapters) : 0;
+            if (!total) {
+                Catalog chapters;
+                if (Load(TocPath(book), chapters)) total = chapters.size();
+            }
+            const size_t cached = stats.epub_ready
+                                      ? total
+                                      : (total ? std::min<size_t>(stats.wrc_count, total) : size_t(stats.wrc_count));
+            r->cache_bytes += stats.total_bytes;
+            r->library.push_back({i, cached, total, stats.total_bytes, stats.epub_ready});
         }
         if (incomplete || !MediaReady()) r->message = "部分目录无法读取";
         Publish(r);
     }
 
-    std::string MarkPath(const std::string& key) const { return Folder() + "/pos-" + key; }
-
     // Caller holds position_mutex. A committed queue record can be one save
     // ahead of WRP after power loss. Repair the bookmark before sending it.
-    bool LoadMark(const std::string& key, Position& p, SyncRecord& record) const {
-        const auto path = MarkPath(key);
+    bool LoadMark(const Book& book, Position& p, SyncRecord& record) const {
+        const auto path = MarkPath(book);
+        if (path.empty()) return false;
         bool found = Load(path + ".wrp", p);
         if (!Load(path + ".wrq", record)) return found;
         if (!found || record.local.sequence > p.sequence) {
@@ -522,9 +747,10 @@ struct Job {
         return found;
     }
 
-    bool SaveMark(const std::string& key, SyncRecord next, SaveMode mode) const {
+    bool SaveMark(const Book& book, SyncRecord next, SaveMode mode) const {
         std::lock_guard<std::mutex> lock(position_mutex);
-        const auto path = MarkPath(key);
+        const auto path = MarkPath(book);
+        if (path.empty()) return false;
         SyncRecord previous;
         const bool had = Load(path + ".wrq", previous);
         if (mode == SaveMode::Move || mode == SaveMode::Resume) {
@@ -547,12 +773,12 @@ struct Job {
         return saved && queued;
     }
 
-    bool MatchesCard(const std::string& key, const SyncRecord& sent, bool automatic) const {
+    bool MatchesCard(const Book& book, const SyncRecord& sent, bool automatic) const {
         std::lock_guard<std::mutex> lock(position_mutex);
         Position p;
         SyncRecord disk;
-        const auto path = MarkPath(key);
-        if (!MediaReady() || !Load(path + ".wrp", p) || !SameAnchor(p, sent.local)) return false;
+        const auto path = MarkPath(book);
+        if (path.empty() || !MediaReady() || !Load(path + ".wrp", p) || !SameAnchor(p, sent.local)) return false;
         if (!automatic) return true;
         if (!Load(path + ".wrq", disk) || !disk.pending || disk.blocked ||
             !SameAnchor(disk.local, p) || disk.units != sent.units) return false;
@@ -562,13 +788,14 @@ struct Job {
         return Store(path + ".wrq", disk);
     }
 
-    bool FinishSync(const std::string& key, const SyncRecord& sent, SyncOutcome outcome,
+    bool FinishSync(const Book& book, const SyncRecord& sent, SyncOutcome outcome,
                     const wr_progress_t& observed, bool automatic) const {
         std::lock_guard<std::mutex> lock(position_mutex);
-        const auto path = MarkPath(key);
+        const auto path = MarkPath(book);
+        if (path.empty()) return false;
         Position p;
         SyncRecord disk;
-        if (!LoadMark(key, p, disk)) return false;
+        if (!LoadMark(book, p, disk)) return false;
         const bool exact = SameAnchor(p, sent.local);
         if (!automatic) {
             if (!exact) return false;
@@ -583,24 +810,25 @@ struct Job {
     void LoadPositions(Result& r) const {
         r.positions.assign(r.shelf->size(), {});
         Files files;
-        if (!ListFiles(files, true) || files.empty()) return;
+        if (!ListProgressFiles(files) || files.empty()) return;
         for (size_t i = 0; i < r.shelf->size() && MediaReady(); ++i) {
-            const auto key = BookKey(r.shelf->at(i));
-            const auto name = "pos-" + key + ".wrp";
-            const auto queue = "pos-" + key + ".wrq";
-            if (key.empty() || (!Has(files, name) && !Has(files, name + ".bak") &&
+            const auto& book = r.shelf->at(i);
+            const auto tag = BookTag(book);
+            const auto name = tag + ".wrp";
+            const auto queue = tag + ".wrq";
+            if (tag.empty() || (!Has(files, name) && !Has(files, name + ".bak") &&
                                 !Has(files, queue) && !Has(files, queue + ".bak"))) continue;
             auto& pos = r.positions[i];
             {
                 std::lock_guard<std::mutex> lock(position_mutex);
                 SyncRecord record;
-                if (!LoadMark(key, pos, record)) continue;
+                if (!LoadMark(book, pos, record)) continue;
                 if (record.pending && !record.blocked) scan_needed.store(true);
                 if (pos.chapter) continue;
             }
             // WRP1 has no display summary. Only read the TOC for these legacy bookmarks.
             Catalog toc;
-            if (!Load(Folder() + "/toc-" + key + ".jsonl", toc)) continue;
+            if (!Load(TocPath(book), toc)) continue;
             for (size_t j = 0; j < toc.size(); ++j) {
                 if (toc[j].uid != pos.uid) continue;
                 pos.chapter = j + 1;
@@ -628,15 +856,15 @@ struct Job {
         if (request.action != Action::Handoff) {
             rc = LoadProgress(client, *r);
         } else {
-            const auto key = BookKey(request.book);
+            const bool valid_book = !BookTag(request.book).empty();
             SyncRecord sent{request.local, request.units, request.chapter_idx, request.chapter_progress,
                             request.book_progress, request.reading_time, true, false, true, request.expected};
             const auto tz = LocalTimeZoneOffset();
             const auto outcome = SyncOnce(client, request.book, sent, tz.c_str(), request.summary.c_str(),
-                [&] { return !stop.load() && !key.empty() && MatchesCard(key, sent, false); }, r->cloud, rc);
+                [&] { return !stop.load() && valid_book && MatchesCard(request.book, sent, false); }, r->cloud, rc);
             r->cloud_checked = rc == WR_OK;
             if (outcome == SyncOutcome::Confirmed) {
-                r->handoff = FinishSync(key, sent, outcome, r->cloud, false);
+                r->handoff = FinishSync(request.book, sent, outcome, r->cloud, false);
                 r->message = r->handoff ? "已同步到微信读书云端" : "云端已确认，请重新核对本地进度";
             } else if (outcome == SyncOutcome::Unverified) {
                 r->message = "云端尚未确认，请稍后核对";
@@ -661,7 +889,7 @@ struct Job {
         if (!ValidHexKey(cover_key)) return false;
         SdAccessTransaction access;
         if (!access || !MediaReady()) return false;
-        const std::string path = Folder() + "/cov-" + cover_key + ".a2l8";
+        const std::string path = CoverThumbPath(cover_key);
         struct stat st{};
         if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
             st.st_size < 8 || static_cast<size_t>(st.st_size) > kMaxCoverThumbBytes) return false;
@@ -686,8 +914,8 @@ struct Job {
         std::vector<uint8_t> encoded;
         if (!EncodeL8ToA2l8(img, encoded) || encoded.size() > kMaxCoverThumbBytes) return;
         SdAccessTransaction access;
-        if (!access || !EnsureFolder()) return;
-        const std::string path = Folder() + "/cov-" + cover_key + ".a2l8";
+        const std::string path = CoverThumbPath(cover_key);
+        if (!access || !EnsureParentDir(path)) return;
         const std::string tmp = path + ".tmp";
         File file(std::fopen(tmp.c_str(), "wb"), std::fclose);
         if (!file) return;
@@ -715,12 +943,13 @@ struct Job {
             ByteCollector collector{{}, 384 * 1024};
             {
                 SdAccessTransaction access;
-                if (!access || !PrepareClientCache(client)) break;
+                ClientCacheScope cache(*this, client);
+                if (!access || !cache) break;
                 if (allow_network && !book.cover_url.empty() && Board::GetInstance().IsNetworkReady()) {
-                    wr_book_t input{};
-                    FillWrBook(book, input);
+                    auto input = std::make_unique<wr_book_t>();
+                    FillWrBook(book, *input);
                     char key[WR_IMAGE_KEY_LEN];
-                    if (wr_book_cover(client, &input, key) != WR_OK) continue;
+                    if (wr_book_cover(client, input.get(), key) != WR_OK) continue;
                 }
                 if (wr_image_read(client, book.cover_key.c_str(), ByteCollector::Append, &collector) != WR_OK) continue;
             }
@@ -734,27 +963,322 @@ struct Job {
         }
     }
 
+    // Shared online chapter fetch: prefer full .wrc (text + headings + illustrations + footnotes),
+    // falling back to streaming rich elements or plain .wrt text if strict .wrc save fails.
+    __attribute__((noinline)) wr_err_t FetchOnlineChapter(wr_client_t* client, const Chapter& ch,
+                                                          ChapterText& chapter, bool& stored,
+                                                          const char*& source_label, const char*& perf_src,
+                                                          wr_err_t& wrc_rc) {
+        const auto wrt_path = WrtFilePath(request.book, ch.uid);
+        wr_err_t rc = WR_ERR_STORAGE;
+        wrc_rc = WR_OK;
+        {
+            SdAccessTransaction access;
+            ClientCacheScope cache(*this, client);
+            if (access && cache) {
+                auto wb = std::make_unique<wr_book_t>();
+                auto wch = std::make_unique<wr_chapter_t>();
+                FillWrBook(request.book, *wb);
+                FillWrChapter(ch, *wch);
+                rc = wr_offline_save(client, wb.get(), wch.get());
+                wrc_rc = rc;
+                if (rc == WR_OK && !stop.load()) {
+                    rc = ReadOfflineChapter(client, stop, request.book, ch.uid, chapter);
+                    if (rc == WR_OK) {
+                        stored = true;
+                        source_label = "已缓存";
+                        perf_src = "online_wrc";
+                    }
+                }
+            }
+        }
+        if (rc != WR_OK && !stop.load() &&
+            rc != WR_ERR_AUTH_EXPIRED && rc != WR_ERR_NOT_LOGGED_IN &&
+            rc != WR_ERR_NEED_PAY && rc != WR_ERR_CAPTCHA_REQUIRED &&
+            rc != WR_ERR_BOOK_VERSION && rc != WR_ERR_BOOK_SOLDOUT) {
+            bool cache_ok = false;
+            {
+                SdAccessTransaction access;
+                cache_ok = access && EnsureFolder() && wr_client_set_cache_dir(client, SD_PATH_WEREAD) == WR_OK;
+            }
+            rc = FetchRichChapter(client, stop, request.book, ch, chapter);
+            if (cache_ok) wr_client_set_cache_dir(client, nullptr);
+            if (rc != WR_OK && !stop.load()) {
+                rc = FetchText(client, stop, request.book, ch.uid, chapter);
+            }
+            if (rc == WR_OK) {
+                stored = Store(wrt_path, chapter);
+                source_label = stored ? "已缓存" : "未缓存";
+                perf_src = stored ? "online_wrt" : "online";
+            }
+        }
+        return rc;
+    }
+
+    // Fast one-shot open: load local TOC + target chapter (.epub/.wrc/.wrt, or direct online fetch)
+    // in one job without scanning the whole SD directory or redownloading the entire catalog.
+    __attribute__((noinline)) bool TryFastOpen(wr_client_t* client, const std::string& tag, int64_t init_us, int64_t mark_us,
+                                               std::shared_ptr<const Catalog>& preloaded_toc, int64_t& toc_us) {
+        const int64_t t_toc0 = esp_timer_get_time();
+        std::shared_ptr<const Catalog> cached = LookupTocCache(account, tag, mount);
+        if (!cached) {
+            auto loaded = std::make_shared<Catalog>();
+            const bool found = Load(TocPath(request.book), *loaded);
+            if (!found) {
+                toc_us = esp_timer_get_time() - t_toc0;
+                return false;
+            }
+            cached = std::move(loaded);
+            StoreTocCache(account, tag, mount, cached);
+        }
+        toc_us = esp_timer_get_time() - t_toc0;
+        preloaded_toc = cached;
+        if (cached->empty() || request.book.format == WR_FORMAT_PDF || stop.load()) return false;
+
+        size_t local_idx = SIZE_MAX;
+        if (position.uid >= 0) {
+            for (size_t i = 0; i < cached->size(); ++i) {
+                if (cached->at(i).uid == position.uid) {
+                    local_idx = i;
+                    break;
+                }
+            }
+        }
+        const bool auto_sync = !sync.pending && (request.reader_flags < 0 || (request.reader_flags & kNoAutoUpload) == 0);
+        const wr_progress_t shelf_cloud = ShelfCloudHint(request.book);
+        const bool online_now = Board::GetInstance().IsNetworkReady();
+        const bool shelf_cloud_newer = auto_sync && CloudIsNewerThanLocal(shelf_cloud, position, -1);
+
+        auto result = Status("", true);
+        result->online = online_now;
+        size_t target_idx = SIZE_MAX;
+        bool use_cloud = false;
+        int64_t net_us = 0;
+
+        auto resolve_cloud = [&]() -> bool {
+            PowerNeedHold network(PowerNeed::ForegroundNetwork);
+            const int64_t t_net0 = esp_timer_get_time();
+            const auto prc = LoadProgress(client, *result);
+            net_us += esp_timer_get_time() - t_net0;
+            if (stop.load()) return false;
+            if (prc == WR_ERR_AUTH_EXPIRED || prc == WR_ERR_NOT_LOGGED_IN) {
+                wr_client_logout_local(client);
+                account.clear();
+                name.clear();
+                Publish(Status(Explain(prc)));
+                return false;
+            }
+            return true;
+        };
+
+        if (local_idx != SIZE_MAX && (!shelf_cloud_newer || !online_now)) {
+            target_idx = local_idx;
+        } else if (local_idx == SIZE_MAX && (!shelf_cloud.present || !online_now)) {
+            if (!sync.pending) target_idx = 0;
+        } else if (online_now) {
+            // Cloud may be ahead: fetch only the tiny /book/getProgress instead of full /book/chapterInfos.
+            if (!resolve_cloud()) return true;
+            if (result->cloud_checked) {
+                const size_t remote = result->cloud.present ? CloudChapter(*cached, result->cloud) : SIZE_MAX;
+                if (result->cloud.present && remote == SIZE_MAX && auto_sync) {
+                    // Cloud points to a chapter not in cached TOC (e.g. serialized book updated) -> refresh catalog.
+                    return false;
+                }
+                if (remote != SIZE_MAX && auto_sync && CloudIsNewerThanLocal(result->cloud, position, -1)) {
+                    target_idx = remote;
+                    use_cloud = true;
+                } else if (local_idx != SIZE_MAX) {
+                    target_idx = local_idx;
+                } else if (remote != SIZE_MAX && !sync.pending) {
+                    target_idx = remote;
+                    use_cloud = true;
+                } else if (!sync.pending) {
+                    target_idx = 0;
+                }
+            } else {
+                if (local_idx != SIZE_MAX) target_idx = local_idx;
+                else if (!sync.pending) target_idx = 0;
+            }
+        }
+        if (target_idx >= cached->size() || stop.load()) return false;
+
+        int uid = cached->at(target_idx).uid;
+        auto chapter = std::make_shared<ChapterText>();
+        const char* source_label = "本地缓存";
+        const char* perf_src = "none";
+        bool from_epub = false;
+        std::string epub_path;
+        bool stored = false;
+        bool local_hit = false;
+
+        const int64_t t_read0 = esp_timer_get_time();
+        if (TryReadLocalChapter(client, uid, *chapter, source_label, perf_src, from_epub, epub_path)) {
+            stored = true;
+            local_hit = true;
+        } else {
+            if (stop.load()) return true;
+            // Local TOC is intact, chapter body just isn't cached yet: skip redundant full
+            // /book/chapterInfos sync and download the target chapter directly.
+            Publish(Status("正在读取正文", false));
+            PowerNeedHold network(PowerNeed::ForegroundNetwork);
+            if (!Connected()) {
+                result->catalog = cached;
+                result->online = false;
+                result->fast_opened = true;
+                result->message = "本章未缓存，请联网后再试";
+                Scan(client, *cached, *result);
+                Publish(result);
+                return true;
+            }
+            result->online = true;
+            if (!result->cloud_checked && (shelf_cloud_newer || (local_idx == SIZE_MAX && shelf_cloud.present))) {
+                if (!resolve_cloud()) return true;
+                if (result->cloud_checked) {
+                    const size_t remote = result->cloud.present ? CloudChapter(*cached, result->cloud) : SIZE_MAX;
+                    if (result->cloud.present && remote == SIZE_MAX && auto_sync) return false;
+                    if (remote != SIZE_MAX &&
+                        ((auto_sync && CloudIsNewerThanLocal(result->cloud, position, -1)) ||
+                         (local_idx == SIZE_MAX && !sync.pending))) {
+                        target_idx = remote;
+                        use_cloud = true;
+                        uid = cached->at(target_idx).uid;
+                        if (TryReadLocalChapter(client, uid, *chapter, source_label, perf_src, from_epub, epub_path)) {
+                            stored = true;
+                            local_hit = true;
+                        }
+                    }
+                }
+            }
+            if (!local_hit) {
+                wr_err_t wrc_rc = WR_OK;
+                const wr_err_t rc = FetchOnlineChapter(client, cached->at(target_idx), *chapter,
+                                                       stored, source_label, perf_src, wrc_rc);
+                if (stop.load()) return true;
+                if (rc != WR_OK) {
+                    ESP_LOGW(kTag, "fast_open online chapter result=%d", int(rc));
+                    if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN) {
+                        wr_client_logout_local(client);
+                        account.clear();
+                        name.clear();
+                        Publish(Status(Explain(rc)));
+                        return true;
+                    }
+                    result->catalog = cached;
+                    result->fast_opened = true;
+                    result->message = Explain(rc);
+                    Scan(client, *cached, *result);
+                    Publish(result);
+                    return true;
+                }
+            }
+        }
+        const int64_t read_us = esp_timer_get_time() - t_read0;
+        if (stop.load()) return true;
+
+        const int64_t t_img0 = esp_timer_get_time();
+        if (request.show_images) DecodeChapterImages(client, uid, *chapter, result->chapter_images);
+        const int64_t img_us = esp_timer_get_time() - t_img0;
+        if (stop.load()) return true;
+
+        result->catalog = cached;
+        result->chapter = chapter;
+        result->stored = stored;
+        result->epub_ready = from_epub;
+        result->epub_path = epub_path;
+        result->scanned = false;
+        result->fast_opened = true;
+        result->fast_open_index = target_idx;
+        result->fast_open_cloud = use_cloud;
+        result->message = source_label;
+        result->perf_src = perf_src;
+        result->svc_init_us = init_us;
+        result->svc_mark_us = mark_us;
+        result->svc_toc_us = toc_us;
+        result->svc_read_us = read_us;
+        result->svc_img_us = img_us;
+        if (stored) result->stored_uids.push_back(uid);
+        if (target_idx + 1 < cached->size()) {
+            const int next_uid = cached->at(target_idx + 1).uid;
+            SdAccessTransaction access;
+            if (access && ChapterFileExists(request.book, next_uid)) {
+                result->stored_uids.push_back(next_uid);
+                std::sort(result->stored_uids.begin(), result->stored_uids.end());
+            }
+        }
+        const int64_t total_us = esp_timer_get_time() - t_worker_start_us;
+        ESP_LOGI(kPerfTag,
+                 "open_svc fast=1 hit=%d book=%s uid=%d src=%s total=%lldms init=%lldms mark=%lldms toc=%lldms read=%lldms img=%lldms net=%lldms chs=%u imgs=%u/%u bytes=%u stk=%u",
+                 local_hit ? 1 : 0, request.book.id.c_str(), uid, perf_src,
+                 static_cast<long long>(total_us / 1000), static_cast<long long>(init_us / 1000),
+                 static_cast<long long>(mark_us / 1000), static_cast<long long>(toc_us / 1000),
+                 static_cast<long long>(read_us / 1000), static_cast<long long>(img_us / 1000),
+                 static_cast<long long>(net_us / 1000), unsigned(cached->size()),
+                 unsigned(result->chapter_images.size()), unsigned(chapter->images.size()),
+                 unsigned(chapter->text.size()), unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+        Publish(result);
+        return true;
+    }
+
     template <class Rows>
-    void Sync(wr_client_t* client, const std::string& path) {
+    __attribute__((noinline)) void Sync(wr_client_t* client, const std::string& path,
+                                        std::shared_ptr<const Rows> preloaded = nullptr, int64_t pre_init_us = 0,
+                                        int64_t pre_mark_us = 0, int64_t pre_toc_us = 0) {
         constexpr bool shelf = std::is_same_v<Rows, Shelf>;
         auto result = Status("", false);
-        auto cached = std::make_shared<Rows>();
-        const bool found = Load(path, *cached);
+        int64_t load_us = pre_toc_us;
+        int64_t scan1_us = 0;
+        std::shared_ptr<const Rows> cached_const;
+        std::shared_ptr<Rows> cached_mut;
+        bool found = false;
+        if (preloaded) {
+            cached_const = std::move(preloaded);
+            found = true;
+        } else {
+            const int64_t t_load0 = esp_timer_get_time();
+            if constexpr (!shelf) {
+                cached_const = LookupTocCache(account, BookTag(request.book), mount);
+                found = cached_const != nullptr;
+            }
+            if (!found) {
+                cached_mut = std::make_shared<Rows>();
+                found = Load(path, *cached_mut);
+                if (found) {
+                    cached_const = cached_mut;
+                    if constexpr (!shelf) StoreTocCache(account, BookTag(request.book), mount, cached_const);
+                }
+            }
+            load_us = esp_timer_get_time() - t_load0;
+        }
         if constexpr (!shelf) {
-            if (found) Scan(*cached, *result);
+            if (found) {
+                const int64_t t_s0 = esp_timer_get_time();
+                Scan(client, *cached_const, *result);
+                scan1_us = esp_timer_get_time() - t_s0;
+            }
         }
         if (found) {
             if constexpr (shelf) {
-                result->shelf = cached;
+                result->shelf = cached_mut;
                 LoadPositions(*result);
                 if (reader_flags >= 0 && (reader_flags & kSortDefault) == 0) {
-                    SortShelfByRecency(*cached, result->positions);
+                    SortShelfByRecency(*cached_mut, result->positions);
                 }
-                LoadPageCovers(client, *cached, request.first, request.count ? request.count : 5,
+                LoadPageCovers(client, *cached_mut, request.first, request.count ? request.count : 5,
                                false, result->covers);
             } else {
-                result->catalog = cached;
+                result->catalog = cached_const;
                 result->online = Board::GetInstance().IsNetworkReady();
+                result->svc_init_us = pre_init_us;
+                result->svc_mark_us = pre_mark_us;
+                result->svc_toc_us = load_us;
+                ESP_LOGI(kPerfTag,
+                         "open_svc fast=%d hit=0 stage=local book=%s found=1 total=%lldms init=%lldms mark=%lldms toc=%lldms scan=%lldms chs=%u stored=%u stk=%u",
+                         request.fast_open ? 1 : 0, request.book.id.c_str(),
+                         static_cast<long long>((esp_timer_get_time() - t_worker_start_us) / 1000),
+                         static_cast<long long>(pre_init_us / 1000), static_cast<long long>(pre_mark_us / 1000),
+                         static_cast<long long>(load_us / 1000), static_cast<long long>(scan1_us / 1000),
+                         unsigned(cached_const->size()), unsigned(result->stored_uids.size()),
+                         unsigned(uxTaskGetStackHighWaterMark(nullptr)));
             }
             result->message = "本地缓存 · 正在同步";
             Publish(result);
@@ -768,6 +1292,8 @@ struct Job {
             Publish(final);
             return;
         }
+        PowerNeedHold network(PowerNeed::ForegroundNetwork);
+        const int64_t t_net0 = esp_timer_get_time();
         if (!Connected()) {
             final->online = false;
             final->message = found ? "离线 · 本地缓存" : "没有缓存，请连接 Wi-Fi 后刷新";
@@ -795,13 +1321,17 @@ struct Job {
                 for (const auto& item : *rows) if (item.cloud_uid > 0) ++progress_count;
                 ESP_LOGI(kTag, "shelf cloud positions=%u", progress_count);
             } else {
+                if (saved_ok) SaveBookMeta(client, request.book);
+                StoreTocCache(account, BookTag(request.book), mount, rows);
                 final->catalog = rows;
                 final->stored_uids.clear();
                 final->offline_uids.clear();
                 final->scanned = final->epub_ready = false;
                 final->epub_path.clear();
                 final->cache_bytes = 0;
-                Scan(*rows, *final);
+                const int64_t t_s2 = esp_timer_get_time();
+                Scan(client, *rows, *final);
+                const int64_t scan2_us = esp_timer_get_time() - t_s2;
                 if (!stop.load()) {
                     const auto progress_rc = LoadProgress(client, *final);
                     if (progress_rc == WR_ERR_AUTH_EXPIRED || progress_rc == WR_ERR_NOT_LOGGED_IN) {
@@ -811,6 +1341,16 @@ struct Job {
                         return;
                     }
                 }
+                const int64_t net_us = esp_timer_get_time() - t_net0 - scan2_us;
+                ESP_LOGI(kPerfTag,
+                         "open_svc fast=%d hit=0 stage=online book=%s total=%lldms toc=%lldms scan=%lldms net=%lldms chs=%u stored=%u stk=%u",
+                         request.fast_open ? 1 : 0, request.book.id.c_str(),
+                         static_cast<long long>((esp_timer_get_time() - t_worker_start_us) / 1000),
+                         static_cast<long long>(load_us / 1000),
+                         static_cast<long long>((scan1_us + scan2_us) / 1000),
+                         static_cast<long long>(net_us / 1000),
+                         unsigned(rows->size()), unsigned(final->stored_uids.size()),
+                         unsigned(uxTaskGetStackHighWaterMark(nullptr)));
             }
             final->message = saved_ok ? "已同步 · 已缓存" : "已同步 · 未能写入 SD 卡";
         } else if (!wr_client_is_logged_in(client) || rc == WR_ERR_AUTH_EXPIRED) {
@@ -826,10 +1366,10 @@ struct Job {
         Publish(final);
     }
 
-    void DecodeChapterImages(wr_client_t* client, int uid, ChapterText& chapter, std::vector<Picture>& out) {
+    __attribute__((noinline)) void DecodeChapterImages(wr_client_t* client, int uid, ChapterText& chapter, std::vector<Picture>& out) {
         if (chapter.images.empty() || stop.load()) return;
-        wr_book_t wb{};
-        FillWrBook(request.book, wb);
+        auto wb = std::make_unique<wr_book_t>();
+        FillWrBook(request.book, *wb);
         size_t total_pixels = 0;
         const size_t limit = std::min(chapter.images.size(), kMaxDecodedChapterImages);
         for (size_t i = 0; i < limit && !stop.load(); ++i) {
@@ -839,11 +1379,12 @@ struct Job {
             wr_err_t rc = WR_ERR_STORAGE;
             {
                 SdAccessTransaction access;
-                if (!access || !PrepareClientCache(client)) break;
+                ClientCacheScope cache(*this, client);
+                if (!access || !cache) break;
                 if (img.origin == ImageOrigin::Epub) {
-                    rc = wr_epub_read_image(client, &wb, img.key.c_str(), ByteCollector::Append, &collector);
+                    rc = wr_epub_read_image(client, wb.get(), img.key.c_str(), ByteCollector::Append, &collector);
                 } else if (img.origin == ImageOrigin::Offline) {
-                    rc = wr_offline_read_image(client, &wb, uid, img.key.c_str(), ByteCollector::Append, &collector);
+                    rc = wr_offline_read_image(client, wb.get(), uid, img.key.c_str(), ByteCollector::Append, &collector);
                 } else {
                     rc = wr_image_read(client, img.key.c_str(), ByteCollector::Append, &collector);
                 }
@@ -866,7 +1407,7 @@ struct Job {
         }
     }
 
-    void Read(wr_client_t* client, const std::string& key) {
+    void Read(wr_client_t* client, int64_t init_us) {
         if (request.action == Action::Prefetch &&
             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < 2 * 1024 * 1024) {
             Publish(Status("内存不足"));
@@ -879,29 +1420,18 @@ struct Job {
         }
         Chapter ch = request.chapter;
         ch.uid = uid;
-        const auto wrt_path = Folder() + "/ch-" + key + "-" + std::to_string(uid) + ".wrt";
         auto chapter = std::make_shared<ChapterText>();
-        bool local = false;
         bool stored = false;
         const char* source_label = "本地缓存";
+        const char* perf_src = "online";
+        bool from_epub = false;
+        std::string epub_path;
 
         // 1) Local EPUB -> 2) Local .wrc offline chapter -> 3) Legacy .wrt text cache
-        {
-            SdAccessTransaction access;
-            if (access && PrepareClientCache(client)) {
-                if (ReadLocalEpubChapter(client, stop, request.book, uid, *chapter) == WR_OK) {
-                    local = stored = true;
-                    source_label = "本地 EPUB";
-                } else if (!stop.load() && ReadOfflineChapter(client, stop, request.book, uid, *chapter) == WR_OK) {
-                    local = stored = true;
-                    source_label = "本地缓存";
-                }
-            }
-        }
-        if (!local && !stop.load() && Load(wrt_path, *chapter)) {
-            local = stored = true;
-            source_label = "本地缓存";
-        }
+        const int64_t t_read0 = esp_timer_get_time();
+        const bool local = TryReadLocalChapter(client, uid, *chapter, source_label, perf_src, from_epub, epub_path);
+        if (local) stored = true;
+        wr_err_t wrc_rc = WR_OK;
         if (!local) {
             if (stop.load()) return;
             // Speculation must not wake Wi-Fi or request a paid chapter on its own.
@@ -910,47 +1440,12 @@ struct Job {
                 Publish(Status("本章未预载"));
                 return;
             }
+            PowerNeedHold network(PowerNeed::ForegroundNetwork);
             if (!Connected()) {
                 Publish(Status("本章未缓存，请联网后再试"));
                 return;
             }
-            wr_err_t rc = WR_ERR_STORAGE;
-            // Prefer saving full .wrc (text + headings + illustrations + footnotes) when SD is writable.
-            {
-                SdAccessTransaction access;
-                if (access && PrepareClientCache(client)) {
-                    wr_book_t wb{};
-                    wr_chapter_t wch{};
-                    FillWrBook(request.book, wb);
-                    FillWrChapter(ch, wch);
-                    rc = wr_offline_save(client, &wb, &wch);
-                    if (rc == WR_OK && !stop.load()) {
-                        rc = ReadOfflineChapter(client, stop, request.book, uid, *chapter);
-                        if (rc == WR_OK) {
-                            stored = true;
-                            source_label = "已缓存";
-                        }
-                    }
-                }
-            }
-            // Fallback to streaming rich elements or plain text if strict .wrc save failed (e.g. missing image / no SD).
-            if (rc != WR_OK && !stop.load() &&
-                rc != WR_ERR_AUTH_EXPIRED && rc != WR_ERR_NOT_LOGGED_IN &&
-                rc != WR_ERR_NEED_PAY && rc != WR_ERR_CAPTCHA_REQUIRED &&
-                rc != WR_ERR_BOOK_VERSION && rc != WR_ERR_BOOK_SOLDOUT) {
-                {
-                    SdAccessTransaction access;
-                    if (access) PrepareClientCache(client);
-                }
-                rc = FetchRichChapter(client, stop, request.book, ch, *chapter);
-                if (rc != WR_OK && !stop.load()) {
-                    rc = FetchText(client, stop, request.book, uid, *chapter);
-                }
-                if (rc == WR_OK) {
-                    stored = Store(wrt_path, *chapter);
-                    source_label = stored ? "已缓存" : "未缓存";
-                }
-            }
+            const wr_err_t rc = FetchOnlineChapter(client, ch, *chapter, stored, source_label, perf_src, wrc_rc);
             if (stop.load()) return;
             if (rc != WR_OK) {
                 ESP_LOGW(kTag, "chapter result=%d", int(rc));
@@ -963,13 +1458,30 @@ struct Job {
                 return;
             }
         }
+        const int64_t read_us = esp_timer_get_time() - t_read0;
         auto result = Status(source_label);
         result->stored = stored;
-        DecodeChapterImages(client, uid, *chapter, result->chapter_images);
+        result->perf_src = perf_src;
+        result->svc_init_us = init_us;
+        result->svc_read_us = read_us;
+        const int64_t t_img0 = esp_timer_get_time();
+        if (request.show_images) DecodeChapterImages(client, uid, *chapter, result->chapter_images);
+        const int64_t img_us = esp_timer_get_time() - t_img0;
+        result->svc_img_us = img_us;
         if (stop.load()) return;
         result->chapter = chapter;
         ESP_LOGI(kTag, "chapter source=%s imgs=%u notes=%u", local ? "sd" : "online",
                  unsigned(result->chapter_images.size()), unsigned(chapter->footnotes.size()));
+        if (request.action == Action::Read) {
+            const int64_t total_us = esp_timer_get_time() - t_worker_start_us;
+            ESP_LOGI(kPerfTag,
+                     "read_svc book=%s uid=%d src=%s wrc_rc=%d total=%lldms init=%lldms read=%lldms img=%lldms imgs=%u/%u bytes=%u stk=%u",
+                     request.book.id.c_str(), uid, perf_src, int(wrc_rc),
+                     static_cast<long long>(total_us / 1000), static_cast<long long>(init_us / 1000),
+                     static_cast<long long>(read_us / 1000), static_cast<long long>(img_us / 1000),
+                     unsigned(result->chapter_images.size()), unsigned(chapter->images.size()),
+                     unsigned(chapter->text.size()), unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+        }
         Publish(result);
     }
 
@@ -980,7 +1492,7 @@ struct Job {
         }
         auto state = Status("");
         const auto& chapters = *request.catalog;
-        if (!EnsureFolder() || !Scan(chapters, *state, true)) {
+        if (!EnsureFolder() || !Scan(client, chapters, *state, true)) {
             Publish(Status("无法读取缓存，请检查 SD 卡"));
             return;
         }
@@ -998,8 +1510,8 @@ struct Job {
             return;
         }
 
-        wr_book_t wb{};
-        FillWrBook(request.book, wb);
+        auto wb = std::make_unique<wr_book_t>();
+        FillWrBook(request.book, *wb);
         const auto progress = RunBatch(chapters, todo, stop, [&](const Chapter& ch, const BatchProgress& p) {
             auto r = Status("", false);
             r->message = "正在缓存 " + std::to_string(p.Done() + 1) + " / " + std::to_string(todo.size()) +
@@ -1009,20 +1521,21 @@ struct Job {
             r->stored_count = stored_uids.size() + p.saved;
             Publish(r);
             if (!MediaReady()) return WR_ERR_STORAGE;
-            wr_chapter_t wch{};
-            FillWrChapter(ch, wch);
+            auto wch = std::make_unique<wr_chapter_t>();
+            FillWrChapter(ch, *wch);
             wr_err_t rc;
             {
                 SdAccessTransaction access;
-                if (!access || !PrepareClientCache(client)) return WR_ERR_STORAGE;
-                rc = wr_offline_save(client, &wb, &wch);
-            }
-            // Offline downloads must use the offline entitlement. A preview
-            // or a streaming response is never proof of a complete chapter.
-            if (rc == WR_OK && !stop.load()) {
-                uint32_t bytes = 0, crc = 0;
-                rc = wr_offline_stat(client, &wb, ch.uid, &bytes, &crc);
-                if (rc == WR_OK && !bytes) rc = WR_ERR_STORAGE;
+                ClientCacheScope cache(*this, client);
+                if (!access || !cache) return WR_ERR_STORAGE;
+                rc = wr_offline_save(client, wb.get(), wch.get());
+                // Offline downloads must use the offline entitlement. A preview
+                // or a streaming response is never proof of a complete chapter.
+                if (rc == WR_OK && !stop.load()) {
+                    uint32_t bytes = 0, crc = 0;
+                    rc = wr_offline_stat(client, wb.get(), ch.uid, &bytes, &crc);
+                    if (rc == WR_OK && !bytes) rc = WR_ERR_STORAGE;
+                }
             }
             return rc;
         });
@@ -1047,7 +1560,7 @@ struct Job {
             if (progress.skipped) r->message += "，跳过 " + std::to_string(progress.skipped) + " 付费章";
             if (progress.failed) r->message += "，" + std::to_string(progress.failed) + " 章失败";
         }
-        if (!Scan(chapters, *r, true)) r->message = "请重新检查 SD 卡";
+        if (!Scan(client, chapters, *r, true)) r->message = "请重新检查 SD 卡";
         Publish(r);
     }
 
@@ -1061,19 +1574,21 @@ struct Job {
             return;
         }
         const auto& chapters = *request.catalog;
-        wr_book_t wb{};
-        FillWrBook(request.book, wb);
+        auto wb = std::make_unique<wr_book_t>();
+        FillWrBook(request.book, *wb);
 
         wr_epub_writer_t* writer = nullptr;
         wr_err_t rc = WR_ERR_STORAGE;
         {
             SdAccessTransaction access;
-            if (!access || !PrepareClientCache(client)) {
+            ClientCacheScope cache(*this, client);
+            if (!access || !cache) {
                 Publish(Status("未能写入 SD 卡"));
                 return;
             }
-            rc = wr_epub_begin(client, &wb, chapters.size(), &writer);
+            rc = wr_epub_begin(client, wb.get(), chapters.size(), &writer);
             if (rc == WR_OK) {
+                auto wch = std::make_unique<wr_chapter_t>();
                 for (size_t i = 0; i < chapters.size() && !stop.load() && MediaReady(); ++i) {
                     const auto& ch = chapters[i];
                     auto prog = Status(("正在打包 EPUB " + std::to_string(i + 1) + " / " +
@@ -1083,9 +1598,8 @@ struct Job {
                     prog->progress_total = chapters.size();
                     Publish(prog);
 
-                    wr_chapter_t wch{};
-                    FillWrChapter(ch, wch);
-                    rc = wr_epub_add(writer, &wch);
+                    FillWrChapter(ch, *wch);
+                    rc = wr_epub_add(writer, wch.get());
                     if (rc != WR_OK) break;
                 }
                 if (stop.load() || !MediaReady()) {
@@ -1117,7 +1631,7 @@ struct Job {
         }
         auto result = Status(rc == WR_OK ? "完整 EPUB 已生成" : Explain(rc));
         result->online = true;
-        if (request.catalog) Scan(*request.catalog, *result, true);
+        if (request.catalog) Scan(client, *request.catalog, *result, true);
         Publish(result);
     }
 
@@ -1127,18 +1641,19 @@ struct Job {
         bool ok = false;
         {
             SdAccessTransaction access;
-            if (!access || !PrepareClientCache(client)) {
+            ClientCacheScope cache(*this, client);
+            if (!access || !cache) {
                 Publish(Status("SD 卡不可用"));
                 return;
             }
-            wr_book_t wb{};
-            FillWrBook(request.book, wb);
-            char path_buf[256] = {};
-            if (wr_epub_path(client, &wb, path_buf, sizeof(path_buf)) != WR_OK) {
+            auto wb = std::make_unique<wr_book_t>();
+            FillWrBook(request.book, *wb);
+            auto path_buf = std::make_unique<char[]>(640);
+            if (wr_epub_path(client, wb.get(), path_buf.get(), 640) != WR_OK) {
                 Publish(Status("请先生成完整 EPUB"));
                 return;
             }
-            src_path = path_buf;
+            src_path = path_buf.get();
             if (!SdEnsureDir(SD_PATH_BOOKS)) {
                 Publish(Status("无法访问本机书库目录"));
                 return;
@@ -1173,7 +1688,7 @@ struct Job {
         if (ok) InvalidateBookLibraryCache();
         auto result = Status(ok ? "已导出到本机书库" : "导出 EPUB 失败");
         result->online = Board::GetInstance().IsNetworkReady();
-        if (request.catalog) Scan(*request.catalog, *result, true);
+        if (request.catalog) Scan(client, *request.catalog, *result, true);
         if (ok) result->exported_path = dst_path;
         Publish(result);
     }
@@ -1186,6 +1701,9 @@ struct Job {
     }
 
     void Run() {
+        t_worker_start_us = esp_timer_get_time();
+        std::optional<PowerCpuWorkHold> cpu_work;
+        if (request.action != Action::Prefetch && request.action != Action::Login) cpu_work.emplace();
         mount = SdAccessMountGeneration();
         EnsureLegacyMigrated(mount);
         wr_hal_esp32_cfg_t cfg{};
@@ -1206,6 +1724,7 @@ struct Job {
         if (!client) throw std::bad_alloc();
         if (request.action == Action::Logout) {
             ++upload_epoch;
+            ClearTocCache();
             wr_client_logout_local(client.get());
             char buf[WR_MAX_TOKEN_LEN] = {};
             bool failed = false;
@@ -1215,7 +1734,13 @@ struct Job {
             Publish(Status(failed ? "清除会话失败，请重新进入后重试" : "已退出登录，SD 卡缓存保留"));
             return;
         }
-        PowerNeedHold network(PowerNeed::ForegroundNetwork);
+        const bool defer_network_hold =
+            request.action == Action::Library || request.action == Action::Inspect ||
+            request.action == Action::Remove || request.action == Action::ExportEpub ||
+            request.action == Action::Read || request.action == Action::Prefetch ||
+            request.action == Action::Catalog;
+        std::optional<PowerNeedHold> network;
+        if (!defer_network_hold) network.emplace(PowerNeed::ForegroundNetwork);
         FirmwareMemoryDemand demand(512 * 1024);
         if (!wr_client_is_logged_in(client.get())) {
             if (request.action != Action::Login) {
@@ -1249,12 +1774,14 @@ struct Job {
         failure->account = account;
         failure->signed_in = true;
         failure->name = name;
+        EnsureLayoutV2(client.get());
+        const int64_t init_us = esp_timer_get_time() - t_worker_start_us;
         if (request.action == Action::Progress || request.action == Action::Handoff) {
             Progress(client.get());
         } else if (request.action == Action::Library) {
-            Library();
+            Library(client.get());
         } else if (request.action == Action::Inspect || request.action == Action::Remove) {
-            Inspect();
+            Inspect(client.get());
         } else if (request.action == Action::Covers) {
             Covers(client.get());
         } else if (request.action == Action::CacheChapters) {
@@ -1265,23 +1792,32 @@ struct Job {
             ExportEpub(client.get());
         } else if (request.action == Action::Catalog || request.action == Action::Read ||
                    request.action == Action::Prefetch) {
-            const auto key = BookKey(request.book);
-            if (key.empty()) {
+            const auto tag = BookTag(request.book);
+            if (tag.empty()) {
                 Publish(Status("无法读取书籍标识"));
                 return;
             }
             if (request.action == Action::Read || request.action == Action::Prefetch) {
-                Read(client.get(), key);
+                Read(client.get(), init_us);
             } else {
+                const int64_t t_mark0 = esp_timer_get_time();
                 {
                     std::lock_guard<std::mutex> lock(position_mutex);
-                    LoadMark(key, position, sync);
+                    LoadMark(request.book, position, sync);
                 }
-                Sync<Catalog>(client.get(), Folder() + "/toc-" + key + ".jsonl");
+                const int64_t mark_us = esp_timer_get_time() - t_mark0;
+                std::shared_ptr<const Catalog> preloaded;
+                int64_t toc_us = 0;
+                if (request.fast_open && !request.local_only &&
+                    TryFastOpen(client.get(), tag, init_us, mark_us, preloaded, toc_us)) {
+                    return;
+                }
+                Sync<Catalog>(client.get(), TocPath(request.book),
+                              std::move(preloaded), init_us, mark_us, toc_us);
             }
         } else {
             if (request.action == Action::Login) Publish(Status("登录成功，正在同步书架", false));
-            Sync<Shelf>(client.get(), Folder() + "/shelf.jsonl");
+            Sync<Shelf>(client.get(), ShelfPath());
         }
     }
 };
@@ -1302,8 +1838,7 @@ SaveTicket SavePosition(const std::string& account, const Book& book, SyncRecord
             Job job;
             job.mount = mount;
             job.account = account;
-            const auto key = BookKey(book);
-            ok = !key.empty() && job.SaveMark(key, record, mode);
+            ok = !BookTag(book).empty() && job.SaveMark(book, record, mode);
         } catch (const std::bad_alloc&) {}
         ticket->store(ok ? SaveState::Saved : SaveState::Failed);
         if (!ok) ESP_LOGW(kTag, "position save failed");
@@ -1399,7 +1934,7 @@ void Drain(wr_client_t* client, const std::string& account, const Shelf& shelf, 
     job.account = account;
     Job::Files files;
     scan_needed.store(false);
-    if (!job.ListFiles(files, true)) {
+    if (!job.ListProgressFiles(files)) {
         scan_needed.store(true);
         return;
     }
@@ -1408,14 +1943,14 @@ void Drain(wr_client_t* client, const std::string& account, const Shelf& shelf, 
     for (size_t n = 0; n < shelf.size(); ++n) {
         const size_t index = (cursor + n) % shelf.size();
         const auto& book = shelf[index];
-        const auto key = BookKey(book);
-        const auto name = "pos-" + key + ".wrq";
-        if (key.empty() || (!Job::Has(files, name) && !Job::Has(files, name + ".bak"))) continue;
+        const auto tag = BookTag(book);
+        const auto name = tag + ".wrq";
+        if (tag.empty() || (!Job::Has(files, name) && !Job::Has(files, name + ".bak"))) continue;
         SyncRecord sent;
         {
             std::lock_guard<std::mutex> lock(position_mutex);
             Position p;
-            if (!job.LoadMark(key, p, sent) || !sent.pending || sent.blocked) continue;
+            if (!job.LoadMark(book, p, sent) || !sent.pending || sent.blocked) continue;
         }
         auto active = [&] { return epoch == upload_epoch.load() && job.MediaReady() && ProgressOnline(); };
         scan_needed.store(true);
@@ -1424,10 +1959,10 @@ void Drain(wr_client_t* client, const std::string& account, const Shelf& shelf, 
         wr_err_t rc = WR_OK;
         const auto tz = LocalTimeZoneOffset();
         const auto outcome = SyncOnce(client, book, sent, tz.c_str(), "",
-            [&] { return active() && job.MatchesCard(key, sent, true) && active(); }, observed, rc);
+            [&] { return active() && job.MatchesCard(book, sent, true) && active(); }, observed, rc);
         cursor = index + 1;
         if (!active()) return;
-        const bool committed = job.FinishSync(key, sent, outcome, observed, true);
+        const bool committed = job.FinishSync(book, sent, outcome, observed, true);
         ESP_LOGI(kTag, "sync result=%d rc=%d seq=%u committed=%d", int(outcome), int(rc),
                  unsigned(sent.local.sequence), int(committed));
         if (committed || outcome == SyncOutcome::Unverified || outcome == SyncOutcome::Retry) {
@@ -1488,8 +2023,13 @@ void Cancel() {
     }
 }
 
+void SetWakeCallback(void (*cb)()) {
+    wake_callback.store(cb, std::memory_order_release);
+}
+
 bool Start(Request request) try {
     Cancel();
+    if (!request.t_submit_us) request.t_submit_us = esp_timer_get_time();
     auto job = std::make_shared<Job>();
     job->request = std::move(request);
     job->failure->done = true;

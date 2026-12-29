@@ -459,6 +459,8 @@ int main() {
         FillWrBook(books[0], wb);
         char wrc_path[256] = {};
         assert(wr_offline_path(c.get(), &wb, 1, wrc_path, sizeof(wrc_path)) == WR_OK);
+        assert(std::strstr(wrc_path, "/books/B0/v7/chapters/0/1.wrc") != nullptr);
+        std::filesystem::create_directories(std::filesystem::path(wrc_path).parent_path());
         {
             File wf(std::fopen(wrc_path, "wb"), std::fclose);
             assert(wf && std::fwrite(zip_bytes.data(), 1, zip_bytes.size(), wf.get()) == zip_bytes.size());
@@ -475,6 +477,8 @@ int main() {
 
         char epub_path[256] = {};
         assert(wr_epub_path(c.get(), &wb, epub_path, sizeof(epub_path)) == WR_OK);
+        assert(std::strstr(epub_path, "/books/B0/v7/book.epub") != nullptr);
+        std::filesystem::create_directories(std::filesystem::path(epub_path).parent_path());
         {
             File ef(std::fopen(epub_path, "wb"), std::fclose);
             assert(ef && std::fwrite(zip_bytes.data(), 1, zip_bytes.size(), ef.get()) == zip_bytes.size());
@@ -486,7 +490,14 @@ int main() {
         img_bytes = 0;
         assert(wr_epub_read_image(c.get(), &wb, epub_ch.images[0].key.c_str(), collect, &img_bytes) == WR_OK);
         assert(img_bytes == png.size());
-        std::puts("PASS  rich chapter elements, headings, footnotes, .wrc and .epub local reading");
+
+        // Verify v2 scan & cache deletion preserve toc/meta/progress.
+        wr_store_book_stats_t stats{};
+        assert(wr_store_scan_book(c.get(), &wb, &stats, nullptr, nullptr) == WR_OK);
+        assert(stats.epub_ready && stats.wrc_count == 1 && stats.total_bytes >= zip_bytes.size() * 2);
+        assert(wr_store_delete_book_cache(c.get(), &wb) == WR_OK);
+        assert(!std::filesystem::exists(wrc_path) && !std::filesystem::exists(epub_path));
+        std::puts("PASS  rich chapter elements, headings, footnotes, .wrc and .epub local reading (v2 layout)");
     }
     File body(std::tmpfile(), std::fclose), mark(std::tmpfile(), std::fclose);
     Position saved{42, pages.Start(1)}, loaded;

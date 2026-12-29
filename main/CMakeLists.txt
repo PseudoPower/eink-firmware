@@ -450,6 +450,7 @@ set(FIRMWARE_SRCS
         "infra/ota/firmware_ignore.cc"
         "infra/protocols/mcp/mcp_server.cc"
         "infra/platform/system_info.cc"
+        "infra/platform/picolibc_bufio_fix.c"
         "infra/network/endpoints/cloudzao_endpoints.c"
         "ui/common/drawing/display.cc"
 
@@ -699,6 +700,13 @@ target_link_options(${COMPONENT_LIB} INTERFACE
 target_link_options(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=jpeg_calloc_inner" "-Wl,--wrap=jpeg_calloc_align_inner"
     "-Wl,--undefined=__wrap_jpeg_calloc_inner")
+
+if(CONFIG_LIBC_PICOLIBC)
+    # Guard picolibc __bufio_put against 1-byte buffer overflow after fwrite() fills bf->buf.
+    target_link_options(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=__bufio_put"
+        "-Wl,--undefined=__wrap___bufio_put")
+endif()
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     BOARD_TYPE="${BOARD_TYPE}"

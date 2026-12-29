@@ -439,6 +439,45 @@ bool PrewarmBookFontText(const char* utf8, size_t len, const std::atomic<bool>* 
     return !cancelled || !cancelled->load();
 }
 
+bool PrewarmBookFontAdvances(const char* utf8, size_t len, const std::atomic<bool>* cancelled) {
+    if (!utf8 || len == 0 || !s_ttf_font) {
+        return true;
+    }
+    try {
+        std::vector<uint8_t> seen(65536 / 8, 0);
+        std::vector<uint32_t> codepoints;
+        codepoints.reserve(1024);
+        for (size_t offset = 0; offset < len;) {
+            uint32_t cp = 0;
+            const size_t n = Utf8Next(reinterpret_cast<const uint8_t*>(utf8) + offset, len - offset, &cp);
+            if (n == 0) {
+                break;
+            }
+            offset += n;
+            if (cp == '\t') {
+                cp = ' ';
+            } else if (cp == 0x2011u) {
+                cp = '-';
+            }
+            if (cp < 0x20 || cp >= 65536) {
+                continue;
+            }
+            const size_t byte = cp >> 3;
+            const uint8_t mask = static_cast<uint8_t>(1u << (cp & 7));
+            if ((seen[byte] & mask) == 0) {
+                seen[byte] |= mask;
+                codepoints.push_back(cp);
+            }
+        }
+        if (codepoints.empty()) {
+            return true;
+        }
+        return TtfRuntimePrewarmAdvances(s_ttf_font, codepoints.data(), codepoints.size(), cancelled);
+    } catch (const std::bad_alloc&) {
+        return true;
+    }
+}
+
 void BookReaderPrefsSyncGlyphAa(int text_visible) {
     const int prev = EpdReaderAaEnabled() ? 1 : 0;
     const int on = text_visible && BookReaderPrefsAntialias() ? 1 : 0;

@@ -36,12 +36,13 @@ static constexpr size_t kPrewarmBatch = 32;
 static constexpr uint32_t kWorkerStack = 48 * 1024;
 static constexpr int64_t kErrorLogIntervalUs = 5 * 1000 * 1000;
 enum class TtfRuntimeOperation {
-    kOpen,     // 打开字体
-    kMetrics,  // 查询字形度量
-    kAdvance,  // 仅查询分页步进，不加载字形轮廓
-    kBitmap,   // 读取字形位图
-    kPrewarm,  // 批量预热码点
-    kClose,    // 关闭字体
+    kOpen,           // 打开字体
+    kMetrics,        // 查询字形度量
+    kAdvance,        // 仅查询分页步进，不加载字形轮廓
+    kPrewarmAdvance, // 批量查询分页步进
+    kBitmap,         // 读取字形位图
+    kPrewarm,        // 批量预热码点
+    kClose,          // 关闭字体
 };
 
 struct TtfRuntimeMetric {
@@ -491,6 +492,27 @@ static bool Execute(TtfRuntime& font, TtfRuntimeRequest& request) {
     if (request.operation == TtfRuntimeOperation::kAdvance) {
         return LoadAdvance(font, request.glyph, *request.metric);
     }
+    if (request.operation == TtfRuntimeOperation::kPrewarmAdvance) {
+        int64_t yielded_us = esp_timer_get_time();
+        for (size_t i = 0; i < request.count; ++i) {
+            if (request.cancelled && request.cancelled->load()) {
+                return false;
+            }
+            const uint32_t cp = request.codepoints[i];
+            if (font.advances && cp < kAdvanceCount && font.advances[cp] != kAdvanceUnknown) {
+                continue;
+            }
+            TtfRuntimeMetric metric{};
+            if (!LoadAdvance(font, cp, metric)) {
+                return false;
+            }
+            if (request.cancelled && esp_timer_get_time() - yielded_us >= 20000) {
+                vTaskDelay(1);
+                yielded_us = esp_timer_get_time();
+            }
+        }
+        return true;
+    }
     if (request.operation == TtfRuntimeOperation::kPrewarm) {
         int64_t yielded_us = esp_timer_get_time();
         for (size_t i = 0; i < request.count; ++i) {
@@ -504,7 +526,7 @@ static bool Execute(TtfRuntime& font, TtfRuntimeRequest& request) {
             if (metric->glyph != 0 && !RenderBitmap(font, metric->glyph, nullptr)) {
                 return false;
             }
-            if (esp_timer_get_time() - yielded_us >= 20000) {
+            if (request.cancelled && esp_timer_get_time() - yielded_us >= 20000) {
                 vTaskDelay(1);
                 yielded_us = esp_timer_get_time();
             }
@@ -806,31 +828,73 @@ bool TtfRuntimePrewarm(TtfRuntime* font, const uint32_t* codepoints, size_t coun
     if (!font || (!codepoints && count != 0)) {
         return false;
     }
-    for (size_t begin = 0; begin < count; begin += kPrewarmBatch) {
+    constexpr size_t kForegroundBatch = 64;
+    const size_t batch_cap = cancelled ? kPrewarmBatch : kForegroundBatch;
+    uint32_t missing[kForegroundBatch];
+    size_t pos = 0;
+    while (pos < count) {
         std::lock_guard<std::mutex> lock(font->mutex);
         if ((SdAccessIsQuiescing()) || (cancelled && cancelled->load())) {
             return false;
         }
-        const size_t batch = std::min(kPrewarmBatch, count - begin);
-        bool ready = true;
-        for (size_t i = 0; i < batch; ++i) {
-            const auto* metric = FindMetric(*font, codepoints[begin + i]);
+        size_t missing_count = 0;
+        while (pos < count && missing_count < batch_cap) {
+            const uint32_t cp = codepoints[pos++];
+            const auto* metric = FindMetric(*font, cp);
             if (!metric || (metric->glyph != 0 && metric->width != 0 && metric->height != 0 &&
                             !FindBitmap(*font, metric->glyph))) {
-                ready = false;
-                break;
+                missing[missing_count++] = cp;
             }
         }
-        if (ready) {
+        if (missing_count == 0) {
             continue;
         }
         TtfRuntimeRequest request{TtfRuntimeOperation::kPrewarm};
-        request.codepoints = codepoints + begin;
-        request.count = batch;
+        request.codepoints = missing;
+        request.count = missing_count;
         request.cancelled = cancelled;
         if (!Send(*font, request)) {
             return false;
         }
     }
     return true;
+}
+
+bool TtfRuntimePrewarmAdvances(TtfRuntime* font, const uint32_t* codepoints, size_t count,
+                               const std::atomic<bool>* cancelled) {
+    if (!font || (!codepoints && count != 0)) {
+        return false;
+    }
+    if (!font->advances || count == 0) {
+        return true;
+    }
+    constexpr size_t kAdvanceBatch = 256;
+    uint32_t missing[kAdvanceBatch];
+    size_t missing_count = 0;
+    auto flush = [&]() -> bool {
+        if (missing_count == 0) {
+            return true;
+        }
+        TtfRuntimeRequest request{TtfRuntimeOperation::kPrewarmAdvance};
+        request.codepoints = missing;
+        request.count = missing_count;
+        request.cancelled = cancelled;
+        missing_count = 0;
+        return Send(*font, request);
+    };
+    std::lock_guard<std::mutex> lock(font->mutex);
+    for (size_t i = 0; i < count; ++i) {
+        if (cancelled && cancelled->load()) {
+            return false;
+        }
+        const uint32_t cp = codepoints[i];
+        if (cp >= kAdvanceCount || font->advances[cp] != kAdvanceUnknown) {
+            continue;
+        }
+        missing[missing_count++] = cp;
+        if (missing_count == kAdvanceBatch && !flush()) {
+            return false;
+        }
+    }
+    return flush();
 }

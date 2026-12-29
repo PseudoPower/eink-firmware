@@ -25,3 +25,7 @@ const lv_font_t* TtfRuntimeLayoutFont(const TtfRuntime* font);
 /** @brief 批量预热当前页的码点，复用有容量上限的字形缓存；缺字不视为错误。 */
 bool TtfRuntimePrewarm(TtfRuntime* font, const uint32_t* codepoints, size_t count,
                        const std::atomic<bool>* cancelled = nullptr);
+
+/** @brief 批量预热分页所需的 BMP 字宽缓存，减少分页期间跨任务往返。 */
+bool TtfRuntimePrewarmAdvances(TtfRuntime* font, const uint32_t* codepoints, size_t count,
+                               const std::atomic<bool>* cancelled = nullptr);

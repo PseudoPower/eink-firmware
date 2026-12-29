@@ -13,6 +13,10 @@ struct Request {
     int uid = -1;
     unsigned mount = 0;
     bool local_only = false;
+    bool fast_open = false;
+    bool show_images = true;
+    int reader_flags = -1;
+    int64_t t_submit_us = 0;
     wr_progress_t expected{};
     Position local{};
     int32_t units = -1;
@@ -94,6 +98,18 @@ struct Result {
     size_t progress_total = 0;
     int reader_flags = -1;
     int font_mode = -1;  // -1 unchanged, 0 auto/SD BookFont, 25/30 built-in size
+    bool fast_opened = false;
+    size_t fast_open_index = SIZE_MAX;
+    bool fast_open_cloud = false;
+    int64_t t_submit_us = 0;
+    int64_t t_worker_start_us = 0;
+    int64_t t_publish_us = 0;
+    int64_t svc_init_us = 0;
+    int64_t svc_mark_us = 0;
+    int64_t svc_toc_us = 0;
+    int64_t svc_read_us = 0;
+    int64_t svc_img_us = 0;
+    std::string perf_src;
 };
 
 // Progress writes share the serialized storage path, but survive page navigation.
@@ -114,6 +130,7 @@ bool TakeUploadNotice(UploadNotice& out);
 bool TakeCloudCheckNotice(CloudCheckNotice& out);
 
 // UI thread only. Replacing or cancelling a request detaches old publications.
+void SetWakeCallback(void (*cb)());
 bool Start(Request request);
 void Cancel();
 std::shared_ptr<const Result> Take();
