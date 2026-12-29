@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <unistd.h>
@@ -14,6 +15,7 @@ namespace {
 std::map<std::string, std::string> kv;
 int scans, polls, refreshes, batches, feature_calls, upload_calls;
 bool missing_list, fail_last_batch, offline;
+std::vector<std::string> progress_replies;
 
 const char* Header(const wr_http_req_t* req, const char* name) {
     for (size_t i = 0; i < req->header_count; ++i)
@@ -83,6 +85,11 @@ wr_err_t Http(void*, const wr_http_req_t* req, wr_http_on_header_cb, wr_http_on_
     } else if (url.find("/feature?synckey=0") != std::string::npos) {
         ++feature_calls;
         s = R"({"feature":{"guest_token":"tok_test_123"}})";
+    } else if (url.find("/book/getProgress?bookId=B0") != std::string::npos) {
+        assert(!progress_replies.empty());
+        s = progress_replies.front();
+        progress_replies.erase(progress_replies.begin());
+        if (s.empty()) return WR_ERR_HTTP;
     } else if (url.find("/book/read") != std::string::npos) {
         assert(req->method == WR_HTTP_POST);
         assert(payload.find(R"("bookId":"B0")") != std::string::npos);
@@ -171,6 +178,96 @@ int main() {
     assert(wr_book_update_progress(c.get(), "B0", &upd) == WR_OK);
     assert(feature_calls == 1 && upload_calls == 2);
     std::puts("PASS  QR flow, restored session, single 401 refresh, two batches, chapter list, progress upload");
+
+    {
+        SyncRecord r{{2, 384, 2, 5, 3, 10, 42, 1735000020}, 128, 2, 60, 55, 45, true};
+        const std::string empty = R"({"book":null})";
+        const std::string old = R"({"book":{"chapterUid":2,"chapterIdx":2,"chapterOffset":100,"updateTime":10}})";
+        const std::string moved = R"({"book":{"chapterUid":2,"chapterIdx":2,"chapterOffset":105,"updateTime":10}})";
+        const std::string target = R"({"book":{"chapterUid":2,"chapterIdx":2,"chapterOffset":128,"updateTime":11}})";
+        const std::string zero = R"({"book":{"chapterUid":3,"progress":0}})";
+        wr_progress_t observed{};
+        auto attempt = [&](std::vector<std::string> replies, bool current = true) {
+            progress_replies = std::move(replies);
+            wr_err_t rc;
+            auto result = SyncOnce(c.get(), books[0], r, "+08:00", "测试摘要", [=] { return current; }, observed, rc);
+            assert(progress_replies.empty());
+            return result;
+        };
+        const int before = upload_calls;
+        assert(attempt({empty}) == SyncOutcome::Conflict);  // shelf hints disagree
+        const auto saved_percent = books[0].progress;
+        books[0].progress = 0;
+        assert(attempt({""}) == SyncOutcome::Retry);
+        assert(attempt({zero}) == SyncOutcome::Conflict);
+        assert(attempt({old}) == SyncOutcome::Conflict);
+        r.base = observed;
+        r.known = true;
+        assert(attempt({empty}) == SyncOutcome::Conflict);
+        assert(attempt({moved}) == SyncOutcome::Conflict);
+        SyncRecord disk = r;
+        assert(Reconcile(disk, r, SyncOutcome::Conflict, observed) && disk.pending && disk.blocked);
+        assert(attempt({old}, false) == SyncOutcome::Stale);
+        assert(upload_calls == before);
+        assert(attempt({old, ""}) == SyncOutcome::Unverified);
+        assert(attempt({old, moved}) == SyncOutcome::Unverified);
+        assert(!Reconcile(disk, r, SyncOutcome::Unverified, observed) && disk.pending);
+        assert(attempt({target}) == SyncOutcome::Confirmed && upload_calls == before + 2);
+        assert(attempt({old, target}) == SyncOutcome::Confirmed);
+        disk = r;
+        ++disk.local.sequence;
+        disk.local.offset += 3;
+        ++disk.units;
+        assert(Reconcile(disk, r, SyncOutcome::Confirmed, observed) && disk.pending && !disk.blocked);
+        assert(SameProgress(disk.base, observed));
+        assert(!Reconcile(disk, r, SyncOutcome::Confirmed, observed));
+        r.known = false;
+        r.base = {};
+        assert(attempt({empty, target}) == SyncOutcome::Confirmed);
+        disk = r;
+        assert(Reconcile(disk, r, SyncOutcome::Confirmed, observed) && !disk.pending && disk.known);
+        disk.pending = disk.blocked = true;
+        disk.base.updated = 1735000912345LL;
+        std::unique_ptr<FILE, decltype(&std::fclose)> queue(std::tmpfile(), std::fclose);
+        assert(queue && WriteSnapshot(queue.get(), disk));
+        std::rewind(queue.get());
+        SyncRecord restored;
+        assert(ReadSnapshot(queue.get(), restored) && restored.pending && restored.blocked && restored.known);
+        assert(SameAnchor(restored.local, disk.local) && SameProgress(restored.base, disk.base));
+        assert(restored.local.updated == r.local.updated && restored.units == 128);
+        std::rewind(queue.get());
+        std::fputc(0, queue.get());
+        std::rewind(queue.get());
+        assert(!ReadSnapshot(queue.get(), restored));
+        // Persist an unsent turn, discard both the client and RAM state,
+        // then interrupt the readback. A second cold boot must not POST again.
+        auto cold_boot = [&] {
+            std::rewind(queue.get());
+            assert(WriteSnapshot(queue.get(), r));
+            r = {};
+            c.reset();
+            c = Boot();
+            std::rewind(queue.get());
+            assert(wr_client_is_logged_in(c.get()) && ReadSnapshot(queue.get(), r));
+        };
+        int sent_count = upload_calls;
+        cold_boot();
+        assert(r.pending && !r.known && !r.blocked);
+        const auto failed = attempt({empty, ""});
+        assert(failed == SyncOutcome::Unverified && upload_calls == sent_count + 1);
+        assert(!Reconcile(r, r, failed, observed) && r.pending);
+        cold_boot();
+        const auto confirmed = attempt({target});
+        assert(confirmed == SyncOutcome::Confirmed && upload_calls == sent_count + 1);
+        disk = r;
+        assert(Reconcile(disk, r, confirmed, observed));
+        r = disk;
+        cold_boot();
+        assert(!r.pending && r.known && AtTarget(r, r.base));
+        std::puts("PASS  cold restart, reconnect, lost readback, exactly one POST and durable confirmation");
+        books[0].progress = saved_percent;
+        std::puts("PASS  durable queue, conflict, stale task, offline, readback and in-flight turns");
+    }
 
     fail_last_batch = true;
     assert(FetchShelf(c.get(), stop, books) == WR_ERR_HTTP && books.size() == 21);
@@ -498,6 +595,47 @@ int main() {
         // 6) Absent cloud progress -> never adopt
         assert(!CloudIsNewerThanLocal(wr_progress_t{}, Position{}, -1));
         std::puts("PASS  WRP3 timestamp persistence, recency sort, default order and cloud-vs-local sync rules");
+    }
+
+    // Legacy directory migration (/sdcard/metalio/e-ink/settings/system/weread -> /sdcard/weread).
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / ("weread-mig-" + std::to_string(getpid()));
+        fs::remove_all(base);
+        const fs::path legacy = base / "metalio/e-ink/settings/system/weread";
+        const fs::path target = base / "weread";
+        // 1) Missing legacy dir is a no-op returning true.
+        assert(MigrateWeReadDirectory(legacy.string(), target.string()));
+        assert(!fs::exists(target));
+        // 2) Clean rename when target does not exist yet.
+        fs::create_directories(legacy / "acc1");
+        {
+            File f(std::fopen((legacy / "acc1/shelf.jsonl").c_str(), "wb"), std::fclose);
+            assert(f && std::fwrite("old-shelf", 1, 9, f.get()) == 9);
+        }
+        assert(MigrateWeReadDirectory(legacy.string(), target.string()));
+        assert(!fs::exists(legacy) && fs::exists(target / "acc1/shelf.jsonl"));
+        // 3) Recursive merge when both legacy and target exist: keep existing target files, move missing ones.
+        fs::create_directories(legacy / "acc1");
+        fs::create_directories(legacy / "acc2");
+        {
+            File f1(std::fopen((legacy / "acc1/shelf.jsonl").c_str(), "wb"), std::fclose);
+            File f2(std::fopen((legacy / "acc1/extra.wrc").c_str(), "wb"), std::fclose);
+            File f3(std::fopen((legacy / "acc2/pos.wrp").c_str(), "wb"), std::fclose);
+            assert(f1 && std::fwrite("legacy-dup", 1, 10, f1.get()) == 10);
+            assert(f2 && std::fwrite("wrc-data", 1, 8, f2.get()) == 8);
+            assert(f3 && std::fwrite("wrp-data", 1, 8, f3.get()) == 8);
+        }
+        assert(MigrateWeReadDirectory(legacy.string(), target.string()));
+        assert(!fs::exists(legacy));
+        assert(fs::exists(target / "acc1/extra.wrc") && fs::exists(target / "acc2/pos.wrp"));
+        {
+            File f(std::fopen((target / "acc1/shelf.jsonl").c_str(), "rb"), std::fclose);
+            char buf[32]{};
+            assert(f && std::fread(buf, 1, sizeof(buf), f.get()) == 9 && std::string(buf, 9) == "old-shelf");
+        }
+        fs::remove_all(base);
+        std::puts("PASS  legacy WeRead directory migration (atomic rename + merge preserving target)");
     }
     Catalog batch(25);
     for (size_t i = 0; i < batch.size(); ++i) batch[i].uid = static_cast<int>(100 + i);

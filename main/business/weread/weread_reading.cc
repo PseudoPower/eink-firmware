@@ -1,8 +1,12 @@
 #include "weread_reading.h"
 #include "../reader/vertical_text.h"
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <dirent.h>
 #include <new>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 
 namespace WeRead {
@@ -545,6 +549,102 @@ static bool ValidSummary(const Position& p) {
            p.page && p.page <= p.pages && p.pages <= kMaxTextBytes && p.sequence;
 }
 
+bool SameAnchor(const Position& a, const Position& b) {
+    return a.sequence && a.sequence == b.sequence && a.uid == b.uid && a.offset == b.offset;
+}
+
+bool AtTarget(const SyncRecord& r, const wr_progress_t& c) {
+    return c.present && c.chapter_uid == r.local.uid && r.units >= 0 && c.chapter_offset == r.units;
+}
+
+bool Reconcile(SyncRecord& disk, const SyncRecord& sent, SyncOutcome outcome, const wr_progress_t& observed) {
+    if (!disk.pending || disk.known != sent.known || !SameProgress(disk.base, sent.base)) return false;
+    if (outcome == SyncOutcome::Conflict) {
+        disk.blocked = true;
+        return true;
+    }
+    if (outcome != SyncOutcome::Confirmed || !AtTarget(sent, observed)) return false;
+    // An in-flight acknowledgment advances the baseline for later turns
+    // but cannot acknowledge a newer page.
+    disk.known = true;
+    disk.base = observed;
+    disk.blocked = false;
+    disk.pending = !SameAnchor(disk.local, sent.local);
+    disk.reading_time = disk.pending ? std::max(0, disk.reading_time - sent.reading_time) : 0;
+    return true;
+}
+
+static bool ValidSync(const SyncRecord& r) {
+    const auto& p = r.local;
+    const auto& b = r.base;
+    return ValidSummary(p) && p.uid >= 0 && p.offset < kMaxTextBytes && p.updated >= 0 &&
+           r.units >= 0 && uint32_t(r.units) <= p.offset && r.chapter_idx > 0 &&
+           r.chapter_progress >= 0 && r.chapter_progress <= 100 && r.book_progress >= -1 &&
+           r.book_progress <= 100 && r.reading_time >= 0 && r.reading_time <= 600 &&
+           (!r.blocked || r.pending) && b.chapter_uid >= -1 && b.chapter_offset >= 0 &&
+           b.percent >= 0 && b.percent <= 100 && b.updated >= 0;
+}
+
+// WRQ1 is a write-ahead record for the WRP bookmark. Encode fixed-width words,
+// independently of struct padding, with both halves of each 64-bit timestamp.
+bool WriteSnapshot(FILE* f, const SyncRecord& r) {
+    if (!ValidSync(r)) return false;
+    const auto& p = r.local;
+    const auto& b = r.base;
+    const uint32_t flags = r.pending | (r.blocked << 1) | (r.known << 2) | (b.present << 3);
+    uint32_t w[] = {0x31515257, uint32_t(p.uid), p.offset, p.chapter, p.chapters, p.page, p.pages,
+                    p.sequence, uint32_t(p.updated), uint32_t(p.updated >> 32), flags, uint32_t(r.units),
+                    uint32_t(r.chapter_idx), uint32_t(r.chapter_progress), uint32_t(r.book_progress),
+                    uint32_t(r.reading_time), uint32_t(b.chapter_uid), uint32_t(b.chapter_idx),
+                    uint32_t(b.chapter_offset), uint32_t(b.percent), uint32_t(b.updated),
+                    uint32_t(b.updated >> 32), 0};
+    w[22] = Checksum(w, sizeof(w) - 4);
+    return std::fwrite(w, sizeof(w), 1, f) == 1;
+}
+
+bool ReadSnapshot(FILE* f, SyncRecord& out) {
+    uint32_t w[23]{};
+    if (std::fread(w, sizeof(w), 1, f) != 1 || !End(f) || w[0] != 0x31515257 || w[10] > 15 ||
+        w[22] != Checksum(w, sizeof(w) - 4)) return false;
+    SyncRecord r;
+    r.local = {int(w[1]), w[2], w[3], w[4], w[5], w[6], w[7], int64_t(w[8] | uint64_t(w[9]) << 32)};
+    r.pending = w[10] & 1;
+    r.blocked = w[10] & 2;
+    r.known = w[10] & 4;
+    r.units = int32_t(w[11]);
+    r.chapter_idx = int(w[12]);
+    r.chapter_progress = int(w[13]);
+    r.book_progress = int(w[14]);
+    r.reading_time = int(w[15]);
+    r.base = {bool(w[10] & 8), int32_t(w[16]), int32_t(w[17]), int32_t(w[18]), int32_t(w[19]),
+              int64_t(w[20] | uint64_t(w[21]) << 32)};
+    if (!ValidSync(r)) return false;
+    out = r;
+    return true;
+}
+
+SyncOutcome SyncOnce(wr_client_t* client, const Book& book, const SyncRecord& r, const char* timezone,
+                     const char* summary, const std::function<bool()>& guard,
+                     wr_progress_t& observed, wr_err_t& rc) {
+    rc = wr_book_get_progress(client, book.id.c_str(), &observed);
+    if (rc != WR_OK) return SyncOutcome::Retry;
+    if (AtTarget(r, observed)) return SyncOutcome::Confirmed;
+    // No last-writer-wins heuristic. A missing baseline permits creation only.
+    // Even equal timestamps can mask two different offsets or a remote reset.
+    const bool shelf_has_position = book.cloud_uid > 0 || book.cloud_index > 0 ||
+                                    book.cloud_offset > 0 || book.progress > 0;
+    if (r.blocked || (!observed.present && !r.known && shelf_has_position) ||
+        (r.known ? !SameProgress(r.base, observed) : observed.present))
+        return SyncOutcome::Conflict;
+    if (!ValidSync(r) || !guard()) return SyncOutcome::Stale;
+    wr_progress_update_t update{book.version, r.local.uid, r.chapter_idx, r.units,
+                                r.chapter_progress, r.book_progress, r.reading_time, summary, timezone};
+    rc = wr_book_update_progress(client, book.id.c_str(), &update);
+    if (rc != WR_OK) return SyncOutcome::Retry;
+    rc = wr_book_get_progress(client, book.id.c_str(), &observed);
+    return rc == WR_OK && AtTarget(r, observed) ? SyncOutcome::Confirmed : SyncOutcome::Unverified;
+}
+
 int64_t NormalizeTimestampSec(int64_t ts) {
     if (ts <= 0) return 0;
     return ts > 100000000000LL ? (ts / 1000LL) : ts;
@@ -626,6 +726,90 @@ void SortShelfByDefaultOrder(Shelf& shelf, std::vector<Position>& positions) {
     }
     shelf.swap(sorted_shelf);
     positions.swap(sorted_pos);
+}
+
+static bool CopyFileAtomically(const std::string& src, const std::string& dst) {
+    FILE* in = std::fopen(src.c_str(), "rb");
+    if (!in) return false;
+    const std::string tmp = dst + ".mig";
+    FILE* out = std::fopen(tmp.c_str(), "wb");
+    if (!out) {
+        std::fclose(in);
+        return false;
+    }
+    uint8_t buf[4096];
+    bool ok = true;
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (std::fwrite(buf, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (std::ferror(in) || std::ferror(out) || std::fflush(out) != 0 || fsync(fileno(out)) != 0) ok = false;
+    std::fclose(in);
+    if (std::fclose(out) != 0) ok = false;
+    if (ok && std::rename(tmp.c_str(), dst.c_str()) == 0) return true;
+    unlink(tmp.c_str());
+    return false;
+}
+
+static bool MergeDirectoryContents(const std::string& src, const std::string& dst, int depth) {
+    if (depth > 4) return false;
+    struct stat dst_st{};
+    if (stat(dst.c_str(), &dst_st) != 0) {
+        if (mkdir(dst.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    } else if (!S_ISDIR(dst_st.st_mode)) {
+        return false;
+    }
+    DIR* dir = opendir(src.c_str());
+    if (!dir) return false;
+    std::vector<std::string> entries;
+    while (auto* de = readdir(dir)) {
+        if (std::strcmp(de->d_name, ".") == 0 || std::strcmp(de->d_name, "..") == 0) continue;
+        entries.emplace_back(de->d_name);
+    }
+    closedir(dir);
+
+    bool all_ok = true;
+    for (const auto& name : entries) {
+        const std::string s = src + "/" + name;
+        const std::string d = dst + "/" + name;
+        struct stat st{};
+        if (stat(s.c_str(), &st) != 0) {
+            all_ok = false;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            struct stat dst_child{};
+            if (stat(d.c_str(), &dst_child) != 0 && errno == ENOENT) {
+                if (std::rename(s.c_str(), d.c_str()) == 0) continue;
+            }
+            if (!MergeDirectoryContents(s, d, depth + 1)) all_ok = false;
+        } else if (S_ISREG(st.st_mode)) {
+            struct stat dst_child{};
+            if (stat(d.c_str(), &dst_child) == 0) {
+                if (unlink(s.c_str()) != 0 && errno != ENOENT) all_ok = false;
+            } else if (std::rename(s.c_str(), d.c_str()) != 0) {
+                if (!CopyFileAtomically(s, d) || (unlink(s.c_str()) != 0 && errno != ENOENT)) all_ok = false;
+            }
+        }
+    }
+    if (all_ok && rmdir(src.c_str()) != 0 && errno != ENOENT) all_ok = false;
+    return all_ok;
+}
+
+bool MigrateWeReadDirectory(const std::string& src, const std::string& dst) {
+    if (src.empty() || dst.empty() || src == dst) return true;
+    struct stat src_st{};
+    if (stat(src.c_str(), &src_st) != 0) return errno == ENOENT;
+    if (!S_ISDIR(src_st.st_mode)) return true;
+
+    struct stat dst_st{};
+    if (stat(dst.c_str(), &dst_st) != 0 && errno == ENOENT) {
+        if (std::rename(src.c_str(), dst.c_str()) == 0) return true;
+    }
+    return MergeDirectoryContents(src, dst, 0);
 }
 
 bool WriteSnapshot(FILE* f, const Position& pos) {

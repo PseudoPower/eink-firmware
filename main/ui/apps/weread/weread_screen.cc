@@ -243,6 +243,9 @@ struct View {
     int local_book_progress = -1;
     std::string local_summary;
     bool session_progress_dirty = false;
+    bool applying_cloud = false, sync_conflict = false;
+    bool sync_due = true, sync_online = false;
+    uint32_t last_scan_ms = 0, poll_ms = 0;
     bool need_bg_cloud_check = false;
     bool auto_synced_banner = false;
     uint32_t last_active_ms = 0;
@@ -257,7 +260,7 @@ struct View {
     std::vector<int> stored_uids;
     bool epub_ready = false;
     std::string epub_path;
-    size_t batch_cached = 0;
+    size_t batch_cached = 0, offline_count = 0;
     size_t download_done = 0, download_total = 0;
     SaveTicket save;
     std::string catalog_status, source;
@@ -658,28 +661,24 @@ void AccumulateReadingTime() {
 }
 
 void MaybeAutoUploadProgress() {
-    if (!view.session_progress_dirty || (view.reader_flags & kNoAutoUpload) != 0) return;
-    if (view.account.empty() || !view.shelf || view.book >= view.shelf->size()) return;
-    if (view.position.uid < 0 || view.local_units < 0) return;
-    UploadRequest req;
-    req.account = view.account;
-    req.book = view.shelf->at(view.book);
-    req.local = view.position;
-    req.chapter_idx = view.local_chapter_idx;
-    req.units = view.local_units;
-    req.chapter_progress = view.local_chapter_progress;
-    req.book_progress = view.local_book_progress;
-    req.reading_time = view.session_reading_sec;
-    req.summary = view.local_summary;
-    if (view.cloud_checked) {
-        req.has_expected_cloud = true;
-        req.expected_cloud = view.cloud;
+    if (view.session_progress_dirty && !(view.reader_flags & kNoAutoUpload)) view.sync_due = true;
+}
+
+void PollSync() {
+    if (!view.shelf || view.account.empty() || (view.reader_flags & kNoAutoUpload) ||
+        (view.poll_ms && lv_tick_elaps(view.poll_ms) < 1000u)) return;
+    view.poll_ms = lv_tick_get();
+    const bool online = ProgressOnline();
+    if (online && !view.sync_online) view.sync_due = true;
+    view.sync_online = online;
+    if (!online || view.save || view.busy || view.cloud_open || view.confirm ||
+        (!view.sync_due && lv_tick_elaps(view.last_scan_ms) < 60000u)) return;
+    if (DrainProgressAsync(view.account, view.shelf)) {
+        view.sync_due = false;
+        view.last_scan_ms = lv_tick_get();
+        view.turns_since_upload = 0;
+        view.last_upload_ms = view.last_scan_ms;
     }
-    UploadProgressAsync(std::move(req));
-    view.session_progress_dirty = false;
-    view.session_reading_sec = 0;
-    view.turns_since_upload = 0;
-    view.last_upload_ms = lv_tick_get();
 }
 
 void Begin(Action action) {
@@ -757,7 +756,7 @@ void StartBatchCache(size_t count) {
     view.action = Action::CacheChapters;
     view.paused = view.retry = false;
     view.download_limit = count;
-    view.batch_cached = view.stored_uids.size();
+    view.batch_cached = view.offline_count;
     view.download_done = 0;
     view.download_total = count > 0 ? std::min(count, view.catalog->size()) : view.catalog->size();
     view.busy = Start(std::move(req));
@@ -785,6 +784,10 @@ void Remember(bool preserve_anchor = false, bool mark_dirty = true) {
         view.book >= view.shelf->size() || !view.layout.Pages()) return;
     const auto& ch = view.catalog->at(view.current);
     const int64_t prev_updated = view.position.updated;
+    // Only an observed empty record or an aligned reading position is a safe
+    // baseline. A query arriving after an offline turn must not rebase it.
+    const bool trusted = view.cloud_checked && (!view.cloud.present || view.applying_cloud ||
+        (view.cloud.chapter_uid == view.position.uid && view.local_units == view.cloud.chapter_offset));
     if (!preserve_anchor) {
         view.position = {ch.uid, view.layout.Start(view.page)};
         view.position.updated = prev_updated;
@@ -794,7 +797,8 @@ void Remember(bool preserve_anchor = false, bool mark_dirty = true) {
     view.position.chapters = view.catalog->size();
     view.position.page = view.page + 1;
     view.position.pages = view.layout.Pages();
-    view.position.sequence = ++view.sequence;
+    const bool resume_pending = !mark_dirty && !view.applying_cloud && view.session_progress_dirty;
+    if (!resume_pending) view.position.sequence = ++view.sequence;
     if (mark_dirty || view.position.updated <= 0) {
         const time_t now = std::time(nullptr);
         if (now >= 1700000000) {
@@ -818,10 +822,21 @@ void Remember(bool preserve_anchor = false, bool mark_dirty = true) {
         view.local_book_progress = -1;
     }
     view.local_summary = TrimUtf8Summary(view.chapter->text, view.position.offset);
+    if (resume_pending) return;
+    if (view.applying_cloud) {
+        view.session_progress_dirty = view.sync_conflict = false;
+        view.session_reading_sec = 0;
+    }
     if (mark_dirty) view.session_progress_dirty = true;
     view.latest = view.book;
     if (view.book < view.positions.size()) view.positions[view.book] = view.position;
-    view.save = SavePosition(view.account, view.shelf->at(view.book), view.position);
+    const auto mode = view.applying_cloud ? SaveMode::AdoptCloud : !mark_dirty ? SaveMode::Resume :
+                      (view.reader_flags & kNoAutoUpload) ? SaveMode::ManualOnly : SaveMode::Move;
+    SyncRecord record{view.position, view.local_units, view.local_chapter_idx, view.local_chapter_progress,
+                      view.local_book_progress, view.session_reading_sec, mode == SaveMode::Move};
+    record.known = trusted || (!mark_dirty && view.cloud_checked && AtTarget(record, view.cloud));
+    if (record.known) record.base = view.cloud;
+    view.save = SavePosition(view.account, view.shelf->at(view.book), record, mode);
     view.save_failed = !view.save;
 }
 
@@ -1507,7 +1522,7 @@ void ShowChapter(const Publication& result) {
         (orig_entry != Entry::Cloud) &&
         (old_chapter != nullptr ||
          (!(orig_entry == Entry::Resume && old_position.uid == view.catalog->at(view.target).uid) &&
-          !(orig_entry == Entry::First && old_position.uid < 0 && view.target == 0)));
+          !(old_position.uid < 0 && view.target == 0)));
     if (old_chapter) AccumulateReadingTime();
     view.chapter = result->chapter;
     view.current = view.target;
@@ -1556,7 +1571,10 @@ void ShowChapter(const Publication& result) {
         }
     }
 
-    if (!adopted_next && !RelayoutChapter(entry, true, moved_pos)) {
+    view.applying_cloud = orig_entry == Entry::Cloud;
+    const bool laid_out = adopted_next || RelayoutChapter(entry, true, moved_pos);
+    view.applying_cloud = false;
+    if (!laid_out) {
         view.position = old_position;
         view.current = old_index;
         view.chapter = old_chapter;
@@ -1609,7 +1627,9 @@ void LeaveReaderToCatalog() {
     view.chapter.reset();
     view.chapter_images.reset();
     view.layout = {};
-    view.message = view.catalog_status;
+    view.message = view.sync_conflict ? "云端位置有变，点进度选择" :
+                   view.session_progress_dirty && !(view.reader_flags & kNoAutoUpload) ?
+                   "本地进度待同步" : view.catalog_status;
     RequestDraw();
 }
 
@@ -1907,7 +1927,7 @@ void SelectBook(size_t index, bool resume = false) {
     view.local_chapter_progress = 0;
     view.local_book_progress = -1;
     view.local_summary.clear();
-    view.session_progress_dirty = false;
+    view.session_progress_dirty = view.sync_conflict = false;
     view.need_bg_cloud_check = false;
     view.auto_synced_banner = false;
     view.last_active_ms = 0;
@@ -1924,6 +1944,7 @@ void SelectBook(size_t index, bool resume = false) {
     view.catalog_page = 0;
     view.position = {};
     view.stored_uids.clear();
+    view.offline_count = 0;
     view.catalog_status.clear();
     Begin(Action::Catalog);
 }
@@ -2283,7 +2304,7 @@ void DrawDownloadPanel() {
     const auto& book = view.shelf->at(view.book);
     const size_t total = view.catalog->size();
     const bool downloading = view.busy && view.action == Action::CacheChapters;
-    const size_t cached = view.epub_ready ? total : downloading ? view.batch_cached : view.stored_uids.size();
+    const size_t cached = view.epub_ready ? total : downloading ? view.batch_cached : view.offline_count;
     const char* fmt = book.format == WR_FORMAT_TXT ? "TXT" : book.format == WR_FORMAT_PDF ? "PDF" : "EPUB";
 
     int y = 0;
@@ -2324,7 +2345,7 @@ void DrawDownloadPanel() {
     const int cw = kWidth - 2 * card_pad;
     PosText(card, book.title, card_pad, cy, cw, UiSy(34), UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(38);
-    PosText(card, std::string("格式: ") + fmt + "  ·  按章缓存: " + std::to_string(cached) + " / " +
+    PosText(card, std::string("格式: ") + fmt + "  ·  完整下载: " + std::to_string(cached) + " / " +
                       std::to_string(total) + " 章",
             card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
@@ -3323,6 +3344,8 @@ void DrawSettingsPage() {
     SheetButton(body, auto_upload ? "云端同步: 自动" : "云端同步: 手动", half_full + kGap, y,
                 kWidth - half_full - kGap, row_h, auto_upload, [](lv_event_t*) {
         view.reader_flags ^= kNoAutoUpload;
+        if (view.reader_flags & kNoAutoUpload) CancelUploads();
+        else view.sync_due = true;
         SaveReaderFlags(view.reader_flags);
         RequestDraw();
     });
@@ -3563,7 +3586,7 @@ void Draw() {
     Text(body, heading, 0, (kButton - height) / 2, available, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     int status_width = kWidth;
     if (view.in_catalog && view.catalog && !view.busy && !view.library_open &&
-        (view.catalog_online || view.cloud_checked || view.shelf->at(view.book).cloud_uid > 0)) {
+        (view.session_progress_dirty || view.catalog_online || view.cloud_checked || view.shelf->at(view.book).cloud_uid > 0)) {
         const int w = UiSx(84);
         SheetButton(body, "进度", kWidth - w, kButton + kGap, w, kTop - kButton - kGap, false, [](lv_event_t*) {
             view.cloud_open = true;
@@ -3589,13 +3612,34 @@ void Draw() {
 
 void Update() {
     if (view.standby_paused) return;
+    PollSync();
     UploadNotice notice;
-    if (TakeUploadNotice(notice) && notice.uploaded) {
-        UpdateBookCloudState(notice.book_id, notice.book_version, notice.cloud);
-        if (!view.chapter || view.cloud_open) view.dirty = true;
+    while (TakeUploadNotice(notice)) {
+        if (notice.account != view.account || !view.shelf) continue;
+        const bool here = view.book < view.shelf->size() && view.in_catalog &&
+                          view.shelf->at(view.book).id == notice.book_id &&
+                          view.shelf->at(view.book).version == notice.book_version &&
+                          SameAnchor(view.position, notice.local);
+        if (notice.outcome == SyncOutcome::Confirmed || notice.outcome == SyncOutcome::Conflict) {
+            UpdateBookCloudState(notice.book_id, notice.book_version, notice.cloud);
+            view.sync_due = true;  // check other pending books
+            if (here) {
+                view.sync_conflict = notice.outcome == SyncOutcome::Conflict;
+                if (!view.sync_conflict) {
+                    view.session_progress_dirty = false;
+                    view.session_reading_sec = 0;
+                }
+                if (!view.chapter && !view.busy && !view.download_open)
+                    view.message = view.sync_conflict ? "云端位置有变，点进度选择" : "已同步到微信读书云端";
+            }
+            if (!view.chapter || view.cloud_open) view.dirty = true;
+        } else if (here && !view.chapter && !view.busy && !view.download_open) {
+            view.message = "云端尚未确认，稍后自动重试";
+            view.dirty = true;
+        }
     }
     CloudCheckNotice check;
-    if (TakeCloudCheckNotice(check)) {
+    if (TakeCloudCheckNotice(check) && check.account == view.account) {
         UpdateBookCloudState(check.book_id, check.book_version, check.cloud);
         if (view.chapter && view.catalog && !view.busy && view.shelf && view.book < view.shelf->size() &&
             !view.session_progress_dirty && !(view.reader_flags & kNoAutoUpload) && !view.library_open) {
@@ -3611,6 +3655,7 @@ void Update() {
                             view.position.uid = check.cloud.chapter_uid;
                             view.position.offset = anchor;
                             view.position.updated = NormalizeTimestampSec(check.cloud.updated);
+                            view.applying_cloud = true;
                             if (target_page != view.page) {
                                 view.page = target_page;
                                 Remember(true, false);
@@ -3619,6 +3664,7 @@ void Update() {
                             } else {
                                 Remember(true, false);
                             }
+                            view.applying_cloud = false;
                         }
                     } else {
                         view.auto_synced_banner = true;
@@ -3643,12 +3689,13 @@ void Update() {
                 UpdateBookCloudState(b.id, b.version, result->cloud);
             }
             if (result->handoff) {
+                view.sync_conflict = false;
                 view.session_progress_dirty = false;
                 view.session_reading_sec = 0;
                 view.turns_since_upload = 0;
                 view.last_upload_ms = lv_tick_get();
                 if (view.message.empty()) view.message = "已同步到微信读书云端";
-            } else if (CloudAligned()) {
+            } else if (view.action == Action::Progress && CloudAligned()) {
                 view.message = "已核实，两端位置一致";
             }
             view.dirty = true;
@@ -3708,6 +3755,7 @@ void Update() {
                     view.cache_mount = result->mount;
                     view.free_bytes = result->free_bytes;
                     view.stored_uids = result->stored_uids;
+                    view.offline_count = result->offline_uids.size();
                     view.epub_ready = result->epub_ready;
                     view.epub_path = result->epub_path;
                 }
@@ -3735,6 +3783,7 @@ void Update() {
             view.images = result->qr ? result : nullptr;
             if (result->shelf) {
                 view.shelf = result->shelf;
+                if (result->done) view.sync_due = true;
                 view.positions = result->positions;
                 RecomputeLatest();
             }
@@ -3748,7 +3797,11 @@ void Update() {
                 }
                 if (view.position.sequence != result->position.sequence) view.local_units = -1;
                 view.position = result->position;
+                view.sequence = std::max(view.sequence, view.position.sequence);
+                view.session_progress_dirty = result->pending_sync;
+                view.sync_conflict = result->sync_conflict;
                 view.stored_uids = result->stored_uids;
+                view.offline_count = result->offline_uids.size();
                 view.epub_ready = result->epub_ready;
                 view.epub_path = result->epub_path;
                 view.catalog_online = result->online;
@@ -3759,12 +3812,16 @@ void Update() {
                     view.catalog_status = "云端  ·  第 " + std::to_string(remote + 1) + " 章  ·  点进度查看";
                     view.message = view.catalog_status;
                 }
+                if (view.session_progress_dirty) {
+                    view.catalog_status = view.sync_conflict ? "云端位置有变，点进度选择" : "本地进度待同步";
+                    view.message = view.catalog_status;
+                }
                 if (first_catalog) {
                     const size_t resume = view.ResumeIndex();
                     if (resume != SIZE_MAX) view.catalog_page = resume / view.Rows();
                 }
                 const auto index = view.ResumeIndex();
-                const bool auto_sync = (view.reader_flags & kNoAutoUpload) == 0;
+                const bool auto_sync = !view.session_progress_dirty && !(view.reader_flags & kNoAutoUpload);
                 const wr_progress_t shelf_cloud = (view.shelf && view.book < view.shelf->size())
                                                       ? ShelfCloudHint(view.shelf->at(view.book))
                                                       : wr_progress_t{};
@@ -3793,8 +3850,10 @@ void Update() {
                         ReadChapter(remote, Entry::Cloud);
                     } else if (index != SIZE_MAX) {
                         ReadChapter(index, Entry::Resume);
-                    } else if (remote != SIZE_MAX) {
+                    } else if (remote != SIZE_MAX && !view.session_progress_dirty) {
                         ReadChapter(remote, Entry::Cloud);
+                    } else if (view.session_progress_dirty) {
+                        view.message = "本地进度与目录不匹配，请核对";
                     } else if (!view.catalog->empty()) {
                         ReadChapter(0, Entry::First);
                     } else {
@@ -3860,6 +3919,7 @@ void Power(UiPagePowerEvent event) {
         DropReaderFont(false);
     } else if (event == UiPagePowerEvent::ResumeViews) {
         view.standby_paused = false;
+        view.sync_due = true;
         const bool interrupted = view.resume_interrupted;
         const Action resume_action = view.resume_action;
         view.resume_interrupted = false;

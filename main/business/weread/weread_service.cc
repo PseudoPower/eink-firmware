@@ -5,6 +5,7 @@
 #include <ctime>
 #include <esp_vfs_fat.h>
 #include <dirent.h>
+#include <deque>
 #include <mutex>
 #include <new>
 #include <sys/stat.h>
@@ -42,15 +43,40 @@ using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
 using Client = std::unique_ptr<wr_client_t, decltype(&wr_client_destroy)>;
 using Port = std::unique_ptr<wr_hal_esp32_t, decltype(&wr_hal_esp32_destroy)>;
 
-std::atomic<bool> upload_cancel{false};
 std::mutex upload_sock_mutex;
 int upload_socket = -1;
 std::mutex upload_notice_mutex;
-UploadNotice pending_upload_notice;
-bool has_upload_notice = false;
+std::deque<UploadNotice> upload_notices;
+std::mutex position_mutex;  // never held across a network call
+std::atomic<unsigned> upload_epoch{0};
+std::atomic<bool> draining{false}, scan_needed{true};
 std::mutex check_notice_mutex;
 CloudCheckNotice pending_check_notice;
 bool has_check_notice = false;
+std::mutex migrate_mutex;
+unsigned migrated_mount = 0;
+
+void EnsureLegacyMigrated(unsigned mount) {
+#if !CONFIG_METALIO_LINKUI
+    if (!mount || SdAccessIsQuiescing()) return;
+    std::lock_guard<std::mutex> lock(migrate_mutex);
+    if (migrated_mount == mount) return;
+    SdAccessTransaction access;
+    if (!access || SdAccessIsQuiescing() || mount != SdAccessMountGeneration()) return;
+    bool all_ok = true;
+    bool attempted = false;
+    for (const char* legacy : {SD_PATH_WEREAD_LEGACY, SD_APP_ROOT "/weread"}) {
+        struct stat st{};
+        if (stat(legacy, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        attempted = true;
+        if (!MigrateWeReadDirectory(legacy, SD_PATH_WEREAD)) all_ok = false;
+    }
+    if (attempted) ESP_LOGI(kTag, "legacy weread dir migration ok=%d", int(all_ok));
+    if (all_ok) migrated_mount = mount;
+#else
+    (void)mount;
+#endif
+}
 
 std::string LocalTimeZoneOffset() {
     const time_t now = std::time(nullptr);
@@ -187,6 +213,7 @@ struct Job {
     std::string name, account;
     unsigned mount = 0;
     Position position;
+    SyncRecord sync;
     int font_mode = -1, reader_flags = -1;
 
     static bool Cancelled(void* ctx) { return static_cast<Job*>(ctx)->stop.load(); }
@@ -214,6 +241,8 @@ struct Job {
         result->name = name;
         result->message = message;
         result->position = position;
+        result->pending_sync = sync.pending;
+        result->sync_conflict = sync.blocked;
         result->font_mode = font_mode;
         result->reader_flags = reader_flags;
         result->done = done;
@@ -238,8 +267,11 @@ struct Job {
     std::string Folder() const { return std::string(SD_PATH_WEREAD) + "/" + account; }
 
     bool EnsureFolder() const {
-        return !account.empty() && MediaReady() && SdEnsureDirectory(SD_PATH_SYSTEM) == 1 &&
-               SdEnsureDir(SD_PATH_WEREAD) && SdEnsureDir(Folder().c_str());
+        if (account.empty() || !MediaReady()) return false;
+#if CONFIG_METALIO_LINKUI
+        if (SdEnsureDirectory(SD_PATH_SYSTEM) != 1) return false;
+#endif
+        return SdEnsureDir(SD_PATH_WEREAD) && SdEnsureDir(Folder().c_str());
     }
 
     bool PrepareClientCache(wr_client_t* client) const {
@@ -388,9 +420,15 @@ struct Job {
             const auto rich = WrcKey(book, ch.uid);
             bool exists = match(plain);
             if (match(plain + ".bak")) exists = true;
-            if (!rich.empty() && match(rich + ".wrc")) exists = true;
+            if (!rich.empty() && match(rich + ".wrc")) {
+                exists = true;
+                r.offline_uids.push_back(ch.uid);
+            }
             if (exists) r.stored_uids.push_back(ch.uid);
         }
+        auto& offline = r.offline_uids;
+        std::sort(offline.begin(), offline.end());
+        offline.erase(std::unique(offline.begin(), offline.end()), offline.end());
         auto& ids = r.stored_uids;
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -459,11 +497,87 @@ struct Job {
             }
             if (!item.cache_bytes) continue;
             r->cache_bytes += item.cache_bytes;
-            r->library.push_back({i, item.epub_ready ? chapters.size() : item.stored_uids.size(),
+            r->library.push_back({i, item.epub_ready ? chapters.size() : item.offline_uids.size(),
                                   chapters.size(), item.cache_bytes, item.epub_ready});
         }
         if (incomplete || !MediaReady()) r->message = "部分目录无法读取";
         Publish(r);
+    }
+
+    std::string MarkPath(const std::string& key) const { return Folder() + "/pos-" + key; }
+
+    // Caller holds position_mutex. A committed queue record can be one save
+    // ahead of WRP after power loss. Repair the bookmark before sending it.
+    bool LoadMark(const std::string& key, Position& p, SyncRecord& record) const {
+        const auto path = MarkPath(key);
+        bool found = Load(path + ".wrp", p);
+        if (!Load(path + ".wrq", record)) return found;
+        if (!found || record.local.sequence > p.sequence) {
+            p = record.local;
+            found = true;
+            if (!Store(path + ".wrp", p)) record.blocked = record.pending;
+        } else if (!SameAnchor(p, record.local)) {
+            record = {};
+        }
+        return found;
+    }
+
+    bool SaveMark(const std::string& key, SyncRecord next, SaveMode mode) const {
+        std::lock_guard<std::mutex> lock(position_mutex);
+        const auto path = MarkPath(key);
+        SyncRecord previous;
+        const bool had = Load(path + ".wrq", previous);
+        if (mode == SaveMode::Move || mode == SaveMode::Resume) {
+            if (had && (previous.pending || !next.known)) {
+                next.base = previous.base;
+                next.known = previous.known;
+            }
+            if (had && previous.pending) {
+                if (mode == SaveMode::Resume && (next.local.uid != previous.local.uid ||
+                                                 next.local.offset != previous.local.offset)) return false;
+                next.pending = true;
+                next.blocked = previous.blocked;
+                next.reading_time = std::max(previous.reading_time, next.reading_time);
+            }
+        }
+        // Keep local reading usable even when conversion or a queue write fails.
+        const bool queued = next.units >= 0 && Store(path + ".wrq", next);
+        const bool saved = Store(path + ".wrp", next.local);
+        if (queued && next.pending) scan_needed.store(true);
+        return saved && queued;
+    }
+
+    bool MatchesCard(const std::string& key, const SyncRecord& sent, bool automatic) const {
+        std::lock_guard<std::mutex> lock(position_mutex);
+        Position p;
+        SyncRecord disk;
+        const auto path = MarkPath(key);
+        if (!MediaReady() || !Load(path + ".wrp", p) || !SameAnchor(p, sent.local)) return false;
+        if (!automatic) return true;
+        if (!Load(path + ".wrq", disk) || !disk.pending || disk.blocked ||
+            !SameAnchor(disk.local, p) || disk.units != sent.units) return false;
+        // Charge elapsed time at most once across a lost response or reset.
+        if (!disk.reading_time) return true;
+        disk.reading_time = 0;
+        return Store(path + ".wrq", disk);
+    }
+
+    bool FinishSync(const std::string& key, const SyncRecord& sent, SyncOutcome outcome,
+                    const wr_progress_t& observed, bool automatic) const {
+        std::lock_guard<std::mutex> lock(position_mutex);
+        const auto path = MarkPath(key);
+        Position p;
+        SyncRecord disk;
+        if (!LoadMark(key, p, disk)) return false;
+        const bool exact = SameAnchor(p, sent.local);
+        if (!automatic) {
+            if (!exact) return false;
+            disk = sent;
+        }
+        if (!Reconcile(disk, sent, outcome, observed)) return false;
+        if (!Store(path + ".wrq", disk)) return false;
+        if (!exact && disk.pending) scan_needed.store(true);
+        return exact;
     }
 
     void LoadPositions(Result& r) const {
@@ -473,9 +587,17 @@ struct Job {
         for (size_t i = 0; i < r.shelf->size() && MediaReady(); ++i) {
             const auto key = BookKey(r.shelf->at(i));
             const auto name = "pos-" + key + ".wrp";
-            if (key.empty() || (!Has(files, name) && !Has(files, name + ".bak"))) continue;
+            const auto queue = "pos-" + key + ".wrq";
+            if (key.empty() || (!Has(files, name) && !Has(files, name + ".bak") &&
+                                !Has(files, queue) && !Has(files, queue + ".bak"))) continue;
             auto& pos = r.positions[i];
-            if (!Load(Folder() + "/" + name, pos) || pos.chapter) continue;
+            {
+                std::lock_guard<std::mutex> lock(position_mutex);
+                SyncRecord record;
+                if (!LoadMark(key, pos, record)) continue;
+                if (record.pending && !record.blocked) scan_needed.store(true);
+                if (pos.chapter) continue;
+            }
             // WRP1 has no display summary. Only read the TOC for these legacy bookmarks.
             Catalog toc;
             if (!Load(Folder() + "/toc-" + key + ".jsonl", toc)) continue;
@@ -502,64 +624,35 @@ struct Job {
             return;
         }
         auto r = Status("");
-        const auto rc = LoadProgress(client, *r);
+        wr_err_t rc = WR_OK;
+        if (request.action != Action::Handoff) {
+            rc = LoadProgress(client, *r);
+        } else {
+            const auto key = BookKey(request.book);
+            SyncRecord sent{request.local, request.units, request.chapter_idx, request.chapter_progress,
+                            request.book_progress, request.reading_time, true, false, true, request.expected};
+            const auto tz = LocalTimeZoneOffset();
+            const auto outcome = SyncOnce(client, request.book, sent, tz.c_str(), request.summary.c_str(),
+                [&] { return !stop.load() && !key.empty() && MatchesCard(key, sent, false); }, r->cloud, rc);
+            r->cloud_checked = rc == WR_OK;
+            if (outcome == SyncOutcome::Confirmed) {
+                r->handoff = FinishSync(key, sent, outcome, r->cloud, false);
+                r->message = r->handoff ? "已同步到微信读书云端" : "云端已确认，请重新核对本地进度";
+            } else if (outcome == SyncOutcome::Unverified) {
+                r->message = "云端尚未确认，请稍后核对";
+            } else if (outcome == SyncOutcome::Conflict) {
+                r->message = "云端位置有变，请重新核对";
+            } else if (outcome == SyncOutcome::Stale) {
+                r->message = "本地进度已变化，请重新打开";
+            }
+        }
         if (rc != WR_OK) {
             if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN) {
                 wr_client_logout_local(client);
                 account.clear();
                 name.clear();
             }
-            r->message = Explain(rc);
-        } else if (request.action == Action::Handoff) {
-            // Refresh once more after confirmation. Never silently overwrite a
-            // new phone position or send data not yet committed to this card.
-            const auto key = BookKey(request.book);
-            Position saved;
-            if (!SameProgress(request.expected, r->cloud)) {
-                r->message = "云端位置有变，请重新核对";
-            } else if (!request.local.sequence || request.units < 0 || key.empty() ||
-                       !Load(Folder() + "/pos-" + key + ".wrp", saved) ||
-                       saved.sequence != request.local.sequence || saved.uid != request.local.uid ||
-                       saved.offset != request.local.offset) {
-                r->message = "本地进度已变化，请重新打开";
-            } else {
-                const std::string tz = LocalTimeZoneOffset();
-                wr_progress_update_t upd{};
-                upd.book_version = request.book.version;
-                upd.chapter_uid = saved.uid;
-                upd.chapter_idx = request.chapter_idx > 0 ? request.chapter_idx : int(saved.chapter);
-                upd.chapter_offset = request.units;
-                upd.chapter_progress = std::clamp(request.chapter_progress, 0, 100);
-                upd.progress = std::clamp(request.book_progress, -1, 100);
-                upd.reading_time = std::clamp(request.reading_time, 0, 600);
-                upd.summary = request.summary.c_str();
-                upd.timezone = tz.c_str();
-                const auto urc = wr_book_update_progress(client, request.book.id.c_str(), &upd);
-                ESP_LOGI(kTag, "progress upload=%d seq=%u units=%d pct=%d", int(urc),
-                         unsigned(saved.sequence), int(request.units), int(upd.progress));
-                if (urc == WR_OK) {
-                    const auto verify_rc = LoadProgress(client, *r);
-                    if (verify_rc != WR_OK || !r->cloud.present || r->cloud.chapter_uid != saved.uid) {
-                        r->cloud_checked = true;
-                        r->cloud.present = true;
-                        r->cloud.chapter_uid = saved.uid;
-                        r->cloud.chapter_idx = upd.chapter_idx;
-                        r->cloud.chapter_offset = request.units;
-                        if (upd.progress >= 0) r->cloud.percent = upd.progress;
-                        const time_t now = std::time(nullptr);
-                        r->cloud.updated = now >= 1700000000 ? static_cast<int64_t>(now) : saved.updated;
-                    }
-                    r->handoff = true;
-                    r->message = "已同步到微信读书云端";
-                } else if (urc == WR_ERR_AUTH_EXPIRED || urc == WR_ERR_NOT_LOGGED_IN) {
-                    wr_client_logout_local(client);
-                    account.clear();
-                    name.clear();
-                    r->message = Explain(urc);
-                } else {
-                    r->message = Explain(urc);
-                }
-            }
+            if (r->message.empty()) r->message = Explain(rc);
         }
         Publish(r);
     }
@@ -704,6 +797,7 @@ struct Job {
             } else {
                 final->catalog = rows;
                 final->stored_uids.clear();
+                final->offline_uids.clear();
                 final->scanned = final->epub_ready = false;
                 final->epub_path.clear();
                 final->cache_bytes = 0;
@@ -890,7 +984,7 @@ struct Job {
             Publish(Status("无法读取缓存，请检查 SD 卡"));
             return;
         }
-        auto& stored_uids = state->stored_uids;
+        const auto& stored_uids = state->offline_uids;
         const auto todo = MissingChapters(chapters, stored_uids, request.first, request.count);
         if (state->epub_ready || todo.empty()) {
             state->message = "目标章节均已缓存";
@@ -1093,6 +1187,7 @@ struct Job {
 
     void Run() {
         mount = SdAccessMountGeneration();
+        EnsureLegacyMigrated(mount);
         wr_hal_esp32_cfg_t cfg{};
         cfg.nvs_namespace = "weread";
         cfg.use_psram = true;
@@ -1110,7 +1205,7 @@ struct Job {
         Client client(wr_client_create(&hal, &config), wr_client_destroy);
         if (!client) throw std::bad_alloc();
         if (request.action == Action::Logout) {
-            upload_cancel.store(true);
+            ++upload_epoch;
             wr_client_logout_local(client.get());
             char buf[WR_MAX_TOKEN_LEN] = {};
             bool failed = false;
@@ -1178,7 +1273,10 @@ struct Job {
             if (request.action == Action::Read || request.action == Action::Prefetch) {
                 Read(client.get(), key);
             } else {
-                Load(Folder() + "/pos-" + key + ".wrp", position);
+                {
+                    std::lock_guard<std::mutex> lock(position_mutex);
+                    LoadMark(key, position, sync);
+                }
                 Sync<Catalog>(client.get(), Folder() + "/toc-" + key + ".jsonl");
             }
         } else {
@@ -1191,20 +1289,21 @@ struct Job {
 std::shared_ptr<Job> current;
 }  // namespace
 
-SaveTicket SavePosition(const std::string& account, const Book& book, Position position) try {
+SaveTicket SavePosition(const std::string& account, const Book& book, SyncRecord record, SaveMode mode) try {
     if (account.size() != 32 || account.find_first_not_of("0123456789abcdef") != std::string::npos ||
-        book.id.empty() || position.uid < 0) return {};
+        book.id.empty() || record.local.uid < 0) return {};
     auto ticket = std::make_shared<std::atomic<SaveState>>(SaveState::Pending);
     const auto mount = SdAccessMountGeneration();
     // Never attach this write to current. Back or a new chapter cancels only the read.
-    if (!TaskExecutor::Schedule([ticket, account, book, mount, position] {
+    if (!TaskExecutor::Schedule([ticket, account, book, mount, record, mode] {
         bool ok = false;
         try {
+            EnsureLegacyMigrated(mount);
             Job job;
             job.mount = mount;
             job.account = account;
             const auto key = BookKey(book);
-            ok = !key.empty() && job.Store(job.Folder() + "/pos-" + key + ".wrp", position);
+            ok = !key.empty() && job.SaveMark(key, record, mode);
         } catch (const std::bad_alloc&) {}
         ticket->store(ok ? SaveState::Saved : SaveState::Failed);
         if (!ok) ESP_LOGW(kTag, "position save failed");
@@ -1232,17 +1331,24 @@ void SaveReaderFlags(int flags) try {
 } catch (const std::bad_alloc&) {}
 
 void CancelUploads() {
-    upload_cancel.store(true);
+    ++upload_epoch;
+    {
+        std::lock_guard<std::mutex> lock(upload_notice_mutex);
+        upload_notices.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(check_notice_mutex);
+        has_check_notice = false;
+    }
     std::lock_guard<std::mutex> lock(upload_sock_mutex);
     if (upload_socket >= 0) shutdown(upload_socket, SHUT_RDWR);
 }
 
 bool TakeUploadNotice(UploadNotice& out) {
     std::lock_guard<std::mutex> lock(upload_notice_mutex);
-    if (!has_upload_notice) return false;
-    out = std::move(pending_upload_notice);
-    pending_upload_notice = {};
-    has_upload_notice = false;
+    if (upload_notices.empty()) return false;
+    out = std::move(upload_notices.front());
+    upload_notices.pop_front();
     return true;
 }
 
@@ -1255,146 +1361,121 @@ bool TakeCloudCheckNotice(CloudCheckNotice& out) {
     return true;
 }
 
+namespace {
+template<class Work>
+void WithSession(const std::string& account, unsigned epoch, Work work) {
+    if (epoch != upload_epoch.load() || !ProgressOnline()) return;
+    PowerNeedHold network(PowerNeed::ForegroundNetwork);
+    FirmwareMemoryDemand demand(128 * 1024);
+    wr_hal_esp32_cfg_t cfg{};
+    cfg.nvs_namespace = "weread";
+    cfg.use_psram = true;
+    cfg.request_ctx = &epoch;
+    cfg.cancelled = [](void* ctx) { return upload_epoch.load() != *static_cast<unsigned*>(ctx); };
+    cfg.socket_changed = [](void*, int fd) {
+        std::lock_guard<std::mutex> lock(upload_sock_mutex);
+        upload_socket = fd;
+    };
+    Port port(wr_hal_esp32_create(&cfg), wr_hal_esp32_destroy);
+    if (!port) return;
+    wr_hal_t hal{};
+    wr_hal_esp32_fill(port.get(), &hal);
+    hal.malloc_fn = Allocate;
+    hal.realloc_fn = Resize;
+    wr_config_t config{};
+    config.timeout_ms = 6000;
+    Client client(wr_client_create(&hal, &config), wr_client_destroy);
+    if (!client || !wr_client_is_logged_in(client.get())) return;
+    wr_session_t session{};
+    wr_client_get_session(client.get(), &session);
+    if (Key(session.vid) != account) return;
+
+    if (epoch == upload_epoch.load()) work(client.get());
+}
+
+void Drain(wr_client_t* client, const std::string& account, const Shelf& shelf, unsigned epoch, unsigned mount) {
+    Job job;
+    job.mount = mount;
+    job.account = account;
+    Job::Files files;
+    scan_needed.store(false);
+    if (!job.ListFiles(files, true)) {
+        scan_needed.store(true);
+        return;
+    }
+    // Rotate the start point so an unavailable book cannot starve others.
+    static size_t cursor = 0;
+    for (size_t n = 0; n < shelf.size(); ++n) {
+        const size_t index = (cursor + n) % shelf.size();
+        const auto& book = shelf[index];
+        const auto key = BookKey(book);
+        const auto name = "pos-" + key + ".wrq";
+        if (key.empty() || (!Job::Has(files, name) && !Job::Has(files, name + ".bak"))) continue;
+        SyncRecord sent;
+        {
+            std::lock_guard<std::mutex> lock(position_mutex);
+            Position p;
+            if (!job.LoadMark(key, p, sent) || !sent.pending || sent.blocked) continue;
+        }
+        auto active = [&] { return epoch == upload_epoch.load() && job.MediaReady() && ProgressOnline(); };
+        scan_needed.store(true);
+        if (!active()) return;
+        wr_progress_t observed{};
+        wr_err_t rc = WR_OK;
+        const auto tz = LocalTimeZoneOffset();
+        const auto outcome = SyncOnce(client, book, sent, tz.c_str(), "",
+            [&] { return active() && job.MatchesCard(key, sent, true) && active(); }, observed, rc);
+        cursor = index + 1;
+        if (!active()) return;
+        const bool committed = job.FinishSync(key, sent, outcome, observed, true);
+        ESP_LOGI(kTag, "sync result=%d rc=%d seq=%u committed=%d", int(outcome), int(rc),
+                 unsigned(sent.local.sequence), int(committed));
+        if (committed || outcome == SyncOutcome::Unverified || outcome == SyncOutcome::Retry) {
+            std::lock_guard<std::mutex> lock(upload_notice_mutex);
+            if (upload_notices.size() >= 16) upload_notices.pop_front();
+            upload_notices.push_back({account, book.id, book.version, sent.local, observed, outcome});
+        }
+        // One network operation per task, so foreground reads get a turn.
+        return;
+    }
+}
+}  // namespace
+
+bool ProgressOnline() { return Board::GetInstance().IsNetworkReady(); }
+
 void CheckProgressAsync(const std::string& account, const Book& book) try {
-    if (account.size() != 32 || account.find_first_not_of("0123456789abcdef") != std::string::npos ||
-        book.id.empty()) return;
-    if (!Board::GetInstance().IsNetworkReady()) return;
-    upload_cancel.store(false);
-    TaskExecutor::Schedule([account, book] {
-        if (upload_cancel.load() || !Board::GetInstance().IsNetworkReady()) return;
+    if (!ValidHexKey(account) || book.id.empty() || !ProgressOnline()) return;
+    TaskExecutor::Schedule([account, book, epoch = upload_epoch.load()] {
         try {
-            PowerNeedHold network(PowerNeed::ForegroundNetwork);
-            FirmwareMemoryDemand demand(128 * 1024);
-            wr_hal_esp32_cfg_t cfg{};
-            cfg.nvs_namespace = "weread";
-            cfg.use_psram = true;
-            cfg.cancelled = [](void*) { return upload_cancel.load(); };
-            cfg.socket_changed = [](void*, int fd) {
-                std::lock_guard<std::mutex> lock(upload_sock_mutex);
-                upload_socket = fd;
-            };
-            Port port(wr_hal_esp32_create(&cfg), wr_hal_esp32_destroy);
-            if (!port) return;
-            wr_hal_t hal{};
-            wr_hal_esp32_fill(port.get(), &hal);
-            hal.malloc_fn = Allocate;
-            hal.realloc_fn = Resize;
-            wr_config_t config{};
-            config.timeout_ms = 6000;
-            Client client(wr_client_create(&hal, &config), wr_client_destroy);
-            if (!client || !wr_client_is_logged_in(client.get())) return;
-            wr_session_t session{};
-            wr_client_get_session(client.get(), &session);
-            if (Key(session.vid) != account) return;
-
-            wr_progress_t cur{};
-            const auto rc = wr_book_get_progress(client.get(), book.id.c_str(), &cur);
-            if (rc == WR_OK && !upload_cancel.load()) {
-                CloudCheckNotice notice;
-                notice.book_id = book.id;
-                notice.book_version = book.version;
-                notice.cloud = cur;
-                {
-                    std::lock_guard<std::mutex> lock(check_notice_mutex);
-                    pending_check_notice = std::move(notice);
-                    has_check_notice = true;
-                }
+            WithSession(account, epoch, [&](wr_client_t* client) {
+                wr_progress_t cur{};
+                if (wr_book_get_progress(client, book.id.c_str(), &cur) != WR_OK ||
+                    epoch != upload_epoch.load()) return;
+                std::lock_guard<std::mutex> lock(check_notice_mutex);
+                pending_check_notice = {account, book.id, book.version, cur};
+                has_check_notice = true;
                 ESP_LOGI(kTag, "cloud-check=0 present=%d", int(cur.present));
-            }
+            });
         } catch (const std::bad_alloc&) {}
     }, TaskDomain::WeRead);
 } catch (const std::bad_alloc&) {}
 
-void UploadProgressAsync(UploadRequest req) try {
-    if (req.account.size() != 32 || req.account.find_first_not_of("0123456789abcdef") != std::string::npos ||
-        req.book.id.empty() || req.local.uid < 0 || req.units < 0) return;
-    if (!Board::GetInstance().IsNetworkReady()) return;
-    upload_cancel.store(false);
-    TaskExecutor::Schedule([req = std::move(req)] {
-        if (upload_cancel.load() || !Board::GetInstance().IsNetworkReady()) return;
+bool DrainProgressAsync(const std::string& account, std::shared_ptr<const Shelf> shelf) try {
+    if (!scan_needed.load()) return true;
+    if (!ValidHexKey(account) || !shelf || shelf->empty() || !ProgressOnline() || draining.exchange(true))
+        return false;
+    if (TaskExecutor::Schedule([account, shelf, epoch = upload_epoch.load(), mount = SdAccessMountGeneration()] {
         try {
-            PowerNeedHold network(PowerNeed::ForegroundNetwork);
-            FirmwareMemoryDemand demand(128 * 1024);
-            wr_hal_esp32_cfg_t cfg{};
-            cfg.nvs_namespace = "weread";
-            cfg.use_psram = true;
-            cfg.cancelled = [](void*) { return upload_cancel.load(); };
-            cfg.socket_changed = [](void*, int fd) {
-                std::lock_guard<std::mutex> lock(upload_sock_mutex);
-                upload_socket = fd;
-            };
-            Port port(wr_hal_esp32_create(&cfg), wr_hal_esp32_destroy);
-            if (!port) return;
-            wr_hal_t hal{};
-            wr_hal_esp32_fill(port.get(), &hal);
-            hal.malloc_fn = Allocate;
-            hal.realloc_fn = Resize;
-            wr_config_t config{};
-            config.timeout_ms = 6000;
-            Client client(wr_client_create(&hal, &config), wr_client_destroy);
-            if (!client || !wr_client_is_logged_in(client.get())) return;
-            wr_session_t session{};
-            wr_client_get_session(client.get(), &session);
-            if (Key(session.vid) != req.account) return;
-
-            // Conflict guard: never silently overwrite a newer phone reading position.
-            wr_progress_t cur{};
-            const auto get_rc = wr_book_get_progress(client.get(), req.book.id.c_str(), &cur);
-            if (get_rc != WR_OK || upload_cancel.load()) return;
-            const int64_t cloud_ts = NormalizeTimestampSec(cur.updated);
-            const int64_t base_ts = req.has_expected_cloud ? NormalizeTimestampSec(req.expected_cloud.updated) : 0;
-            const int64_t local_ts = NormalizeTimestampSec(req.local.updated);
-            if (cur.present) {
-                if (cur.chapter_uid == req.local.uid && cur.chapter_offset == req.units) return;
-                if (req.has_expected_cloud && !SameProgress(cur, req.expected_cloud) &&
-                    cloud_ts > base_ts && (local_ts == 0 || cloud_ts > local_ts)) {
-                    ESP_LOGI(kTag, "auto-upload skipped: cloud moved ahead");
-                    return;
-                }
-                if (!req.has_expected_cloud && local_ts > 0 && cloud_ts > local_ts) {
-                    ESP_LOGI(kTag, "auto-upload skipped: cloud newer than local");
-                    return;
-                }
-            }
-
-            const std::string tz = LocalTimeZoneOffset();
-            wr_progress_update_t upd{};
-            upd.book_version = req.book.version;
-            upd.chapter_uid = req.local.uid;
-            upd.chapter_idx = req.chapter_idx > 0 ? req.chapter_idx : int(req.local.chapter);
-            upd.chapter_offset = req.units;
-            upd.chapter_progress = std::clamp(req.chapter_progress, 0, 100);
-            upd.progress = std::clamp(req.book_progress, -1, 100);
-            upd.reading_time = std::clamp(req.reading_time, 0, 600);
-            upd.summary = req.summary.c_str();
-            upd.timezone = tz.c_str();
-            const auto rc = wr_book_update_progress(client.get(), req.book.id.c_str(), &upd);
-            if (rc == WR_OK) {
-                const time_t now = std::time(nullptr);
-                const int64_t synced_ts = now >= 1700000000 ? static_cast<int64_t>(now) : req.local.updated;
-                UploadNotice notice;
-                notice.book_id = req.book.id;
-                notice.book_version = req.book.version;
-                notice.uploaded = true;
-                notice.cloud.present = true;
-                notice.cloud.chapter_uid = upd.chapter_uid;
-                notice.cloud.chapter_idx = upd.chapter_idx;
-                notice.cloud.chapter_offset = upd.chapter_offset;
-                notice.cloud.percent = upd.progress >= 0 ? upd.progress : cur.percent;
-                notice.cloud.updated = synced_ts;
-                {
-                    std::lock_guard<std::mutex> lock(upload_notice_mutex);
-                    pending_upload_notice = std::move(notice);
-                    has_upload_notice = true;
-                }
-                ESP_LOGI(kTag, "auto-upload=0 units=%d pct=%d rt=%d",
-                         int(upd.chapter_offset), int(upd.progress), int(upd.reading_time));
-            } else {
-                ESP_LOGW(kTag, "auto-upload=%d", int(rc));
-            }
-        } catch (const std::bad_alloc&) {}
-    }, TaskDomain::WeRead);
-} catch (const std::bad_alloc&) {}
+            WithSession(account, epoch, [&](wr_client_t* client) { Drain(client, account, *shelf, epoch, mount); });
+        } catch (const std::bad_alloc&) { scan_needed.store(true); }
+        draining.store(false);
+    }, TaskDomain::WeRead)) return true;
+    draining.store(false);
+    return false;
+} catch (const std::bad_alloc&) {
+    draining.store(false);
+    return false;
+}
 
 void Cancel() {
     auto job = std::move(current);

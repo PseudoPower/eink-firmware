@@ -48,11 +48,36 @@ struct Position {
     int64_t updated = 0;    // Unix seconds when saved (0 for legacy WRP1/WRP2 or unsynced clock)
 };
 
+// One durable record per account and book edition. The cloud baseline is frozen
+// while local changes are outstanding. Never persist session credentials or text.
+struct SyncRecord {
+    Position local;
+    int32_t units = -1;
+    int chapter_idx = 0, chapter_progress = 0, book_progress = -1, reading_time = 0;
+    bool pending = false, blocked = false, known = false;
+    wr_progress_t base{};
+};
+
+enum class SyncOutcome { Retry, Conflict, Confirmed, Unverified, Stale };
+bool SameAnchor(const Position&, const Position&);
+bool AtTarget(const SyncRecord&, const wr_progress_t&);
+bool Reconcile(SyncRecord& disk, const SyncRecord& sent, SyncOutcome outcome, const wr_progress_t& observed);
+bool WriteSnapshot(FILE*, const SyncRecord&);
+bool ReadSnapshot(FILE*, SyncRecord&);
+// The guard re-checks cancellation and SD ownership immediately before POST.
+SyncOutcome SyncOnce(wr_client_t*, const Book&, const SyncRecord&, const char* timezone,
+                     const char* summary, const std::function<bool()>& guard,
+                     wr_progress_t& observed, wr_err_t& rc);
+
 int64_t NormalizeTimestampSec(int64_t ts);
 wr_progress_t ShelfCloudHint(const Book& book);
 bool CloudIsNewerThanLocal(const wr_progress_t& cloud, const Position& local, int32_t local_units);
 void SortShelfByRecency(Shelf& shelf, std::vector<Position>& positions);
 void SortShelfByDefaultOrder(Shelf& shelf, std::vector<Position>& positions);
+
+// Atomically move or recursively merge a legacy WeRead cache directory into dst.
+// Returns true if src does not exist or was completely migrated and removed.
+bool MigrateWeReadDirectory(const std::string& src, const std::string& dst);
 
 // Count is a stable window starting at first. Zero means the entire remainder.
 // Rebuilding the plan after a pause can only select missing chapters in this window.

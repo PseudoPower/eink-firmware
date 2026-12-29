@@ -1164,6 +1164,9 @@ static bool ClearPrivateFiles() {
     for (const char* path : {
 #if CONFIG_METALIO_READER
             SD_PATH_WEREAD,
+#if !CONFIG_METALIO_LINKUI
+            SD_PATH_WEREAD_LEGACY,
+#endif
 #endif
             SD_PATH_SMS, SD_PATH_CHAT_LOG, SD_PATH_A2UI_CACHE}) {
         struct stat info{};

@@ -42,28 +42,16 @@ struct Picture {
     std::shared_ptr<const RasterImage> image;
 };
 
-struct UploadRequest {
-    std::string account;
-    Book book;
-    Position local{};
-    int chapter_idx = 0;
-    int32_t units = -1;
-    int chapter_progress = 0;
-    int book_progress = -1;
-    int reading_time = 0;
-    std::string summary;
-    bool has_expected_cloud = false;
-    wr_progress_t expected_cloud{};
-};
-
 struct UploadNotice {
-    std::string book_id;
+    std::string account, book_id;
     int book_version = 0;
+    Position local;
     wr_progress_t cloud{};
-    bool uploaded = false;
+    SyncOutcome outcome = SyncOutcome::Retry;
 };
 
 struct CloudCheckNotice {
+    std::string account;
     std::string book_id;
     int book_version = 0;
     wr_progress_t cloud{};
@@ -87,8 +75,10 @@ struct Result {
     std::vector<Position> positions;  // aligned to this publication's shelf
     wr_progress_t cloud{};
     bool cloud_checked = false, handoff = false;
+    bool pending_sync = false, sync_conflict = false;
     bool stored = false;
-    std::vector<int> stored_uids;
+    std::vector<int> stored_uids;   // readable locally, including WRT previews
+    std::vector<int> offline_uids;  // full WRC downloads only
     std::shared_ptr<const ChapterText> chapter;
     bool epub_ready = false;
     std::string epub_path;
@@ -109,13 +99,15 @@ struct Result {
 // Progress writes share the serialized storage path, but survive page navigation.
 enum class SaveState { Pending, Saved, Failed };
 using SaveTicket = std::shared_ptr<std::atomic<SaveState>>;
-SaveTicket SavePosition(const std::string& account, const Book& book, Position position);
+enum class SaveMode { Resume, Move, AdoptCloud, ManualOnly };
+SaveTicket SavePosition(const std::string& account, const Book& book, SyncRecord record, SaveMode mode);
 void SaveFontMode(int mode);
 constexpr int kFooter = 1, kPrefetch = 2, kOpenCatalog = 4, kSortDefault = 8, kNoAutoUpload = 16;
 void SaveReaderFlags(int flags);
 
 // Background silent progress sync serialized on TaskDomain::WeRead (never cancels active reads).
-void UploadProgressAsync(UploadRequest request);
+bool DrainProgressAsync(const std::string& account, std::shared_ptr<const Shelf> shelf);
+bool ProgressOnline();
 void CheckProgressAsync(const std::string& account, const Book& book);
 void CancelUploads();
 bool TakeUploadNotice(UploadNotice& out);

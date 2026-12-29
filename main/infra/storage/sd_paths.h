@@ -121,7 +121,13 @@ static inline size_t SdUtf8PrefixLength(const char* text, size_t max_bytes) {
 
 #define SD_PATH_SYSTEM SD_PATH_SETTINGS "/system"  // 系统持久数据
 #define SD_PATH_DEVICE SD_PATH_SYSTEM "/device"  // 按出厂 MAC 隔离的机主资料
-#define SD_PATH_WEREAD SD_PATH_SYSTEM "/weread"  // 按账号隔离的书架、目录和封面缓存
+#if CONFIG_METALIO_LINKUI
+#define SD_PATH_WEREAD SD_PATH_SYSTEM "/weread"          // LinkUI 测试卡隔离目录
+#define SD_PATH_WEREAD_LEGACY SD_PATH_SYSTEM "/weread"
+#else
+#define SD_PATH_WEREAD SD_MOUNT_POINT "/weread"          // 按账号隔离的微信读书书架、目录、进度与缓存
+#define SD_PATH_WEREAD_LEGACY SD_PATH_SYSTEM "/weread"   // 旧版路径（metalio/e-ink/settings/system/weread），自动迁移
+#endif
 #define SD_PATH_TELEPHONY SD_PATH_SYSTEM "/telephony"  // 通讯录与通话记录
 #define SD_PATH_PHONE_CONTACTS SD_PATH_TELEPHONY "/contacts.json"
 #define SD_PATH_CALL_LOG SD_PATH_TELEPHONY "/call_log.json"
