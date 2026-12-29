@@ -13,6 +13,7 @@ struct Request {
     int uid = -1;
     unsigned mount = 0;
     bool local_only = false;
+    bool cache_wrt = false;  // CacheChapters, independent of rich downloads
     bool fast_open = false;
     bool show_images = true;
     int reader_flags = -1;
@@ -70,6 +71,7 @@ struct Result {
     std::string name;
     std::string account;
     std::string message;
+    std::string restriction_note;
     std::shared_ptr<const RasterImage> qr;
     std::shared_ptr<const Shelf> shelf;
     std::shared_ptr<const Catalog> catalog;
@@ -83,6 +85,7 @@ struct Result {
     bool stored = false;
     std::vector<int> stored_uids;   // readable locally, including WRT previews
     std::vector<int> offline_uids;  // full WRC downloads only
+    std::vector<int> wrt_uids;      // verified full text for this edition
     std::shared_ptr<const ChapterText> chapter;
     bool epub_ready = false;
     std::string epub_path;

@@ -491,12 +491,42 @@ int main() {
         assert(wr_epub_read_image(c.get(), &wb, epub_ch.images[0].key.c_str(), collect, &img_bytes) == WR_OK);
         assert(img_bytes == png.size());
 
+        // WRT1 remains readable without a completion index. Online fallback
+        // and .bak files must never be counted as full offline downloads.
+        auto bucket = std::filesystem::path(wrc_path).parent_path();
+        const auto wrt = (bucket / "1.wrt").string();
+        auto write_text = [](const std::string& path, const ChapterText& text) {
+            File f(std::fopen(path.c_str(), "wb"), std::fclose);
+            assert(f && WriteSnapshot(f.get(), text));
+        };
+        ChapterText preview("试读");
+        write_text(wrt, preview);
+        assert(!VerifiedWrt(wrt, 1) && !ConfirmWrt(wrt, 1, wrc_ch));
+        write_text(wrt, wrc_ch);
+        assert(ConfirmWrt(wrt, 1, wrc_ch) && VerifiedWrt(wrt, 1));
+        assert(!VerifiedWrt(wrt, 257));
+        const auto last = (bucket / "255.wrt").string();
+        write_text(last, epub_ch);
+        assert(ConfirmWrt(last, 255, epub_ch) && VerifiedWrt(last, 255) && VerifiedWrt(wrt, 1));
+        std::filesystem::copy_file(wrt, wrt + ".bak");
+        write_text(wrt, preview);
+        assert(!VerifiedWrt(wrt, 1));
+        std::filesystem::resize_file(last, 13);
+        assert(!VerifiedWrt(last, 255));
+        write_text(wrt, wrc_ch);
+        assert(VerifiedWrt(wrt, 1));
+        std::filesystem::resize_file(bucket / "wrt.idx", 17);
+        assert(!VerifiedWrt(wrt, 1));
+        assert(ConfirmWrt(wrt, 1, wrc_ch) && VerifiedWrt(wrt, 1));
+        std::puts("PASS  offline WRT readback, preview rejection, UID isolation and interrupted index");
+
         // Verify v2 scan & cache deletion preserve toc/meta/progress.
         wr_store_book_stats_t stats{};
         assert(wr_store_scan_book(c.get(), &wb, &stats, nullptr, nullptr) == WR_OK);
         assert(stats.epub_ready && stats.wrc_count == 1 && stats.total_bytes >= zip_bytes.size() * 2);
         assert(wr_store_delete_book_cache(c.get(), &wb) == WR_OK);
         assert(!std::filesystem::exists(wrc_path) && !std::filesystem::exists(epub_path));
+        assert(!std::filesystem::exists(wrt) && !std::filesystem::exists(bucket / "wrt.idx"));
         std::puts("PASS  rich chapter elements, headings, footnotes, .wrc and .epub local reading (v2 layout)");
     }
     File body(std::tmpfile(), std::fclose), mark(std::tmpfile(), std::fclose);
@@ -685,6 +715,49 @@ int main() {
     auto network = RunBatch(batch, all, stop, [](const Chapter&, const BatchProgress&) { return WR_ERR_HTTP; });
     assert(network.error == WR_ERR_HTTP && network.failed == 3);
     std::puts("PASS  WRP1/2, invalid summary, pause/resume, bounded windows and retry");
+
+    {
+        // Directory numbers must refer to the original catalog, even after a
+        // resume that starts at chapter 3 and skips already cached chapters.
+        const auto window = MissingChapters(batch, {102, 104}, 2, 7);
+        assert((window == std::vector<size_t>{3, 5, 6, 7, 8}));
+        std::vector<int> saved = {102, 104};
+        const auto mixed = RunBatch(batch, window, stop, [&](const Chapter& ch, const BatchProgress& p) {
+            if (ch.uid == 103 || ch.uid == 107) return WR_ERR_CRYPTO;
+            assert(p.first_restricted == 4 && p.restricted > 0);
+            if (ch.uid == 105) return WR_ERR_NEED_PAY;
+            saved.push_back(ch.uid);
+            return WR_OK;
+        });
+        assert(mixed.error == WR_OK && mixed.Done() == window.size() && mixed.saved == 2);
+        assert(mixed.skipped == 3 && mixed.restricted == 2 && mixed.first_restricted == 4 && !mixed.failed);
+        assert(mixed.Summary() == "新增 2 章，需购买 1 章");
+        assert(mixed.RestrictionNote() == "离线受限 2 章，首个在目录第 4 章");
+        const auto remaining = MissingChapters(batch, saved, 2, 7);
+        assert((remaining == std::vector<size_t>{3, 5, 7}));
+        const auto blocked = RunBatch(batch, remaining, stop,
+                                      [](const Chapter&, const BatchProgress&) { return WR_ERR_CRYPTO; });
+        assert(blocked.error == WR_OK && blocked.restricted == 3 && blocked.Done() == 3 && !blocked.saved);
+        assert(blocked.Summary().find("在线阅读") != std::string::npos);
+        assert(blocked.Summary().find("购买") == std::string::npos);
+
+        const auto recovered = RunBatch(batch, window, stop, [](const Chapter&, const BatchProgress& p) {
+            return p.Done() < 4 ? WR_ERR_CRYPTO : WR_OK;
+        });
+        assert(recovered.saved == 1 && recovered.restricted == 4 && recovered.Done() == 5);
+        const auto interrupted = RunBatch(batch, window, stop, [](const Chapter&, const BatchProgress& p) {
+            return p.Done() ? WR_ERR_STORAGE : WR_ERR_CRYPTO;
+        });
+        assert(interrupted.error == WR_ERR_STORAGE && interrupted.restricted == 1 && interrupted.Done() == 1);
+        const auto cancelled = RunBatch(batch, window, stop, [&](const Chapter&, const BatchProgress&) {
+            stop = true;
+            return WR_ERR_CRYPTO;
+        });
+        assert(cancelled.Done() == 1 && cancelled.restricted == 1);
+        stop = false;
+        assert(retry.RestrictionNote().empty());
+        std::puts("PASS  restricted chapters, paid chapters, all restricted, resumed catalog numbering and cancellation");
+    }
     assert(!WriteSnapshot(body.get(), ChapterText{"\xf4\x90\x80\x80"}));
     assert(!WriteSnapshot(body.get(), ChapterText{std::string(kMaxTextBytes + 1, 'a')}));
     assert(!WriteSnapshot(body.get(), ChapterText{" \n\t"}));

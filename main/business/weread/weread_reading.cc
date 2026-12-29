@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
+#include <memory>
 #include <new>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -506,6 +507,52 @@ bool ReadSnapshot(FILE* f, ChapterText& chapter) {
     return true;
 }
 
+namespace {
+// 256 slots per v2 chapter bucket. Bind the slot to the UID and payload.
+// A missing or torn slot just schedules the chapter again.
+struct WrtEntry {
+    uint32_t uid_plus_one, bytes, crc;
+};
+static_assert(sizeof(WrtEntry) == 12);
+
+bool WrtEntryIo(const std::string& path, int uid, WrtEntry& entry, bool write) {
+    const auto slash = path.rfind('/');
+    if (uid < 0 || slash == std::string::npos) return false;
+    const auto index = path.substr(0, slash + 1) + "wrt.idx";
+    FILE* f = std::fopen(index.c_str(), write ? "r+b" : "rb");
+    if (!f && write && errno == ENOENT) f = std::fopen(index.c_str(), "w+b");
+    if (!f) return false;
+    bool ok = std::fseek(f, long((uid % 256) * sizeof(entry)), SEEK_SET) == 0;
+    if (write) {
+        ok = ok && std::fwrite(&entry, sizeof(entry), 1, f) == 1 &&
+             !std::fflush(f) && !fsync(fileno(f));
+    } else {
+        ok = ok && std::fread(&entry, sizeof(entry), 1, f) == 1;
+    }
+    return !std::fclose(f) && ok;
+}
+
+bool ReadWrtPrimary(const std::string& path, ChapterText& text) {
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), std::fclose);
+    return file && ReadSnapshot(file.get(), text);
+}
+}  // namespace
+
+bool ConfirmWrt(const std::string& path, int uid, const ChapterText& source) {
+    ChapterText disk;
+    if (!ReadWrtPrimary(path, disk) || disk.text != source.text) return false;
+    WrtEntry entry{uint32_t(uid) + 1, uint32_t(disk.text.size()), Checksum(disk.text.data(), disk.text.size())};
+    return WrtEntryIo(path, uid, entry, true);
+}
+
+bool VerifiedWrt(const std::string& path, int uid) {
+    WrtEntry entry{};
+    if (!WrtEntryIo(path, uid, entry, false) || entry.uid_plus_one != uint32_t(uid) + 1) return false;
+    ChapterText disk;
+    return ReadWrtPrimary(path, disk) && disk.text.size() == entry.bytes &&
+           Checksum(disk.text.data(), disk.text.size()) == entry.crc;
+}
+
 std::vector<size_t> MissingChapters(const Catalog& chapters, const std::vector<int>& ids,
                                     size_t first, size_t count) {
     std::vector<size_t> todo;
@@ -517,6 +564,20 @@ std::vector<size_t> MissingChapters(const Catalog& chapters, const std::vector<i
     return todo;
 }
 
+std::string BatchProgress::RestrictionNote() const {
+    if (!restricted) return {};
+    return "离线受限 " + std::to_string(restricted) + " 章，首个在目录第 " +
+           std::to_string(first_restricted) + " 章";
+}
+
+std::string BatchProgress::Summary() const {
+    if (restricted && restricted == Done()) return "本次未新增缓存，可返回目录尝试在线阅读";
+    std::string message = "新增 " + std::to_string(saved) + " 章";
+    if (skipped > restricted) message += "，需购买 " + std::to_string(skipped - restricted) + " 章";
+    if (failed) message += "，失败 " + std::to_string(failed) + " 章";
+    return message;
+}
+
 BatchProgress RunBatch(const Catalog& chapters, const std::vector<size_t>& todo,
                        const std::atomic<bool>& stop, const CacheOne& save) {
     BatchProgress progress;
@@ -524,13 +585,19 @@ BatchProgress RunBatch(const Catalog& chapters, const std::vector<size_t>& todo,
     for (const auto index : todo) {
         if (stop.load()) break;
         const auto rc = save(chapters.at(index), progress);
-        if (rc == WR_OK || rc == WR_ERR_NEED_PAY) {
+        // The offline API can decline individual chapters. Keep scanning
+        // the requested window without retrying them through online reading.
+        if (rc == WR_OK || rc == WR_ERR_NEED_PAY || rc == WR_ERR_CRYPTO) {
             consecutive_errors = 0;
             if (rc == WR_OK) ++progress.saved;
             else ++progress.skipped;
+            if (rc == WR_ERR_CRYPTO) {
+                if (!progress.restricted) progress.first_restricted = index + 1;
+                ++progress.restricted;
+            }
         } else if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN || rc == WR_ERR_CAPTCHA_REQUIRED ||
                    rc == WR_ERR_BOOK_VERSION || rc == WR_ERR_BOOK_SOLDOUT || rc == WR_ERR_STORAGE ||
-                   rc == WR_ERR_ABORTED || rc == WR_ERR_NOMEM || rc == WR_ERR_CRYPTO) {
+                   rc == WR_ERR_ABORTED || rc == WR_ERR_NOMEM) {
             progress.error = rc;
             break;
         } else {

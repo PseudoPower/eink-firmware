@@ -306,7 +306,9 @@ struct View {
     std::vector<int> stored_uids;
     bool epub_ready = false;
     std::string epub_path;
-    size_t batch_cached = 0, offline_count = 0;
+    size_t batch_cached = 0, offline_count = 0, wrt_count = 0;
+    bool batch_wrt = false;
+    std::string restriction_note;
     size_t download_done = 0, download_total = 0;
     SaveTicket save;
     std::string catalog_status, source;
@@ -831,10 +833,12 @@ void MaybeBeginCovers() {
     if (CurrentShelfPageNeedsCovers() && !view.busy) Begin(Action::Covers);
 }
 
-void StartBatchCache(size_t count) {
+void StartBatchCache(size_t count, bool wrt = false) {
     if (!view.shelf || !view.catalog || view.catalog->empty() || view.busy) return;
     Request req;
     req.action = Action::CacheChapters;
+    req.cache_wrt = view.batch_wrt = wrt;
+    req.local_only = wrt && !view.catalog_online;
     req.account = view.account;
     req.book = view.shelf->at(view.book);
     req.catalog = view.catalog;
@@ -842,9 +846,10 @@ void StartBatchCache(size_t count) {
     req.first = (count > 0 && resume != SIZE_MAX) ? resume : 0;
     req.count = count;
     view.action = Action::CacheChapters;
+    view.restriction_note.clear();
     view.paused = view.retry = false;
     view.download_limit = count;
-    view.batch_cached = view.offline_count;
+    view.batch_cached = wrt ? view.wrt_count : view.offline_count;
     view.download_done = 0;
     view.download_total = count > 0 ? std::min(count, view.catalog->size()) : view.catalog->size();
     view.busy = Start(std::move(req));
@@ -2162,7 +2167,7 @@ void SelectBook(size_t index, bool resume = false) {
     view.catalog_page = 0;
     view.position = {};
     view.stored_uids.clear();
-    view.offline_count = 0;
+    view.offline_count = view.wrt_count = 0;
     view.catalog_status.clear();
     if (resume && !view.library_open) {
         open_perf = {};
@@ -2347,7 +2352,7 @@ void DrawRow(size_t i, int y, int h) {
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(row, Select, LV_EVENT_CLICKED, reinterpret_cast<void*>(entry.row));
         Text(row, view.shelf->at(entry.row).title, 0, -h / 6, kWidth, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
-        const auto caption = std::to_string(entry.chapters) + " / " + std::to_string(entry.total) + " 章" +
+        const auto caption = "本地可读 " + std::to_string(entry.chapters) + " / " + std::to_string(entry.total) + " 章" +
                              (entry.epub ? "  ·  EPUB" : "") + "  ·  " + FormatBytes(entry.bytes);
         Text(row, caption, 0, h / 6, kWidth - UiSx(72), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
         Text(row, "管理", kWidth - UiSx(72), h / 6, UiSx(72), UiFontRole::Caption, LV_TEXT_ALIGN_RIGHT);
@@ -2531,7 +2536,9 @@ void DrawDownloadPanel() {
     const auto& book = view.shelf->at(view.book);
     const size_t total = view.catalog->size();
     const bool downloading = view.busy && view.action == Action::CacheChapters;
-    const size_t cached = view.epub_ready ? total : downloading ? view.batch_cached : view.offline_count;
+    const size_t cached = view.epub_ready ? total :
+                          downloading && !view.batch_wrt ? view.batch_cached : view.offline_count;
+    const size_t wrt = downloading && view.batch_wrt ? view.batch_cached : view.wrt_count;
     const char* fmt = book.format == WR_FORMAT_TXT ? "TXT" : book.format == WR_FORMAT_PDF ? "PDF" : "EPUB";
 
     int y = 0;
@@ -2572,13 +2579,16 @@ void DrawDownloadPanel() {
     const int cw = kWidth - 2 * card_pad;
     PosText(card, book.title, card_pad, cy, cw, UiSy(34), UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(38);
-    PosText(card, std::string("格式: ") + fmt + "  ·  完整下载: " + std::to_string(cached) + " / " +
-                      std::to_string(total) + " 章",
+    PosText(card, std::string(fmt) + "  ·  WRT " + std::to_string(wrt) + "/" + std::to_string(total) +
+                      " 章  ·  图文 " + std::to_string(cached) + "/" + std::to_string(total) + " 章",
             card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
     auto storage = std::string(view.epub_ready ? "含 EPUB  ·  " : "") + "本书 " + FormatBytes(view.cache_bytes);
     if (view.free_bytes != UINT64_MAX) storage += "  ·  剩余 " + FormatBytes(view.free_bytes);
-    if (downloading) storage = "仅下载有权限的章节，暂停后可继续";
+    if (view.action == Action::CacheChapters && !view.restriction_note.empty())
+        storage = view.restriction_note;
+    else if (downloading)
+        storage = "仅下载有权限的章节，暂停后可继续";
     PosText(card, storage, card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
     PosText(card, view.message.empty() ? (view.catalog_online ? "已联网，可缓存章节或生成完整 EPUB" : "当前离线")
@@ -2609,11 +2619,17 @@ void DrawDownloadPanel() {
         return;
     }
 
+    if (book.format != WR_FORMAT_PDF && wrt < total && (view.catalog_online || cached)) {
+        const char* label = view.batch_wrt && view.retry ? "重试缺失章节（WRT）" :
+                            wrt ? "继续缓存全书（WRT 纯文本）" : "全书缓存为 WRT 纯文本";
+        SheetButton(body, label, 0, y, kWidth, btn_h, true, [](lv_event_t*) { StartBatchCache(0, true); });
+        y += btn_h + btn_gap;
+    }
     if (view.catalog_online && book.format != WR_FORMAT_PDF) {
         if (cached < total) {
-            const char* all = !view.download_limit && view.retry ? "重试全书未缓存章节" :
-                              (cached || (!view.download_limit && view.paused)) ? "继续缓存全书" : "缓存全书";
-            SheetButton(body, all, 0, y, kWidth, btn_h, true, [](lv_event_t*) { StartBatchCache(0); });
+            const char* all = !view.batch_wrt && !view.download_limit && view.retry ? "重试全书离线缓存" :
+                              cached ? "继续缓存全书（原包）" : "缓存全书（原包 WRZ）";
+            SheetButton(body, all, 0, y, kWidth, btn_h, false, [](lv_event_t*) { StartBatchCache(0); });
             y += btn_h + btn_gap;
             SheetButton(body, view.download_limit && view.retry ? "重试后续 20 章" :
                               view.download_limit && view.paused ? "继续后续 20 章" : "从阅读位置缓存 20 章",
@@ -3993,11 +4009,13 @@ void Update() {
                     view.message = "下载已暂停，可继续缓存";
                 if (view.action == Action::CacheChapters) {
                     view.batch_cached = result->stored_count;
+                    view.restriction_note = result->restriction_note;
                     if (result->done) view.retry = result->retry;
                 }
                 if (result->scanned) {
                     view.cache_bytes = result->cache_bytes;
                     view.cache_mount = result->mount;
+                    view.wrt_count = result->wrt_uids.size();
                     view.free_bytes = result->free_bytes;
                     view.stored_uids = result->stored_uids;
                     view.offline_count = result->offline_uids.size();

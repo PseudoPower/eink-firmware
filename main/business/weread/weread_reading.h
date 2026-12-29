@@ -84,10 +84,19 @@ bool MigrateWeReadDirectory(const std::string& src, const std::string& dst);
 std::vector<size_t> MissingChapters(const Catalog&, const std::vector<int>& sorted_uids,
                                     size_t first, size_t count);
 
+// Online fallback snapshots may be previews. Only an offline source can
+// certify the exact WRT1 payload in a chapter bucket's completion index.
+bool ConfirmWrt(const std::string& path, int uid, const ChapterText& source);
+bool VerifiedWrt(const std::string& path, int uid);
+
 struct BatchProgress {
     size_t saved = 0, skipped = 0, failed = 0;
+    // A subset of skipped, with the first one-based position in the catalog.
+    size_t restricted = 0, first_restricted = 0;
     wr_err_t error = WR_OK;
     size_t Done() const { return saved + skipped + failed; }
+    std::string RestrictionNote() const;
+    std::string Summary() const;
 };
 
 using CacheOne = std::function<wr_err_t(const Chapter&, const BatchProgress&)>;

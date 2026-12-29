@@ -217,7 +217,7 @@ const char* Explain(wr_err_t rc) {
         case WR_ERR_NEED_PAY: return "此章节需购买或开通阅读权限";
         case WR_ERR_BOOK_VERSION: return "版本已更新，请刷新书架和目录";
         case WR_ERR_BOOK_SOLDOUT: return "此书已下架";
-        case WR_ERR_CRYPTO: return "此书不支持离线保存";
+        case WR_ERR_CRYPTO: return "内容校验失败，请重试";
         case WR_ERR_ARCHIVE: return "未能读取本章内容，请尝试其他章节";
         case WR_ERR_NOMEM: return "可用内存不足，请稍后重试";
         case WR_ERR_STORAGE: return "保存失败，请检查设备存储空间";
@@ -356,6 +356,13 @@ struct Job {
         return vdir + "/chapters/" + std::to_string(uid / 256) + "/" + std::to_string(uid) +
                (is_txt ? "t.wrc" : ".wrc");
     }
+    std::string WrzFilePath(const Book& book, int uid) const {
+        const auto vdir = BookVersionDir(book);
+        if (vdir.empty() || uid < 0) return {};
+        const bool is_txt = (book.format == WR_FORMAT_TXT);
+        return vdir + "/chapters/" + std::to_string(uid / 256) + "/" + std::to_string(uid) +
+               (is_txt ? "t.wrz" : ".wrz");
+    }
     std::string WrtFilePath(const Book& book, int uid) const {
         const auto vdir = BookVersionDir(book);
         if (vdir.empty() || uid < 0) return {};
@@ -474,7 +481,58 @@ struct Job {
         if (FileExists(EpubFilePath(book))) return true;
         if (FileExists(WrcFilePath(book, uid))) return true;
         const auto wrt = WrtFilePath(book, uid);
-        return FileExists(wrt) || FileExists(wrt + ".bak");
+        if (FileExists(wrt) || FileExists(wrt + ".bak")) return true;
+        return FileExists(WrzFilePath(book, uid));
+    }
+
+    // Materialize a local .wrz raw package into .wrc (and verified .wrt fallback) offline,
+    // then read it into chapter. Never sends any network request.
+    __attribute__((noinline)) bool UnpackLocalWrz(wr_client_t* client, int uid, ChapterText& chapter,
+                                                  const char*& source_label, const char*& perf_src) const {
+        const auto wrz_file = WrzFilePath(request.book, uid);
+        if (stop.load() || !FileExists(wrz_file)) return false;
+        auto wb = std::make_unique<wr_book_t>();
+        FillWrBook(request.book, *wb);
+        {
+            SdAccessTransaction access;
+            ClientCacheScope cache(*this, client);
+            if (!access || !cache || !MediaReady()) return false;
+            if (wr_raw_chapter_unpack_to_wrc(client, wb.get(), uid) == WR_OK && !stop.load()) {
+                if (ReadOfflineChapter(client, stop, request.book, uid, chapter) == WR_OK) {
+                    const auto wrt_path = WrtFilePath(request.book, uid);
+                    if (!chapter.text.empty() && !FileExists(wrt_path)) {
+                        if (Store(wrt_path, chapter)) (void)ConfirmWrt(wrt_path, uid, chapter);
+                    }
+                    source_label = "本地缓存";
+                    perf_src = "wrz_wrc";
+                    return true;
+                }
+            }
+            if (stop.load() || !MediaReady()) return false;
+            ChapterText plain;
+            auto on_text = [](const uint8_t* data, size_t n, void* ctx) noexcept -> bool {
+                auto* out = static_cast<std::string*>(ctx);
+                if (n > kMaxTextBytes - out->size()) return false;
+                try {
+                    out->append(reinterpret_cast<const char*>(data), n);
+                    return true;
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
+            };
+            if (wr_raw_chapter_read_text(client, wb.get(), uid, on_text, &plain.text) == WR_OK && !stop.load()) {
+                NormalizeText(plain.text);
+                if (!plain.text.empty()) {
+                    const auto wrt_path = WrtFilePath(request.book, uid);
+                    if (Store(wrt_path, plain)) (void)ConfirmWrt(wrt_path, uid, plain);
+                    chapter = std::move(plain);
+                    source_label = "本地缓存";
+                    perf_src = "wrz_wrt";
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     bool TryReadLocalChapter(wr_client_t* client, int uid,
@@ -508,6 +566,9 @@ struct Job {
         if (!stop.load() && Load(wrt_path, chapter)) {
             source_label = "本地缓存";
             perf_src = "wrt";
+            return true;
+        }
+        if (!stop.load() && UnpackLocalWrz(client, uid, chapter, source_label, perf_src)) {
             return true;
         }
         return false;
@@ -618,7 +679,6 @@ struct Job {
     }
 
     __attribute__((noinline)) bool Scan(wr_client_t* client, const Catalog& chapters, Result& r, bool measure = false) const {
-        (void)chapters;
         if (measure) Capacity(r);
         SdAccessTransaction access;
         ClientCacheScope cache(*this, client);
@@ -628,13 +688,15 @@ struct Job {
         struct ScanCtx {
             Result* r;
             const Job* job;
-        } sctx{&r, this};
+            bool measure;
+        } sctx{&r, this, measure};
         auto cb = [](int32_t uid, bool is_wrc, uint32_t, void* p) noexcept -> bool {
             auto* s = static_cast<ScanCtx*>(p);
             if (!s->job->MediaReady()) return false;
             try {
                 s->r->stored_uids.push_back(uid);
                 if (is_wrc) s->r->offline_uids.push_back(uid);
+                else if (s->measure) s->r->wrt_uids.push_back(uid);
                 return true;
             } catch (const std::bad_alloc&) {
                 return false;
@@ -646,12 +708,29 @@ struct Job {
         r.epub_ready = stats.epub_ready;
         if (stats.epub_ready) r.epub_path = EpubFilePath(request.book);
         r.cache_bytes = stats.total_bytes;
-        auto& offline = r.offline_uids;
-        std::sort(offline.begin(), offline.end());
-        offline.erase(std::unique(offline.begin(), offline.end()), offline.end());
-        auto& ids = r.stored_uids;
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        auto sort_unique = [](std::vector<int>& ids) {
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        };
+        sort_unique(r.stored_uids);
+        sort_unique(r.offline_uids);
+        // Keep ordinary catalog opening cheap. Validate full text only when
+        // displaying download details or planning/resuming a batch.
+        if (measure) {
+            std::vector<int> catalog_ids;
+            catalog_ids.reserve(chapters.size());
+            for (const auto& ch : chapters) catalog_ids.push_back(ch.uid);
+            std::sort(catalog_ids.begin(), catalog_ids.end());
+            sort_unique(r.wrt_uids);
+            auto filter = [&](std::vector<int>& uids, bool verify_text) {
+                uids.erase(std::remove_if(uids.begin(), uids.end(), [&](int uid) {
+                    return !std::binary_search(catalog_ids.begin(), catalog_ids.end(), uid) ||
+                           (verify_text && (!MediaReady() || !VerifiedWrt(WrtFilePath(request.book, uid), uid)));
+                }), uids.end());
+            };
+            filter(r.offline_uids, false);
+            filter(r.wrt_uids, true);
+        }
         r.scanned = MediaReady();
         r.mount = mount;
         return r.scanned;
@@ -705,11 +784,20 @@ struct Job {
             auto wb = std::make_unique<wr_book_t>();
             FillWrBook(book, *wb);
             wr_store_book_stats_t stats{};
+            std::vector<int> readable;
+            auto collect = [](int32_t uid, bool, uint32_t, void* p) noexcept {
+                try {
+                    static_cast<std::vector<int>*>(p)->push_back(uid);
+                    return true;
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
+            };
             {
                 SdAccessTransaction access;
                 ClientCacheScope cache(*this, client);
                 if (!access || !cache ||
-                    wr_store_scan_book(client, wb.get(), &stats, nullptr, nullptr) != WR_OK) {
+                    wr_store_scan_book(client, wb.get(), &stats, collect, &readable) != WR_OK) {
                     incomplete = true;
                     continue;
                 }
@@ -720,9 +808,10 @@ struct Job {
                 Catalog chapters;
                 if (Load(TocPath(book), chapters)) total = chapters.size();
             }
-            const size_t cached = stats.epub_ready
-                                      ? total
-                                      : (total ? std::min<size_t>(stats.wrc_count, total) : size_t(stats.wrc_count));
+            std::sort(readable.begin(), readable.end());
+            readable.erase(std::unique(readable.begin(), readable.end()), readable.end());
+            const size_t cached = stats.epub_ready ? total :
+                                  total ? std::min(readable.size(), total) : readable.size();
             r->cache_bytes += stats.total_bytes;
             r->library.push_back({i, cached, total, stats.total_bytes, stats.epub_ready});
         }
@@ -963,8 +1052,8 @@ struct Job {
         }
     }
 
-    // Shared online chapter fetch: prefer full .wrc (text + headings + illustrations + footnotes),
-    // falling back to streaming rich elements or plain .wrt text if strict .wrc save fails.
+    // Shared online chapter fetch: download and persist original .wrz raw package first
+    // (works for both clear and encrypted chapters), then lazily unpack to .wrc/.wrt for fast re-reads.
     __attribute__((noinline)) wr_err_t FetchOnlineChapter(wr_client_t* client, const Chapter& ch,
                                                           ChapterText& chapter, bool& stored,
                                                           const char*& source_label, const char*& perf_src,
@@ -980,17 +1069,19 @@ struct Job {
                 auto wch = std::make_unique<wr_chapter_t>();
                 FillWrBook(request.book, *wb);
                 FillWrChapter(ch, *wch);
-                rc = wr_offline_save(client, wb.get(), wch.get());
+                rc = wr_raw_chapter_save(client, wb.get(), wch.get());
                 wrc_rc = rc;
-                if (rc == WR_OK && !stop.load()) {
-                    rc = ReadOfflineChapter(client, stop, request.book, ch.uid, chapter);
-                    if (rc == WR_OK) {
-                        stored = true;
-                        source_label = "已缓存";
-                        perf_src = "online_wrc";
-                    }
-                }
             }
+        }
+        if (rc == WR_OK && !stop.load()) {
+            const char* unpack_src = "online_wrz";
+            if (UnpackLocalWrz(client, ch.uid, chapter, source_label, unpack_src)) {
+                stored = true;
+                source_label = "已缓存";
+                perf_src = (std::strcmp(unpack_src, "wrz_wrc") == 0) ? "online_wrz_wrc" : "online_wrz_wrt";
+                return WR_OK;
+            }
+            rc = WR_ERR_ARCHIVE;
         }
         if (rc != WR_OK && !stop.load() &&
             rc != WR_ERR_AUTH_EXPIRED && rc != WR_ERR_NOT_LOGGED_IN &&
@@ -1427,7 +1518,7 @@ struct Job {
         bool from_epub = false;
         std::string epub_path;
 
-        // 1) Local EPUB -> 2) Local .wrc offline chapter -> 3) Legacy .wrt text cache
+        // Prefer existing illustrations over WRT when both are available.
         const int64_t t_read0 = esp_timer_get_time();
         const bool local = TryReadLocalChapter(client, uid, *chapter, source_label, perf_src, from_epub, epub_path);
         if (local) stored = true;
@@ -1485,6 +1576,54 @@ struct Job {
         Publish(result);
     }
 
+    // Only a local full chapter (.epub / .wrc / .wrz) or a successful offline
+    // raw package download may produce verified text. Never promote previews.
+    __attribute__((noinline)) wr_err_t CacheWrt(wr_client_t* client, const wr_book_t& wb,
+                                               const Chapter& ch, bool epub_ready) {
+        const auto path = WrtFilePath(request.book, ch.uid);
+        const auto wrc = WrcFilePath(request.book, ch.uid);
+        const auto wrz = WrzFilePath(request.book, ch.uid);
+        if (path.empty() || wrc.empty() || wrz.empty()) return WR_ERR_INVALID_ARG;
+        SdAccessTransaction access;
+        ClientCacheScope cache(*this, client);
+        if (!access || !cache || !MediaReady()) return WR_ERR_STORAGE;
+        ChapterText text;
+        wr_err_t rc = WR_ERR_ARCHIVE;
+        if (epub_ready) rc = ReadLocalEpubChapter(client, stop, request.book, ch.uid, text);
+        if (rc != WR_OK && FileExists(wrc) && MediaReady())
+            rc = ReadOfflineChapter(client, stop, request.book, ch.uid, text);
+        auto read_from_wrz = [&]() -> wr_err_t {
+            auto on_text = [](const uint8_t* data, size_t n, void* ctx) noexcept -> bool {
+                auto* out = static_cast<std::string*>(ctx);
+                if (n > kMaxTextBytes - out->size()) return false;
+                try {
+                    out->append(reinterpret_cast<const char*>(data), n);
+                    return true;
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
+            };
+            text = {};
+            wr_err_t trc = wr_raw_chapter_read_text(client, &wb, ch.uid, on_text, &text.text);
+            if (trc == WR_OK) NormalizeText(text.text);
+            return trc;
+        };
+        if (rc != WR_OK && FileExists(wrz) && MediaReady()) {
+            rc = read_from_wrz();
+        }
+        if (rc != WR_OK && MediaReady() && !request.local_only) {
+            if (!Board::GetInstance().IsNetworkReady()) return WR_ERR_HTTP;
+            auto wch = std::make_unique<wr_chapter_t>();
+            FillWrChapter(ch, *wch);
+            rc = wr_raw_chapter_save(client, &wb, wch.get());
+            if (rc == WR_OK && MediaReady()) rc = read_from_wrz();
+        }
+        if (rc != WR_OK) return rc;
+        if (text.text.empty()) return WR_ERR_ARCHIVE;
+        if (!Store(path, text) || !MediaReady() || !ConfirmWrt(path, ch.uid, text)) return WR_ERR_STORAGE;
+        return WR_OK;
+    }
+
     void CacheChapters(wr_client_t* client) {
         if (!request.catalog || request.catalog->empty() || request.book.format == WR_FORMAT_PDF) {
             Publish(Status("当前书籍不支持批量缓存"));
@@ -1496,14 +1635,24 @@ struct Job {
             Publish(Status("无法读取缓存，请检查 SD 卡"));
             return;
         }
-        const auto& stored_uids = state->offline_uids;
-        const auto todo = MissingChapters(chapters, stored_uids, request.first, request.count);
-        if (state->epub_ready || todo.empty()) {
-            state->message = "目标章节均已缓存";
+        const bool wrt = request.cache_wrt;
+        const auto& stored_uids = wrt ? state->wrt_uids : state->offline_uids;
+        auto todo = MissingChapters(chapters, stored_uids, request.first, request.count);
+        size_t need_network = 0;
+        if (wrt && request.local_only && !state->epub_ready) {
+            const auto& sources = state->offline_uids;
+            const size_t missing = todo.size();
+            todo.erase(std::remove_if(todo.begin(), todo.end(), [&](size_t i) {
+                return !std::binary_search(sources.begin(), sources.end(), chapters[i].uid);
+            }), todo.end());
+            need_network = missing - todo.size();
+        }
+        if ((!wrt && state->epub_ready) || todo.empty()) {
+            state->message = need_network ? "剩余章节需联网后继续" : "目标章节均已缓存";
             Publish(state);
             return;
         }
-        if (state->free_bytes < 64 * 1024 || !Connected()) {
+        if (state->free_bytes < 64 * 1024 || (!wrt && !Connected())) {
             state->message = state->free_bytes < 64 * 1024 ? "空间不足，请先清理缓存" : "网络不可用，请联网后重试";
             state->retry = true;
             Publish(state);
@@ -1514,13 +1663,15 @@ struct Job {
         FillWrBook(request.book, *wb);
         const auto progress = RunBatch(chapters, todo, stop, [&](const Chapter& ch, const BatchProgress& p) {
             auto r = Status("", false);
-            r->message = "正在缓存 " + std::to_string(p.Done() + 1) + " / " + std::to_string(todo.size()) +
-                         " · " + ch.title;
+            r->message = std::string(wrt ? "正在保存 WRT " : "正在缓存 ") + std::to_string(p.Done() + 1) +
+                         " / " + std::to_string(todo.size()) + " · " + ch.title;
             r->progress_done = p.Done();
             r->progress_total = todo.size();
             r->stored_count = stored_uids.size() + p.saved;
+            r->restriction_note = p.RestrictionNote();
             Publish(r);
             if (!MediaReady()) return WR_ERR_STORAGE;
+            if (wrt) return CacheWrt(client, *wb, ch, state->epub_ready);
             auto wch = std::make_unique<wr_chapter_t>();
             FillWrChapter(ch, *wch);
             wr_err_t rc;
@@ -1528,20 +1679,21 @@ struct Job {
                 SdAccessTransaction access;
                 ClientCacheScope cache(*this, client);
                 if (!access || !cache) return WR_ERR_STORAGE;
-                rc = wr_offline_save(client, wb.get(), wch.get());
-                // Offline downloads must use the offline entitlement. A preview
-                // or a streaming response is never proof of a complete chapter.
+                rc = wr_raw_chapter_save(client, wb.get(), wch.get());
+                // Save original server package (.wrz); lazily unpack into .wrc/.wrt on read.
                 if (rc == WR_OK && !stop.load()) {
                     uint32_t bytes = 0, crc = 0;
-                    rc = wr_offline_stat(client, wb.get(), ch.uid, &bytes, &crc);
+                    rc = wr_raw_chapter_stat(client, wb.get(), ch.uid, &bytes, &crc);
                     if (rc == WR_OK && !bytes) rc = WR_ERR_STORAGE;
                 }
             }
             return rc;
         });
         if (stop.load()) return;
-        ESP_LOGI(kTag, "batch saved=%u skipped=%u failed=%u error=%d", unsigned(progress.saved),
-                 unsigned(progress.skipped), unsigned(progress.failed), int(progress.error));
+        ESP_LOGI(kTag, "batch saved=%u skipped=%u failed=%u error=%d format=%s restricted=%u first=%u",
+                 unsigned(progress.saved), unsigned(progress.skipped), unsigned(progress.failed),
+                 int(progress.error), wrt ? "wrt" : "wrz", unsigned(progress.restricted),
+                 unsigned(progress.first_restricted));
         if (progress.error == WR_ERR_AUTH_EXPIRED || progress.error == WR_ERR_NOT_LOGGED_IN) {
             wr_client_logout_local(client);
             account.clear();
@@ -1552,15 +1704,22 @@ struct Job {
         auto r = Status("");
         r->progress_done = progress.Done();
         r->progress_total = todo.size();
-        r->retry = progress.error != WR_ERR_CRYPTO && (progress.failed || progress.error != WR_OK);
-        if (progress.error != WR_OK) {
-            r->message = Explain(progress.error);
-        } else {
-            r->message = "新增 " + std::to_string(progress.saved) + " 章";
-            if (progress.skipped) r->message += "，跳过 " + std::to_string(progress.skipped) + " 付费章";
-            if (progress.failed) r->message += "，" + std::to_string(progress.failed) + " 章失败";
+        r->retry = progress.failed || progress.error != WR_OK;
+        r->restriction_note = progress.RestrictionNote();
+        r->message = progress.error == WR_OK ? progress.Summary() : Explain(progress.error);
+        if (!Scan(client, chapters, *r, true)) {
+            r->message = "请重新检查 SD 卡";
+        } else if (wrt) {
+            ESP_LOGI(kTag, "WRT verified=%u total=%u", unsigned(r->wrt_uids.size()), unsigned(chapters.size()));
+            if (r->wrt_uids.size() == chapters.size()) {
+                r->message = "全书已保存为 WRT 纯文本";
+            } else if (need_network && progress.error == WR_OK) {
+                r->message += "，" + std::to_string(need_network) + " 章需联网";
+            } else if (!progress.failed && !progress.skipped && progress.error == WR_OK) {
+                r->message = "部分章节未通过校验，请重试";
+                r->retry = true;
+            }
         }
-        if (!Scan(client, chapters, *r, true)) r->message = "请重新检查 SD 卡";
         Publish(r);
     }
 
@@ -1578,6 +1737,7 @@ struct Job {
         FillWrBook(request.book, *wb);
 
         wr_epub_writer_t* writer = nullptr;
+        size_t restricted_chapter = 0;
         wr_err_t rc = WR_ERR_STORAGE;
         {
             SdAccessTransaction access;
@@ -1600,6 +1760,7 @@ struct Job {
 
                     FillWrChapter(ch, *wch);
                     rc = wr_epub_add(writer, wch.get());
+                    if (rc == WR_ERR_CRYPTO) restricted_chapter = i + 1;
                     if (rc != WR_OK) break;
                 }
                 if (stop.load() || !MediaReady()) {
@@ -1630,6 +1791,9 @@ struct Job {
             return;
         }
         auto result = Status(rc == WR_OK ? "完整 EPUB 已生成" : Explain(rc));
+        if (restricted_chapter) {
+            result->message = "目录第 " + std::to_string(restricted_chapter) + " 章受限，未生成完整 EPUB";
+        }
         result->online = true;
         if (request.catalog) Scan(client, *request.catalog, *result, true);
         Publish(result);
@@ -1738,7 +1902,8 @@ struct Job {
             request.action == Action::Library || request.action == Action::Inspect ||
             request.action == Action::Remove || request.action == Action::ExportEpub ||
             request.action == Action::Read || request.action == Action::Prefetch ||
-            request.action == Action::Catalog;
+            request.action == Action::Catalog ||
+            (request.action == Action::CacheChapters && request.local_only);
         std::optional<PowerNeedHold> network;
         if (!defer_network_hold) network.emplace(PowerNeed::ForegroundNetwork);
         FirmwareMemoryDemand demand(512 * 1024);
