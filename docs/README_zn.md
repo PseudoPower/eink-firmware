@@ -20,6 +20,9 @@
 ## 开发与接口
 
 - [多板型、模块边界与硬件接入](hardware-adaptation_zn.md)
+- [`eink_bsp` 硬件抽象层与最小接口契约（v1.0 正式版）](eink-bsp-contract.md)
+- [微信读书 Provider 迁移与固件验收](weread-provider.md)
+- [五仓方案 B 第二轮复核与硬件 BSP 隔离总实现计划](implementation-plan.md)
 - [ELF 应用、加载器与开发](../tools/elf_app/README_zn.md)
 - [UI 调度与阅读任务](ui-scheduling_zn.md)
 - [显示与刷新](../main/ui/README_zn.md)
