@@ -504,7 +504,10 @@ int main() {
         assert(!VerifiedWrt(wrt, 1) && !ConfirmWrt(wrt, 1, wrc_ch));
         write_text(wrt, wrc_ch);
         assert(ConfirmWrt(wrt, 1, wrc_ch) && VerifiedWrt(wrt, 1));
-        assert(!VerifiedWrt(wrt, 257));
+        assert(!VerifiedWrt(wrt, 257) && !HasWrtReceipt(wrt, 257));
+        std::filesystem::remove(wrt);
+        assert(HasWrtReceipt(wrt, 1) && !VerifiedWrt(wrt, 1));
+        write_text(wrt, wrc_ch);
         const auto last = (bucket / "255.wrt").string();
         write_text(last, epub_ch);
         assert(ConfirmWrt(last, 255, epub_ch) && VerifiedWrt(last, 255) && VerifiedWrt(wrt, 1));
@@ -674,6 +677,16 @@ int main() {
             File f(std::fopen((target / "acc1/shelf.jsonl").c_str(), "rb"), std::fclose);
             char buf[32]{};
             assert(f && std::fread(buf, 1, sizeof(buf), f.get()) == 9 && std::string(buf, 9) == "old-shelf");
+        }
+        fs::create_directories(legacy / "acc2");
+        for (const char* n : {"pos.wrp", "pos.wrq", "pos.wrp.bak", "pos.wrq.bak"}) {
+            File a(std::fopen((legacy / "acc2" / n).c_str(), "wb"), std::fclose);
+            File b(std::fopen((target / "acc2" / n).c_str(), "wb"), std::fclose);
+            assert(a && b && std::fputs("old", a.get()) >= 0 && std::fputs("current", b.get()) >= 0);
+        }
+        assert(!MigrateWeReadDirectory(legacy.string(), target.string()));
+        for (const char* n : {"pos.wrp", "pos.wrq", "pos.wrp.bak", "pos.wrq.bak"}) {
+            assert(fs::file_size(legacy / "acc2" / n) == 3 && fs::file_size(target / "acc2" / n) == 7);
         }
         fs::remove_all(base);
         std::puts("PASS  legacy WeRead directory migration (atomic rename + merge preserving target)");

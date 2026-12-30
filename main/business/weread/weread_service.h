@@ -13,6 +13,7 @@ struct Request {
     int uid = -1;
     unsigned mount = 0;
     bool local_only = false;
+    bool repair = false;
     bool cache_wrt = false;  // CacheChapters, independent of rich downloads
     bool fast_open = false;
     bool show_images = true;
@@ -31,6 +32,12 @@ struct Request {
     size_t first = 0;
     size_t count = 0;
     std::string account;
+};
+
+struct CacheHealth {
+    size_t complete = 0, damaged = 0, missing = 0, restricted = 0;
+    size_t local = 0;  // stale text with a verified local source
+    bool bad_epub = false;
 };
 
 struct CachedBook {
@@ -84,7 +91,9 @@ struct Result {
     bool pending_sync = false, sync_conflict = false;
     bool stored = false;
     std::vector<int> stored_uids;   // readable locally, including WRT previews
-    std::vector<int> offline_uids;  // full WRC downloads only
+    CacheHealth health;
+    std::vector<int> repair_uids;   // sorted, excludes complete and declined chapters
+    std::vector<int> offline_uids;  // verified WRC or WRZ, once per chapter
     std::vector<int> wrt_uids;      // verified full text for this edition
     std::shared_ptr<const ChapterText> chapter;
     bool epub_ready = false;

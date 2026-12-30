@@ -307,7 +307,8 @@ struct View {
     bool epub_ready = false;
     std::string epub_path;
     size_t batch_cached = 0, offline_count = 0, wrt_count = 0;
-    bool batch_wrt = false;
+    bool batch_wrt = false, health_ready = false;
+    CacheHealth health;
     std::string restriction_note;
     size_t download_done = 0, download_total = 0;
     SaveTicket save;
@@ -833,12 +834,14 @@ void MaybeBeginCovers() {
     if (CurrentShelfPageNeedsCovers() && !view.busy) Begin(Action::Covers);
 }
 
-void StartBatchCache(size_t count, bool wrt = false) {
+void StartBatchCache(size_t count, bool wrt = false, bool repair = false) {
     if (!view.shelf || !view.catalog || view.catalog->empty() || view.busy) return;
     Request req;
     req.action = Action::CacheChapters;
     req.cache_wrt = view.batch_wrt = wrt;
-    req.local_only = wrt && !view.catalog_online;
+    req.mount = view.cache_mount;
+    req.repair = repair;
+    req.local_only = wrt && !(repair ? ProgressOnline() : view.catalog_online);
     req.account = view.account;
     req.book = view.shelf->at(view.book);
     req.catalog = view.catalog;
@@ -859,6 +862,9 @@ void StartBatchCache(size_t count, bool wrt = false) {
 
 void OpenDownloads() {
     view.download_open = true;
+    view.health_ready = false;
+    view.health = {};
+    view.download_total = 0;
     view.confirm_remove = view.paused = view.retry = false;
     view.cache_bytes = 0;
     view.free_bytes = UINT64_MAX;
@@ -2352,7 +2358,7 @@ void DrawRow(size_t i, int y, int h) {
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(row, Select, LV_EVENT_CLICKED, reinterpret_cast<void*>(entry.row));
         Text(row, view.shelf->at(entry.row).title, 0, -h / 6, kWidth, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
-        const auto caption = "本地可读 " + std::to_string(entry.chapters) + " / " + std::to_string(entry.total) + " 章" +
+        const auto caption = "本地文件 " + std::to_string(entry.chapters) + " / " + std::to_string(entry.total) + " 章" +
                              (entry.epub ? "  ·  EPUB" : "") + "  ·  " + FormatBytes(entry.bytes);
         Text(row, caption, 0, h / 6, kWidth - UiSx(72), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
         Text(row, "管理", kWidth - UiSx(72), h / 6, UiSx(72), UiFontRole::Caption, LV_TEXT_ALIGN_RIGHT);
@@ -2539,7 +2545,7 @@ void DrawDownloadPanel() {
     const size_t cached = view.epub_ready ? total :
                           downloading && !view.batch_wrt ? view.batch_cached : view.offline_count;
     const size_t wrt = downloading && view.batch_wrt ? view.batch_cached : view.wrt_count;
-    const char* fmt = book.format == WR_FORMAT_TXT ? "TXT" : book.format == WR_FORMAT_PDF ? "PDF" : "EPUB";
+    const auto& health = view.health;
 
     int y = 0;
     const int back_w = UiSx(84);
@@ -2558,7 +2564,9 @@ void DrawDownloadPanel() {
     if (!view.busy || (view.action != Action::Inspect && view.action != Action::Remove))
         Button(view.busy ? (view.action == Action::CacheChapters ? "暂停" : "取消") : "返回",
                kWidth - back_w, y, back_w, Back);
-    PosText(body, "离线下载管理", 0, y, kWidth - back_w - kGap, kButton, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
+    if (!view.busy)
+        Button("复检", kWidth - 2 * back_w - kGap, y, back_w, [](lv_event_t*) { OpenDownloads(); });
+    PosText(body, "全书缓存检查", 0, y, kWidth - 2 * (back_w + kGap), kButton, UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     y += kButton + UiSy(12);
 
     // Status summary card
@@ -2579,20 +2587,22 @@ void DrawDownloadPanel() {
     const int cw = kWidth - 2 * card_pad;
     PosText(card, book.title, card_pad, cy, cw, UiSy(34), UiFontRole::Emphasis, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(38);
-    PosText(card, std::string(fmt) + "  ·  WRT " + std::to_string(wrt) + "/" + std::to_string(total) +
-                      " 章  ·  图文 " + std::to_string(cached) + "/" + std::to_string(total) + " 章",
+    const std::string counts = "完整 " + std::to_string(health.complete) + "/" + std::to_string(total) +
+                               "  ·  WRT " + std::to_string(wrt) + "  ·  离线包 " + std::to_string(cached);
+    PosText(card, view.health_ready ? counts : (view.busy ? "正在校验全书…" : "检查未完成"),
             card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
     auto storage = std::string(view.epub_ready ? "含 EPUB  ·  " : "") + "本书 " + FormatBytes(view.cache_bytes);
     if (view.free_bytes != UINT64_MAX) storage += "  ·  剩余 " + FormatBytes(view.free_bytes);
-    if (view.action == Action::CacheChapters && !view.restriction_note.empty())
-        storage = view.restriction_note;
-    else if (downloading)
-        storage = "仅下载有权限的章节，暂停后可继续";
-    PosText(card, storage, card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
+    std::string status;
+    if (view.health_ready)
+        status = "损坏 " + std::to_string(health.damaged) + "  ·  缺失 " + std::to_string(health.missing) +
+                 "  ·  受限 " + std::to_string(health.restricted);
+    if (downloading) status = view.restriction_note.empty() ? "仅下载有权限的章节，暂停后可继续" : view.restriction_note;
+    PosText(card, status, card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     cy += UiSy(34);
-    PosText(card, view.message.empty() ? (view.catalog_online ? "已联网，可缓存章节或生成完整 EPUB" : "当前离线")
-                                       : view.message,
+    if (!ProgressOnline() && (health.damaged || health.missing)) storage = "联网后可补齐缺章  ·  " + storage;
+    PosText(card, view.message.empty() ? storage : view.message,
             card_pad, cy, cw, UiSy(30), UiFontRole::Caption, LV_TEXT_ALIGN_LEFT);
     if (view.busy && view.download_total > 0) {
         cy += UiSy(38);
@@ -2619,10 +2629,17 @@ void DrawDownloadPanel() {
         return;
     }
 
+    if (!view.health_ready) return;
     if (book.format != WR_FORMAT_PDF && wrt < total && (view.catalog_online || cached)) {
         const char* label = view.batch_wrt && view.retry ? "重试缺失章节（WRT）" :
                             wrt ? "继续缓存全书（WRT 纯文本）" : "全书缓存为 WRT 纯文本";
         SheetButton(body, label, 0, y, kWidth, btn_h, true, [](lv_event_t*) { StartBatchCache(0, true); });
+        y += btn_h + btn_gap;
+    }
+    const bool online = ProgressOnline();
+    if (book.format != WR_FORMAT_PDF && (health.local || (online && (health.damaged || health.missing)))) {
+        SheetButton(body, online ? "一键修复并补齐" : "一键修复（本地）", 0, y, kWidth, btn_h, false,
+                    [](lv_event_t*) { StartBatchCache(0, true, true); });
         y += btn_h + btn_gap;
     }
     if (view.catalog_online && book.format != WR_FORMAT_PDF) {
@@ -4012,7 +4029,9 @@ void Update() {
                     view.restriction_note = result->restriction_note;
                     if (result->done) view.retry = result->retry;
                 }
+                if (result->done) view.health_ready = result->scanned;
                 if (result->scanned) {
+                    view.health = result->health;
                     view.cache_bytes = result->cache_bytes;
                     view.cache_mount = result->mount;
                     view.wrt_count = result->wrt_uids.size();

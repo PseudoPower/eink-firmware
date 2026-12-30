@@ -87,6 +87,8 @@ std::vector<size_t> MissingChapters(const Catalog&, const std::vector<int>& sort
 // Online fallback snapshots may be previews. Only an offline source can
 // certify the exact WRT1 payload in a chapter bucket's completion index.
 bool ConfirmWrt(const std::string& path, int uid, const ChapterText& source);
+// A surviving index entry identifies a missing primary that can be rebuilt.
+bool HasWrtReceipt(const std::string& path, int uid);
 bool VerifiedWrt(const std::string& path, int uid);
 
 struct BatchProgress {

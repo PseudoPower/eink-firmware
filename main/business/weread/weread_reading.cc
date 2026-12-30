@@ -545,6 +545,12 @@ bool ConfirmWrt(const std::string& path, int uid, const ChapterText& source) {
     return WrtEntryIo(path, uid, entry, true);
 }
 
+bool HasWrtReceipt(const std::string& path, int uid) {
+    WrtEntry entry{};
+    return WrtEntryIo(path, uid, entry, false) && entry.uid_plus_one == uint32_t(uid) + 1 &&
+           entry.bytes && entry.bytes <= kMaxTextBytes;
+}
+
 bool VerifiedWrt(const std::string& path, int uid) {
     WrtEntry entry{};
     if (!WrtEntryIo(path, uid, entry, false) || entry.uid_plus_one != uint32_t(uid) + 1) return false;
@@ -856,7 +862,15 @@ static bool MergeDirectoryContents(const std::string& src, const std::string& ds
         } else if (S_ISREG(st.st_mode)) {
             struct stat dst_child{};
             if (stat(d.c_str(), &dst_child) == 0) {
+                // Never resolve two different progress histories by deletion.
+                if (!S_ISREG(dst_child.st_mode) || name.find(".wrp") != std::string::npos ||
+                    name.find(".wrq") != std::string::npos) {
+                    all_ok = false;
+                    continue;
+                }
                 if (unlink(s.c_str()) != 0 && errno != ENOENT) all_ok = false;
+            } else if (errno != ENOENT) {
+                all_ok = false;
             } else if (std::rename(s.c_str(), d.c_str()) != 0) {
                 if (!CopyFileAtomically(s, d) || (unlink(s.c_str()) != 0 && errno != ENOENT)) all_ok = false;
             }
