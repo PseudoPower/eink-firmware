@@ -68,24 +68,37 @@
 | 470（ESP32-S31） | `470-reader` / `470-reader-single` | 待实机验证 | 待实机验证 | 待实机验证 | **待实机验证** |
 | 397（ESP32-S3） | `397-reader` | 待实机验证 | 待实机验证 | 待实机验证 | **待实机验证** |
 
-## 第二轮复核与固件集成验收
+## 第二轮复核与固件集成验收（主机与构建已通过：`891ca7c`；实机 **待实机验证**）
 
-基线为 `67c94f2` 及页首四个子模块版本。以下六项在 [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md) 的桌面静态和动态入口复现。上面的 Test 4A–4D 是已通过的对照场景，新增场景尚待固件验证。ABI 为 [ibreader](https://github.com/PseudoPower/ibreader/blob/main/docs/architecture.md) 动态加载兼容性风险，固件只验收静态接入。
+本轮基线升级至 `eink-firmware@891ca7c` 与四个匹配子模块版本：
+- `external/inkbook`：`f7d9246`（`f7d9246707342058d66bca9e48cd00322d18c460`）
+- `external/ibreader`：`30f5b51`（`30f5b5158ecbbba58bfcbfe821524ca628d7c175`）
+- `external/libweread`：`e5a36f6`（`e5a36f647827e058e41e627e6f451749e7125db0`）
+- `external/weread-app`：`9640299`（`96402994ba4f87015be985e9337c85dceb2cda91`）
 
-**验证方式**　先在 [主机集成用例](../tools/firmware/test_eink_pal_integration.cc) 中用可控 HTTP、I/O 队列和存储事务注入故障，执行 [test_eink_pal_integration.py](../tools/firmware/test_eink_pal_integration.py)。该用例不包含 [weread_screen.cc](../main/ui/apps/weread/weread_screen.cc)，返回主页、待机、NVS 会话恢复及真实 SD 卡行为应另列 470 和 397 的设备结果。逐项记录版本、请求数、书籍和页内文本区间、存储读写与未关句柄。
+已在 [主机集成用例](../tools/firmware/test_eink_pal_integration.cc) 中保留全部 Test 1–4D 对照组，并新增 **Static ABI V2 检查 + Test 5A–5F**（ASan + UBSan，`-Wall -Wextra -Werror`）。[weread_screen.cc](../main/ui/apps/weread/weread_screen.cc) 保持零改动、零新增板端在线/换算/冲突代码。
 
-| 编号 | 复现步骤 | 建议与职责 | 通过条件 |
-|---|---|---|---|
-| P0-1 | 在 Test 4A 阻塞扫码确认。直接销毁 Shell，不先挂起，400 ms 后放行。实机另测扫码时返回主页再进入 | 保留 `DestroyRuntime` 先取消传输再销毁的顺序，同时验证通用宿主直接销毁。板端已有主动取消，桌面现象不能直接推定为实机故障 | 取消后旧请求不再登录、同步或写入 NVS。退出后无任务和回调。重新登录仅一条轮询链和两批书架请求 |
-| P0-2 | 保存 24 本书。刷新时让第二批 4 个 ID 返回 HTTP 200 空数组、缺项或等量错 ID，再断网重启 | 由通用 Provider 校验 ID 集合和提交快照。固件检查 SD 事务的实际结果 | 在线与离线均保留旧 24 本及标题。恢复完整响应后重试才替换为新 24 本，封面失败不影响选书 |
-| P1-1 | 甲书从 600 翻至 610，远端改为 650。退出并暂停同步，打开乙书后再放行。若弹窗出现则选「稍后处理」 | 检查实体按键与触摸返回行为，冲突归属由 Provider 判断 | 乙书不被关闭或切走，页和保存位置不变。甲书未自动 POST，稍后仍能处理冲突 |
-| P1-2 | UID 102 仅留 `.wrz`，从云端 UTF-16 偏移 600 续读。展开落盘后、UI 轮询前退出阅读应用，再分别联网和断网重开 | 通过 SDK 恢复待转换位置，与直接命中缓存对照。避免在固件另存一份偏移 | 中文对照样本落在包含 UTF-8 字节 1187 的页，云端基线仍为 600。两种屏幕按文本区间判断，首次翻页可正常入队 |
-| P1-3 | 沿用 Test 4D 的休眠窗口。挂载和文件检查成功后仅拒绝偏移转换的那次存储事务，再恢复并重试 | 通过 `SdAccessTransaction` 的模拟钩子在指定操作注入故障，保留 `TryResumeShellFromStandby` 挂载保护 | 一次重试恢复原锚点，重开仍正确。无重复下载或重载循环。挂载失败期间零读卡，三轮后句柄与任务无增长 |
-| P2-1 | 在七章混合样本中保留 101、103 独立文件，仅破坏整书文件头。刷新目录，开章，再原子替换回完好整书 | 验证 SD 上目录徽标与实际打开一致，缓存优先级和错误归类由 SDK 与应用处理 | 101 可读、103 缺图可读、104 仅有损坏整书切片。就绪从 2/7 恢复到 3/7。正常千章索引仍只扫描一遍 |
-| ABI | 同时核对宿主头文件、应用声明和固件编译采用的子模块版本。变更接口后用空构建目录重编 | 使用匹配的宿主和静态 Provider，动态混装矩阵由桌面仓库验证 | 三个阅读器配置均可编译链接和挂载，非零偏移通知生效。原厂构建继续关闭阅读器功能 |
+| 编号 | 主机 PAL 故障注入实测结果（`test_eink_pal_integration.py`） | 470 / 397 实机状态 |
+|---|---|---|
+| P0-1 (Test 5A) | **PASS**：阻塞扫码确认直接 `ibr_shell_destroy` 耗时 `0 ms (< 400 ms)`，`cancel_login=0`、`cancel_shelf=0`、`cancel_nvs=0`、`open_handles=0`；重登 `polls=3, login=1, shelf_ids=1, batches=2, books=24` | **待实机验证** |
+| P0-2 (Test 5B) | **PASS**：注入 4 类故障（空数组/缺 1/重复顶替/错 ID），`syncbook_calls=12`，SD 旧 24 本与标题全部保留且无脏 `B25/meta.json`；恢复完整响应重试更新 24 本，单封面 HTTP 500 不影响选书 | **待实机验证** |
+| P1-1 (Test 5C) | **PASS**：乙书 `gen=2, page=1, anchor=968` 未被关闭或切走；甲书延迟冲突 `auto_post=0, pending=1, blocked=1`；回到甲书可验证 `use_cloud 650=[610,882)` 与 `keep_local 610 (posts=1)`，`IBR_KEY_BACK` 正常关闭弹窗 | **待实机验证** |
+| P1-2 (Test 5D) | **PASS**：S31 (`684×1216 I4`) 直接/离线/在线重开均落 `p1 [792,1698)` 含 1187，首翻 `(u8=1698, u16=791)`；S3 (`480×800 I1`) 均落 `p2 [1158,1741)` 含 1187，首翻 `(u8=1741, u16=806)`；云端基线保持 600 | **待实机验证** |
+| P1-3 (Test 5E) | **PASS**：未挂载零读卡（`unmounted_sd_reads=0`）；重挂后仅拒绝偏移转换事务（`denied_conv=1`），恢复后单次 `WRA_ACT_RETRY_RELOAD` 落 `p1 [792,1698)`，重开仍正确，`dup_downloads=0, reloads=1`；3 轮循环句柄与任务零增长 | **待实机验证** |
+| P2-1 (Test 5F) | **PASS**：7 章混合样本破坏 `book.ikb` 头后 101=已就绪、103=缺图均可读，104=损坏，就绪 `2/7`；原子替换完好整书恢复 `3/7`；1,000 章整书扫描 `opens=1, scans=1, index_reads=125` | **待实机验证** |
+| ABI (Static) | **PASS**：`weread/local/host` 均声明 `api_v=2`（`prov_sz=112 B, host_sz=80 B`），V1 在 `init` 前拒绝（`init=0`），`notify_chapter_ready_at(1973)` 返回 `IKB_OK` 落 `page=2 [1943,2916)`；三阅读器配置零告警静态链接 | 静态构建全通过 |
+
+### 第二轮 ESP-IDF v6.1 空构建目录四目标复编结果（`891ca7c`）
+
+| 构建目标 | 芯片 / 屏参 | `CONFIG_METALIO_READER` | `CONFIG_WR_WITH_IKB` | 应用固件体积 | 分区余量 / 校验 |
+|---|---|---|---|---|---|
+| `470` | ESP32-S31 (`684×1216` 4bpp) | unset | unset | `5,217,184 B` (`0x4f9ba0`) | `25,696 B` free / `verify_470.py` **PASS** |
+| `470-reader` | ESP32-S31 (`684×1216` 4bpp) | `y` | `y` | `3,993,552 B` (`0x3cefd0`) | `1,249,328 B` free（较原厂省 23.5%）/ `verify_470.py` **PASS** |
+| `470-reader-single` | ESP32-S31 (`684×1216` 4bpp 单槽) | `y` | `y` | `3,986,400 B` (`0x3cd3e0`) | `601,120 B` free；`font_data` `1,023,621 B`（`90,491 B` free）；`user_font` `10.00 MiB` / `verify_single.py` **PASS** |
+| `397-reader` | ESP32-S3 (`480×800` 1bpp) | `y` | `y` | `3,638,784 B` app + `200,835 B` resources = `3,839,635 B` OTA | `1,604,096 B` (31%) app free / `esptool image-info` Checksum & Validation hash **valid** |
 
 ### 交付前检查
 
-- [ ] 主机模拟分别记录原有对照组和新增用例结果。确认板端没有新增独立扫码、书架、进度换算或冲突处理流程。
-- [ ] 通过 [build_board.py](../tools/firmware/build_board.py) 重新构建 `470`、`470-reader`、`470-reader-single`、`397-reader`。复查依赖边界、阅读器配置的 `CONFIG_WR_WITH_IKB=y`、镜像及分区余量。
-- [ ] 实机结果按上表编号补录，区分可控故障注入和设备上实际执行的操作。未跑的组合保持「待实机验证」。
+- [x] 主机模拟分别记录原有对照组（Tests 1–4D）和新增用例（Static ABI V2 + Tests 5A–5F）结果，`check_dependencies.py`、`test_eink_pal_integration.py`、`test_weread.py`、`test_lifecycle_fixes.py` 全绿；确认板端 [weread_screen.cc](../main/ui/apps/weread/weread_screen.cc) 零新增独立扫码、书架、进度换算或冲突处理流程。
+- [x] 通过 [build_board.py](../tools/firmware/build_board.py) 在空构建目录重新构建 `470`、`470-reader`、`470-reader-single`、`397-reader`，复查依赖边界、三阅读器 `CONFIG_WR_WITH_IKB=y`、`470` 关闭阅读器、ELF 符号表与分区余量全部通过。
+- [ ] 实机结果按上表编号补录，区分可控故障注入和设备上实际执行的操作。未跑的组合保持 **待实机验证**。
