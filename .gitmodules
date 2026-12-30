@@ -1,3 +1,12 @@
 [submodule "external/libweread"]
 	path = external/libweread
 	url = ../libweread.git
+[submodule "external/inkbook"]
+	path = external/inkbook
+	url = ../inkbook.git
+[submodule "external/ibreader"]
+	path = external/ibreader
+	url = ../ibreader.git
+[submodule "external/weread-app"]
+	path = external/weread-app
+	url = ../weread-app.git

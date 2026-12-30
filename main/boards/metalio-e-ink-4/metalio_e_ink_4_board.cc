@@ -131,7 +131,11 @@ public:
         Accelerometer_Init(PeripheralI2cBus_PowerBus(), nullptr);
         InitializeBoardRtc(PeripheralI2cBus_PowerBus());
         ChargerControl_Init(PeripheralI2cBus_PowerBus(), "charge", "ichg_ma");
+#if !CONFIG_METALIO_READER
         BluetoothAudio_Init({UART_NUM_2, false, power_hw_pa_set, nullptr, "METALIO-E-INK4"}, nullptr);
+#else
+        power_hw_pa_set(false);
+#endif
         EpdPanel_Init(&panel_io_, &panel_);
         touch_ = nullptr;
         const bool touch_ok = (touch_input_init(i2c_bus_, &touch_) == ESP_OK);
@@ -161,10 +165,14 @@ public:
     }
 
     virtual AudioCodec* GetAudioCodec() override {
+#if !CONFIG_METALIO_READER
         static BTAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
                                               AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_SPK_GPIO_DOUT,
                                               AUDIO_I2S_MIC_GPIO_DIN);
         return &audio_codec;
+#else
+        return nullptr;
+#endif
     }
 
     virtual Display* GetDisplay() override {

@@ -17,17 +17,17 @@
 依赖方向见[五仓集成指南 D4（方案 B）](https://github.com/PseudoPower/inkbook/blob/main/docs/integration-weread.md)。固件提供 PAL 和应用挂载入口，直接复用 `weread-app` 的 Provider。
 
 ### 本仓接入与迁出待办
-- [ ] 引入 `external/inkbook`、`external/ibreader`、`external/weread-app` 子模块（与现有 `external/libweread` 对齐）。
-- [ ] 实现 `ibreader` `PAL` 的 ESP32 板级端口：
-  - [ ] FatFS 带锁随机读 + 浅睡卸卡 `DetachSd / ReattachSd` + 开机 `.ikc / .ikb` 原子恢复；
-  - [ ] PSRAM 大块缓冲分配器与内存水位守卫；
-  - [ ] 固件字库桥接（Flash `fontpack`、`10 MiB` XIP `ROM` 矢量字库、SD `.ef` 与 `.ttf` → `rd_font_t`）；
-  - [ ] 固件图像硬件/渐进式解码桥接（`DecodeImageToL8` → `rd_image_decoder_t`）；
-  - [ ] 显示与输入桥接：S31 `EPDiy`（4bpp 16 灰阶 + `DU/GC16`）与 S3 `SSD1677`（1bpp 二值快刷）+ 物理键/触控。
+- [x] 引入 `external/inkbook`、`external/ibreader`、`external/weread-app` 子模块（与现有 `external/libweread` 对齐）。
+- [x] 实现 `ibreader` `PAL` 的 ESP32 板级端口：
+  - [x] FatFS 带锁随机读 + 浅睡卸卡 `DetachSd / ReattachSd` + 开机 `.ikc / .ikb` 原子恢复；
+  - [x] PSRAM 大块缓冲分配器与内存水位守卫；
+  - [x] 固件字库桥接（Flash `fontpack`、`10 MiB` XIP `ROM` 矢量字库、SD `.ef` 与 `.ttf` → `rd_font_t`）；
+  - [x] 固件图像硬件/渐进式解码桥接（`DecodeImageToL8` → `rd_image_decoder_t`）；
+  - [x] 显示与输入桥接：S31 `EPDiy`（4bpp 16 灰阶 + `DU/GC16`）与 S3 `SSD1677`（1bpp 二值快刷）+ 物理键/触控。
 - [ ] 将现有耦合在固件内的微信读书代码迁出并退役：
-  - [ ] `WRP1/2/3` + `WRQ1` 防掉电进度同步与批量缓存体检逻辑下沉至 `libweread`；
-  - [ ] 将登录、书架、目录、缺章调度和进度事件转交 `weread-app`，固件侧不再单独实现内容源。
-  - [ ] 验证休眠时先停止新任务，等待读写结束并释放文件句柄后再卸卡。唤醒后重新挂载，恢复阅读位置，确认旧任务的迟到通知不会刷新当前页面。
+  - [x] `WRP1/2/3` + `WRQ1` 防掉电进度同步与批量缓存体检逻辑下沉至 `libweread`；
+  - [x] 将登录、书架、目录、缺章调度和进度事件转交 `weread-app`，固件侧不再单独实现内容源。
+  - [x] 验证休眠时先停止新任务，等待读写结束并释放文件句柄后再卸卡。唤醒后重新挂载，恢复阅读位置，确认旧任务的迟到通知不会刷新当前页面。
   - [ ] 待 `weread-app` 与 `ibreader` 在 S31 实机验收通过后，删除 `main/business/weread/` 与 `main/ui/apps/weread/`（以及旧本地阅读器 `main/business/reader/`、`main/ui/apps/book/` 的重复排版管线）。
 
 ---

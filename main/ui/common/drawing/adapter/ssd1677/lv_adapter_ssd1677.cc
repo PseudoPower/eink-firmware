@@ -2003,7 +2003,9 @@ LvAdapterSsd1677::LvAdapterSsd1677(const esp_lcd_panel_handle_t panel, const esp
             EpdGetStats();
             // 按 470 v2.0.75 的 Tick 顺序领取输入和后台结果；此回调持有 UI 锁。
             VkKey_DrainTouch();
+#if !CONFIG_METALIO_READER
             PagerKey_Drain();
+#endif
             UiInputPoll();
             ScreenPollPendingWork();
             if (!StandbyPresentation::IsActive()) {
@@ -2261,6 +2263,7 @@ LvAdapterSsd1677::~LvAdapterSsd1677() {
 }
 
 void LvAdapterSsd1677::SetEmotion(const char* emotion) {
+#if !CONFIG_METALIO_READER
     // 非对话页无表情控件，跳过加锁，少打断其它屏局刷。
     if (!ConversationPresentation::IsActive()) {
         return;
@@ -2270,14 +2273,22 @@ void LvAdapterSsd1677::SetEmotion(const char* emotion) {
         return;
     }
     ConversationPresentation::SetEmotion(emotion);
+#else
+    (void)emotion;
+#endif
 }
 
 void LvAdapterSsd1677::SetChatMessage(const char* role, const char* content) {
+#if !CONFIG_METALIO_READER
     // 只转发；AddMessage 内自行短持锁做 UI。解析/落盘在锁外，避免流式每包堵住翻页。
     if (!ConversationPresentation::IsActive()) {
         return;
     }
     ConversationPresentation::AddMessage(role, content);
+#else
+    (void)role;
+    (void)content;
+#endif
 }
 
 void LvAdapterSsd1677::SetStatusTitlePrefix(const char* prefix) {
@@ -2797,6 +2808,7 @@ void LvAdapterSsd1677::SetStatus(const char* status) {
         ((status[2] == ':' && status[0] >= '0' && status[0] <= '9' && status[1] >= '0' && status[1] <= '9' &&
           status[3] >= '0' && status[3] <= '9' && status[4] >= '0' && status[4] <= '9') ||
          std::strcmp(status, "--:--") == 0);
+#if !CONFIG_METALIO_READER
     // 百问页：屏蔽待命/聆听/回答，保留连接网络/登录等系统提示（跟 DeviceState）
     // 连接完成切回 Idle 时，允许立即显示时钟，清掉残留的「连接中」。
     if (ConversationPresentation::IsActive() && !has_activation && !is_clock_text) {
@@ -2805,6 +2817,9 @@ void LvAdapterSsd1677::SetStatus(const char* status) {
             return;
         }
     }
+#else
+    (void)is_clock_text;
+#endif
     DisplayLockGuard lock(this);
     if (!lock) {
         return;
@@ -2867,7 +2882,11 @@ void LvAdapterSsd1677::UpdateStatusBar(bool update_all) {
         std::snprintf(time_str, sizeof(time_str), LangString_ACTIVATION_CODE_FMT, activation_code.c_str());
         set_time = true;
     }
+#if !CONFIG_METALIO_READER
     const bool assistant_page = ConversationPresentation::IsActive();
+#else
+    const bool assistant_page = false;
+#endif
     const auto device_state = SystemState::GetInstance().Device();
     // 百问联网/启动中：顶栏保留「连接中…」等，勿用时钟盖住；Idle/聆听/播报仍刷时钟（对话文案已在 SetStatus
     // 过滤）

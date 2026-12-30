@@ -533,9 +533,11 @@ if(CONFIG_METALIO_READER)
     list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)(book_audiobook_ctrl|paged_chat_view|pager_key_handler)[.]cc$")
     list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)settings_(device_binding|(conversation|pager|incoming)_tab|test_(audio|cell))[.]cc$")
     list(APPEND FIRMWARE_SRCS
-        business/weread/weread_library.cc
-        business/weread/weread_reading.cc
-        business/weread/weread_service.cc
+        infra/inkbook/ibr_pal_mem_esp32.cc
+        infra/inkbook/ibr_pal_fs_esp32.cc
+        infra/inkbook/ibr_pal_task_esp32.cc
+        infra/inkbook/ibr_pal_image_esp32.cc
+        ui/apps/weread/ibr_pal_font_esp32.cc
         ui/apps/weread/weread_screen.cc
     )
     # Pause/resume arbitration is also used by OTA and file transfers.

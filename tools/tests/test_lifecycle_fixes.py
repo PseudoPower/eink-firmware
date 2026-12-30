@@ -5,12 +5,15 @@ Uses the installed MSVC compiler; no device or SDK runtime is required.
 Stubs model API outcomes, not DMA timing or hardware interrupt behavior.
 """
 from pathlib import Path
+import os
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 VC = Path("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207")
 UM = Path("C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64")
+IS_WIN_MSVC = sys.platform == "win32" and VC.exists()
 
 
 def function(source, signature):
@@ -24,9 +27,16 @@ def function(source, signature):
     return source[start:end]
 
 
-COMMON = r'''
+COMMON = (r'''
 extern "C" __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 #define CHECK(x) do { if (!(x)) ExitProcess(__LINE__); } while (0)
+#define NORETURN_ATTR __declspec(noreturn)
+''' if IS_WIN_MSVC else r'''
+extern "C" [[noreturn]] void _exit(int);
+static inline void ExitProcess(unsigned int code) { _exit(static_cast<int>(code)); }
+#define CHECK(x) do { if (!(x)) ExitProcess(__LINE__); } while (0)
+#define NORETURN_ATTR [[noreturn]]
+''') + r'''
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
@@ -79,10 +89,11 @@ static int last_phase_average,last_phase_minimum,last_phase_maximum,s_prefill_li
 static int scenario, takes[2], resets, stopped, started;
 static bool acknowledged[2], expect_abort, callback_enabled;
 static int64_t now;
-__declspec(noreturn) static void abort() {
+NORETURN_ATTR static void test_abort() {
  CHECK(expect_abort && stopped && !resets && !callback_enabled);
  ExitProcess(0);
 }
+#define abort() test_abort()
 static int xSemaphoreTake(void* sem,unsigned ticks) {
  if(sem==mutex_handle) return 1;
  if(sem==current->prefill_done) return ticks ? 1 : 0;
@@ -147,12 +158,17 @@ with tempfile.TemporaryDirectory(prefix="metalio-lifecycle-") as output:
     for name, text in (("render", render_test),):
         source = OUT / (name + ".cpp")
         source.write_text(text, encoding="utf-8")
-        obj = OUT / (name + ".obj")
-        exe = OUT / (name + ".exe")
-        subprocess.run([str(VC / "bin/Hostx64/x64/cl.exe"), "/nologo", "/utf-8", "/GS-", "/Zl",
-                        "/Zc:threadSafeInit-", "/c", str(source), "/Fo" + str(obj)], check=True)
-        subprocess.run([str(VC / "bin/Hostx64/x64/link.exe"), "/nologo", "/entry:main",
-                        "/subsystem:console", "/nodefaultlib", str(obj), str(UM / "kernel32.lib"),
-                        "/out:" + str(exe)], check=True)
+        if IS_WIN_MSVC:
+            obj = OUT / (name + ".obj")
+            exe = OUT / (name + ".exe")
+            subprocess.run([str(VC / "bin/Hostx64/x64/cl.exe"), "/nologo", "/utf-8", "/GS-", "/Zl",
+                            "/Zc:threadSafeInit-", "/c", str(source), "/Fo" + str(obj)], check=True)
+            subprocess.run([str(VC / "bin/Hostx64/x64/link.exe"), "/nologo", "/entry:main",
+                            "/subsystem:console", "/nodefaultlib", str(obj), str(UM / "kernel32.lib"),
+                            "/out:" + str(exe)], check=True)
+        else:
+            exe = OUT / name
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-fno-builtin",
+                            "-Wno-writable-strings", str(source), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
         print(name + " lifecycle fault injection: PASS")

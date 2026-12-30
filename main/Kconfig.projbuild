@@ -31,16 +31,16 @@ choice PRODUCT_VARIANT
 endchoice
 
 config METALIO_READER
-    bool "470 Reader / 470 阅读版"
-    depends on BOARD_TYPE_METALIO_E_INK4_PLUS && PRODUCT_DOMESTIC
+    bool "Reader profile / 阅读版"
+    depends on (BOARD_TYPE_METALIO_E_INK4_PLUS || BOARD_TYPE_METALIO_E_INK_4) && PRODUCT_DOMESTIC
     default n
     help
-        Use the 470-reader profile to build the Wi-Fi only, silent reader.
+        Use a *-reader profile to build the Wi-Fi only, silent reader.
         This profile also disables the ESP-IDF Bluetooth stack.
 
 config METALIO_LINKUI
     bool "Experimental 470 reader for LinkUI single-slot devices"
-    depends on METALIO_READER
+    depends on METALIO_READER && BOARD_TYPE_METALIO_E_INK4_PLUS
     default n
     help
         Keep the original bootloader and all data partitions. Use RAM-backed
@@ -48,7 +48,7 @@ config METALIO_LINKUI
 
 config METALIO_SINGLE_SLOT
     bool "Single-slot 470 reader with 10 MiB ROM user_font partition"
-    depends on METALIO_READER && !METALIO_LINKUI
+    depends on METALIO_READER && BOARD_TYPE_METALIO_E_INK4_PLUS && !METALIO_LINKUI
     default n
     help
         Use a single 4.375 MiB app slot with persistent Flash NVS, a trimmed

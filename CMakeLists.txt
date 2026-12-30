@@ -18,11 +18,16 @@ if(NOT IDF_TARGET AND NOT DEFINED ENV{IDF_TARGET} AND NOT EXISTS "${_board_sdkco
 endif()
 # Component discovery precedes Kconfig. Only the reader build requires the submodule.
 if(METALIO_WEREAD)
-    set(_weread_dir "${CMAKE_CURRENT_LIST_DIR}/external/libweread/libweread")
-    if(NOT EXISTS "${_weread_dir}/idf_component.yml")
-        message(FATAL_ERROR "Initialize external/libweread with git submodule update --init")
-    endif()
-    list(APPEND EXTRA_COMPONENT_DIRS "${_weread_dir}")
+    foreach(_ext_comp IN ITEMS
+        "${CMAKE_CURRENT_LIST_DIR}/external/inkbook"
+        "${CMAKE_CURRENT_LIST_DIR}/external/ibreader"
+        "${CMAKE_CURRENT_LIST_DIR}/external/libweread/libweread"
+        "${CMAKE_CURRENT_LIST_DIR}/external/weread-app")
+        if(NOT EXISTS "${_ext_comp}/CMakeLists.txt")
+            message(FATAL_ERROR "Missing submodule ${_ext_comp}; initialize with git submodule update --init --recursive")
+        endif()
+        list(APPEND EXTRA_COMPONENT_DIRS "${_ext_comp}")
+    endforeach()
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
@@ -81,9 +86,13 @@ execute_process(COMMAND "${PYTHON}" "${_board_sync}" record
 # 各板共用 main、FreeType、LVGL 与 PNG 的跨文件优化，其他库保持原编译策略。
 idf_component_get_property(_main_lib main COMPONENT_LIB)
 if(METALIO_WEREAD AND CONFIG_METALIO_READER)
-    target_link_libraries(${_main_lib} PRIVATE idf::libweread)
+    foreach(_wr_ext_comp IN ITEMS inkbook ibreader libweread weread-app)
+        idf_component_get_property(_wr_ext_lib ${_wr_ext_comp} COMPONENT_LIB)
+        target_compile_options(${_wr_ext_lib} PRIVATE -Wno-error=maybe-uninitialized)
+    endforeach()
+    target_link_libraries(${_main_lib} PRIVATE idf::inkbook idf::ibreader idf::libweread idf::weread-app)
 elseif(METALIO_WEREAD OR CONFIG_METALIO_READER)
-    message(FATAL_ERROR "Use tools/firmware/build_board.py with a matching 470 or 470-reader profile")
+    message(FATAL_ERROR "Use tools/firmware/build_board.py with a matching stock or -reader profile")
 endif()
 set_property(TARGET ${_main_lib} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 set_property(TARGET freetype PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)

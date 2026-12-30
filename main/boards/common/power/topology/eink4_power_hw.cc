@@ -99,7 +99,9 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
 
     // 掉电前先停 4G（供电仍在），再拉低 MAIN_PWR；WiFi 模式 no-op
     if (falling) {
+#if !CONFIG_METALIO_READER
         BluetoothAudio_OnPowerOff();
+#endif
         power_hw_network_prepare_off();
     }
 
@@ -108,8 +110,10 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
         ESP_LOGW(TAG, "MAIN_PWR %s failed: %s", on ? "on" : "off", esp_err_to_name(err));
         // 已 TearDown 但 GPIO 掉电失败：轨仍上电、软件无 modem → 必须重建，否则永久失联
         if (falling) {
+#if !CONFIG_METALIO_READER
             BluetoothAudio_OnPowerRestored();
             BluetoothAudio_RequestModeInit();
+#endif
             ESP_LOGW(TAG, "MAIN_PWR off failed after cellular teardown; re-init");
             power_hw_network_restored(true);
         }
@@ -123,8 +127,10 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
     // 掉电后模组状态丢失；上升沿异步恢复 BT 模式1 + 4G Start（不阻塞 Flush/定时器）
     // reinit_peripherals_on_rise=false：关机 hold 上电，勿重拉模组
     if (rising && reinit_peripherals_on_rise) {
+#if !CONFIG_METALIO_READER
         BluetoothAudio_OnPowerRestored();
         BluetoothAudio_RequestModeInit();
+#endif
         power_hw_network_restored(true);
     }
     return ESP_OK;
@@ -227,9 +233,11 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
 
     uart_wait_tx_idle_polling(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
     #endif
+#if !CONFIG_METALIO_READER
     if (!BlePageTurnerPrepareSleep()) {
         return ESP_ERR_INVALID_STATE;
     }
+#endif
     EpdRstHoldForLightSleep();
 
     cx25601n_vreg_suspend_for_sleep();

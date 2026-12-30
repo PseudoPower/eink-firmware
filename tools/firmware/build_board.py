@@ -22,7 +22,7 @@ def board_target(defaults):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("board", help="470-reader-single, 470-reader-linkui, 470-reader, 470, 397, 397-lite, or a board directory name; append -global for Global")
+    parser.add_argument("board", help="470-reader-single, 470-reader-linkui, 470-reader, 470, 397-reader, 397, 397-lite, or a board directory name; append -global for Global")
     parser.add_argument("action", choices=["build", "reconfigure", "menuconfig"], nargs="?", default="build")
     parser.add_argument("--build-dir", type=Path)
     args = parser.parse_args()
@@ -32,8 +32,9 @@ def main():
     international = args.board.endswith("-global")
     linkui = args.board == "470-reader-linkui"
     single = args.board == "470-reader-single"
-    reader = linkui or single or args.board == "470-reader"
-    name = "470" if reader else (args.board[:-7] if international else args.board)
+    reader_397 = args.board == "397-reader"
+    reader = linkui or single or args.board == "470-reader" or reader_397
+    name = "397" if reader_397 else ("470" if reader else (args.board[:-7] if international else args.board))
     directory = ALIASES.get(name, name)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", directory):
         parser.error("Invalid board directory name")
@@ -66,7 +67,7 @@ def main():
     selected_text += ("CONFIG_PRODUCT_GLOBAL=y\n# CONFIG_PRODUCT_DOMESTIC is not set\n" if international
                       else "CONFIG_PRODUCT_DOMESTIC=y\n# CONFIG_PRODUCT_GLOBAL is not set\n")
     if reader:
-        selected_text += "CONFIG_METALIO_READER=y\n# CONFIG_BT_ENABLED is not set\n"
+        selected_text += "CONFIG_METALIO_READER=y\nCONFIG_WR_WITH_IKB=y\n# CONFIG_BT_ENABLED is not set\n"
     else:
         selected_text += "# CONFIG_METALIO_READER is not set\n"
     if linkui:
@@ -111,14 +112,16 @@ def main():
             print("LinkUI offline build complete. Run tools/firmware/verify_linkui.py before any device work.")
     else:
         result = subprocess.call(command, cwd=ROOT)
-    if result == 0 and args.action == "build" and args.board in ("470", "470-reader", "470-reader-single", "470-reader-linkui"):
+    if result == 0 and args.action == "build" and args.board in (
+            "470", "470-reader", "470-reader-single", "470-reader-linkui", "397-reader"):
         # menuconfig and previously cached sdkconfig can override defaults.
         active = set(config.read_text().splitlines())
         if (("CONFIG_METALIO_LINKUI=y" in active) != linkui or
                 ("CONFIG_METALIO_SINGLE_SLOT=y" in active) != single or
                 ("CONFIG_METALIO_READER=y" in active) != reader or
+                ("CONFIG_WR_WITH_IKB=y" in active) != reader or
                 ("CONFIG_BT_ENABLED=y" in active) == reader or "CONFIG_PRODUCT_DOMESTIC=y" not in active):
-            parser.error("Unexpected 470 firmware configuration. Check sdkconfig or use a fresh --build-dir.")
+            parser.error("Unexpected firmware configuration. Check sdkconfig or use a fresh --build-dir.")
     return result
 
 
