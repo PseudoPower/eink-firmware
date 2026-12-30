@@ -10,9 +10,11 @@
 
 1. **`inkbook`**（`PseudoPower/inkbook`）：`.ikb` / `.ikc` 二进制格式标准、`libikb` 编解码与合并器、`epub2ikb` / `txt2ikb` 等转换工具。
 2. **`ibreader`**（`PseudoPower/ibreader`）：跨平台墨水屏排版与软光栅引擎、跨平台运行时抽象层（`PAL / infra`）、声明式墨水屏微 UI、预渲染线程池与开箱即用本地阅读器（支持插件挂载）。
-3. **`libweread`**（`PseudoPower/libweread`）：微信读书协议、登录续期、v2 存储、`.wrz/.wrc → .ikc` 展开、`book.ikb` 合并、`WRP/WRQ` 离线进度同步核心与 `rd_source_weread`。
-4. **`weread-app`**（`PseudoPower/weread-app`）：基于 `libweread` + `ibreader` 的跨平台微信读书应用（既可编译为开箱即用的独立客户端，也可作为 `ibreader` 插件或固件应用组件）。
+3. **`libweread`**（`PseudoPower/libweread`）负责微信读书协议、登录续期、v2 存储和 `WRP/WRQ` 离线进度同步。开启 `WR_WITH_IKB` 后支持 `.wrz/.wrc → .ikc` 展开与 `book.ikb` 合并，SDK 始终不依赖 `ibreader`。
+4. **`weread-app`**（`PseudoPower/weread-app`）同时依赖 `libweread` 和 `ibreader`，维护 `rd_source_weread`。独立客户端、动态插件和固件组件共用同一套阅读适配。
 5. **`eink-firmware`**（本仓库）：**纯硬件 BSP + 系统管理 + `ibreader PAL` 硬件绑定 + 全新极简系统 UI**。
+
+依赖方向见[五仓集成指南 D4（方案 B）](https://github.com/PseudoPower/inkbook/blob/main/docs/integration-weread.md)。固件提供 PAL 和应用挂载入口，直接复用 `weread-app` 的 Provider。
 
 ### 本仓接入与迁出待办
 - [ ] 引入 `external/inkbook`、`external/ibreader`、`external/weread-app` 子模块（与现有 `external/libweread` 对齐）。
@@ -24,7 +26,8 @@
   - [ ] 显示与输入桥接：S31 `EPDiy`（4bpp 16 灰阶 + `DU/GC16`）与 S3 `SSD1677`（1bpp 二值快刷）+ 物理键/触控。
 - [ ] 将现有耦合在固件内的微信读书代码迁出并退役：
   - [ ] `WRP1/2/3` + `WRQ1` 防掉电进度同步与批量缓存体检逻辑下沉至 `libweread`；
-  - [ ] 登录/书架/目录/阅读编排迁入 `weread-app`；
+  - [ ] 将登录、书架、目录、缺章调度和进度事件转交 `weread-app`，固件侧不再单独实现内容源。
+  - [ ] 验证休眠时先停止新任务，等待读写结束并释放文件句柄后再卸卡。唤醒后重新挂载，恢复阅读位置，确认旧任务的迟到通知不会刷新当前页面。
   - [ ] 待 `weread-app` 与 `ibreader` 在 S31 实机验收通过后，删除 `main/business/weread/` 与 `main/ui/apps/weread/`（以及旧本地阅读器 `main/business/reader/`、`main/ui/apps/book/` 的重复排版管线）。
 
 ---
