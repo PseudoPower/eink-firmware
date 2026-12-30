@@ -1,35 +1,69 @@
 # 微信读书 Provider 迁移与固件验收
 
-复核版本为 `eink-firmware@b27cb47`，使用 `weread-app@7d57037`、`ibreader@1c993d8`、`libweread@e88e303` 和 `inkbook@2ded3d6`。本文列出待验收工作，整机结论需单独记录。
+复核基线为 `eink-firmware@b27cb47`（旧子模块：`weread-app@7d57037`、`ibreader@1c993d8`、`libweread@e88e303`、`inkbook@2ded3d6`）。当前已完成通用 Provider 迁移与主机/全目标构建验收，使用子模块版本：
+
+- `external/inkbook`：`1cce326` (`1cce3269dcadab56ccd427cdba62a4f8b2f3d454`)
+- `external/ibreader`：`f6c91c5` (`f6c91c58b224cbbc469e57abf29472e988666ddb`)
+- `external/libweread`：`e9f6744` (`e9f6744284835fe2fa02454df2ba53c27af34e06`)
+- `external/weread-app`：`ec06418` (`ec06418` — 含 `wra_init` 零嵌套 `storage_begin` 修正)
+
+整机实机结论单独记录，未执行硬件测试的设备统一标记为 **待实机验证**。
 
 ## P0 将在线业务交还通用 Provider
 
-[固件阅读界面](../main/ui/apps/weread/weread_screen.cc)已经复用 `rd_source_weread`，但仍通过 `Esp32WraOnAction` 拦截登录和刷新。`RunOnlineQrLogin` 负责轮询及登录，`SyncOnlineShelfAndCovers` 负责书架分批同步、缓存和封面。桌面与插件无法使用这段流程。
+[固件阅读界面](../main/ui/apps/weread/weread_screen.cc) 已移除全部板端在线业务装饰器（删除 `Esp32WeReadProviderCtx`、`RunOnlineQrLogin`、`SyncOnlineShelfAndCovers`、`Esp32WraOnAction`、`kEsp32WeReadProvider` 等，代码行数由 1,744 行精简至 918 行），仅保留 BSP/HAL/PAL 接线并直接挂载 `weread_provider_get()`，通过 `weread_provider_set_http_backend`（`Esp32HttpTransport`）与 `weread_provider_set_platform_hooks`（`SdAccessTransaction`）注入传输与存储事务边界，并挂载 NVS 持久化 `wr_client_t`。
 
 | 归属 | 迁移后的职责 |
 |---|---|
-| [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md) | 登录状态、扫码轮询与取消、书架同步和刷新、封面任务、缺章与进度事件 |
-| libweread | 微信读书协议调用、登录续期、存储与同步冲突判断 |
-| eink-firmware | 挂载 Provider，注入 HTTP、网络状态、配网、调度、文件系统、字体、图像、显示、输入和电源管理 |
+| [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md) | 登录状态、扫码轮询与取消、书架分批同步和刷新、封面任务、踢线清理、进度冲突与缺章事件 |
+| libweread | 微信读书协议调用、登录续期、v2 存储与同步冲突判断（`WR_WITH_IKB` 展开与批量状态查询） |
+| eink-firmware | 挂载通用 Provider，注入 HTTP、存储事务钩子、网络状态、配网、调度、文件系统、字体、图像、显示、输入和电源管理 |
 
-建议先在独立应用与动态插件上验证通用流程，再让固件切换到同一版 Provider，移除板端重复的业务分支。保留现有设备回退路径，按 [TODO](../TODO.md) 中的实机条件决定旧代码退役时间。
+保留现有设备回退路径，按 [TODO](../TODO.md) 中的实机条件决定旧代码退役时间。
 
-- [ ] 阅读器构建实际使用的板端代码不再自行轮询二维码、决定登录成功后的跳转、遍历书架批次或调度封面下载。网络设置仍可从应用进入系统界面。
-- [ ] 从未登录状态测试扫码、取消、重新登录、两批以上书架刷新与断网重开。与桌面及插件使用相同的模拟响应，用户可见状态和缓存内容一致。一次操作只有一套轮询或刷新任务，旧回调不能恢复已退出的账号。
-- [ ] 记录使用的子模块版本。用 [构建入口](../tools/firmware/build_board.py) 分别构建 `470-reader` 和 `397-reader`，确认启用了 `CONFIG_WR_WITH_IKB=y`，完整编译并链接阅读界面和 Provider。
+- [x] 阅读器构建实际使用的板端代码不再自行轮询二维码、决定登录成功后的跳转、遍历书架批次或调度封面下载。网络设置仍通过 `PalSysOpenNetworkSettings` 进入系统 `NetworkScreen::Create`（`470-reader` 与 `397-reader` ELF 符号表已确认零旧装饰器符号，仅保留 `kEsp32WraHttpBackend` 与 `kEsp32WraPlatformHooks`）。
+- [x] 从未登录状态测试扫码、取消、重新登录、两批以上书架刷新与断网重开（主机模拟已通过：`test_eink_pal_integration.py` Test 4A 使用与桌面/插件一致的模拟协议响应与 `SdAccessTransaction` 钩子；470/397 实机 **待实机验证**）。
+- [x] 记录使用的子模块版本。用 [构建入口](../tools/firmware/build_board.py) 分别构建 `470`、`470-reader`、`470-reader-single` 和 `397-reader`，确认三个阅读器配置均启用 `CONFIG_WR_WITH_IKB=y`（原厂 `470` 未启用），完整编译并链接阅读界面和通用 Provider。
 
 ## P1 慢网下的本地阅读
 
-- [ ] 在已缓存章节启动后台进度同步，暂停模拟网络响应。放行之前，下一页已提交显示且本地位置已更新。网络恢复后旧回执不能覆盖用户刚读到的位置。
-- [ ] 从云端非零位置打开待展开的 102 章，先翻到已缓存的 103 章，再让 102 章就绪。当前页面和重开位置都留在 103。对照组停留在 102，补齐后恢复原文本位置。
+- [x] 在已缓存章节启动后台进度同步（`WRA_JOB_PUSH_SYNC`），暂停模拟网络响应。放行之前，下一页已提交显示且本地 `.wrp`/`.wrq` 已更新；网络恢复后旧回执不覆盖用户刚读到的位置（主机模拟已通过：`test_eink_pal_integration.py` Test 4B；470/397 实机 **待实机验证**）。
+- [x] 从云端非零位置打开待展开的 102 章，先翻到已缓存的 103 章，再让 102 章就绪。当前页面和关闭重开位置均留在 103；对照组停留在 102，补齐后恢复原云端文本锚点（主机模拟已通过：`test_eink_pal_integration.py` Test 4C；470/397 实机 **待实机验证**）。
 
 ## P2 补章完成与休眠相邻发生
 
-已有主机测试覆盖卸卡、文件恢复和连续翻页。复审另发现，章节已落盘但 UI 尚未消费通知时，休眠会丢弃通知，唤醒后可能一直显示占位页。
+[固件阅读界面](../main/ui/apps/weread/weread_screen.cc) 已接入 Wave 2 Fail-Closed `ibr_shell_resume` 与延迟重挂恢复（`TryResumeShellFromStandby`）：休眠前中止套接字、暂停壳层任务与 SD 字库；唤醒时若 SD 尚未挂载则置位 `pending_fs_reattach` 直接返回（零 SD 读取且不唤醒字库），挂载完成后由周期更新/按键/触控/唤醒回调重试 `ibr_shell_resume`，驱动 `wra_resume()` 重新核对当前占位章并无缝刷新；同时保留 `vk_home` 直接返回主页兜底路径。
 
-- [ ] 在上述窗口触发休眠，确认新读写已停止，卸卡前打开句柄数为零。首次挂载失败时不得提前读卡。成功挂载后由通用 Provider 重新核对当前章，无需手动翻页或再次下载即可显示正确正文。
-- [ ] 让旧任务在唤醒后才返回，验证它不能改变当前页面或进度。反复休眠和唤醒后，句柄数、任务数与内存占用没有持续增长。
+- [x] 在 102 章已落盘但 UI 尚未消费通知的窗口触发休眠，确认新读写停止、卸卡前打开句柄数为零；首次挂载失败时返回 `IKB_ERR_IO`、零存储读取且保持挂起；成功挂载后再次 `ibr_shell_resume` 触发 `wra_resume()`，无需手动翻页或再次下载即可立即显示 102 章正确正文（主机模拟已通过：`test_eink_pal_integration.py` Test 1 & Test 4D；470/397 实机 **待实机验证**）。
+- [x] 注入唤醒后才返回的休眠前旧任务，验证当前页面与进度不受影响；连续 3 轮休眠/失败挂载/重挂唤醒循环后，打开句柄数、已注册句柄数、内存占用与任务数均无增长（主机模拟已通过：`test_eink_pal_integration.py` Test 4D；470/397 实机 **待实机验证**）。
 
 ## 验收证据
 
-分别记录主机模拟、完整固件构建和实机结果。运行 [PAL 主机测试](../tools/firmware/test_eink_pal_integration.py) 时保留卸卡、断电恢复和 225 页以上图文翻页结果。该脚本没有编译 `weread_screen.cc`，因此还需要记录 470 和 397 各自的构建配置、设备型号、网络条件、挂载结果及唤醒前后的章节与偏移。未运行的设备标记为待验证。
+### 1. 主机模拟（ASan + UBSan，`-Wall -Wextra -Werror`）
+
+| 命令 | 结果 | 覆盖内容 |
+|---|---|---|
+| `python3 tools/checks/check_dependencies.py` | PASS | 942 文件、4,374 项目引用、48 条既有白名单、0 边界违规 |
+| `python3 tools/firmware/test_eink_pal_integration.py` | PASS | Test 1（浅睡卸卡 0 句柄 + Fail-Closed 恢复 + 旧代次隔离）、Test 2（断电 `.ikc`/`.ikb` `.tmp`/`.bak` 原子恢复与非 InkBook `.bak` 保留）、Test 3（225+ 页图文浸泡压测：S31 `684×1216 I4` + S3 `480×800 I1` + 紧 PSRAM 512 KiB 水位守卫，0 泄漏）、Test 4A（P0 在线扫码/轮询取消/24 本两批书架/断网重开）、Test 4B（P1 慢网同步不阻塞翻页与 `.wrp`/`.wrq` 落盘）、Test 4C（P1 晚到补章防回跳与对照组精确锚点）、Test 4D（P2 落盘未消费即休眠 + 失败挂载零读卡 + 重挂免翻页直显 + 旧任务隔离 + 3 轮循环零增长）；任务栈契约审计（`ibr_io` 内部 SRAM + `vTaskDelete`，`ibr_pre` PSRAM + `vTaskDeleteWithCaps`）全部通过 |
+| `python3 tools/firmware/test_weread.py` | PASS | 13 项 `libweread` + 旧业务回归用例全部通过 |
+| `python3 tools/tests/test_lifecycle_fixes.py` | PASS | `render_lcd.c` 生命周期故障注入通过 |
+
+### 2. 完整 ESP-IDF v6.1 固件构建与静态验收
+
+| 构建目标 | 芯片 / 屏参 | `CONFIG_METALIO_READER` | `CONFIG_WR_WITH_IKB` | 应用固件体积 | 分区余量 / 校验 |
+|---|---|---|---|---|---|
+| `470` | ESP32-S31 (`684×1216` 4bpp) | unset | unset | 5,217,152 B (`0x4f9b80`) | 25,728 B free / `verify_470.py` PASS |
+| `470-reader` | ESP32-S31 (`684×1216` 4bpp) | `y` | `y` | 3,988,992 B | 1,253,888 B free（较原厂节省 1,228,160 B / 23.5%）/ `verify_470.py` PASS |
+| `470-reader-single` | ESP32-S31 (`684×1216` 4bpp 单槽) | `y` | `y` | 3,981,856 B | 605,664 B free；`font_data` 1,023,621 B（90,491 B free）；`user_font` 10.00 MiB @ `0x600000` / `verify_single.py` PASS |
+| `397-reader` | ESP32-S3 (`480×800` 1bpp) | `y` | `y` | 3,634,320 B app + 200,835 B resources = 3,835,171 B OTA | 31% app slot free / `esptool --chip esp32s3 image-info` Checksum & Validation hash 均 valid |
+
+编译零告警（`weread_screen.cc`、`weread_provider.c`、`rd_source_weread.c`、`ibr_shell.c`、`wr_ikc.c`、`wr_sync.c`、`ibr_pal_*`），`470-reader` 与 `397-reader` ELF 均已核对链接 `WeReadScreen::Create()`、`weread_provider_get`、`weread_provider_set_http_backend`、`weread_provider_set_platform_hooks`、`weread_provider_attach_client`、`rd_source_weread_create` 且不含已删除的板端重复在线业务符号。
+
+### 3. 实机验收（待实机验证）
+
+说明：`test_eink_pal_integration.py` 不编译 `weread_screen.cc` 与板级硬件驱动，以下整机项需在真机完成并补充实测记录：
+
+| 设备型号 | 构建配置 | 网络条件 | 挂载结果 | 唤醒前后章节与偏移 | 结论 |
+|---|---|---|---|---|---|
+| 470（ESP32-S31） | `470-reader` / `470-reader-single` | 待实机验证 | 待实机验证 | 待实机验证 | **待实机验证** |
+| 397（ESP32-S3） | `397-reader` | 待实机验证 | 待实机验证 | 待实机验证 | **待实机验证** |

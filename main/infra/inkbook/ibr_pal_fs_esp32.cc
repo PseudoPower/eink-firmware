@@ -47,6 +47,7 @@ struct Esp32FileHandle {
     FILE                *fp = nullptr;
     uint64_t             cached_size = 0ull;
     bool                 detached = false;
+    bool                 opened_in_reattach = false;
     Esp32FileHandle     *prev = nullptr;
     Esp32FileHandle     *next = nullptr;
 };
@@ -349,23 +350,48 @@ ikb_err_t PalFsReattachAll(void *ctx) {
     ikb_err_t first_err = IKB_OK;
     std::lock_guard<std::mutex> fs_guard(fs->fs_lock);
     for (Esp32FileHandle *h = fs->head; h != nullptr; h = h->next) {
+        h->opened_in_reattach = false;
+    }
+    for (Esp32FileHandle *h = fs->head; h != nullptr; h = h->next) {
         std::lock_guard<std::mutex> file_guard(h->lock);
         if (h->detached && h->fp == nullptr) {
             FILE *fp = std::fopen(h->path.c_str(), "rb");
             uint64_t fsize = 0ull;
             if (fp != nullptr && QueryFileSize(fp, h->path.c_str(), &fsize)) {
-                h->fp          = fp;
-                h->cached_size = fsize;
-                h->detached    = false;
+                h->fp                 = fp;
+                h->cached_size        = fsize;
+                h->detached           = false;
+                h->opened_in_reattach = true;
                 fs->open_count++;
             } else {
                 if (fp != nullptr) {
                     std::fclose(fp);
                 }
-                if (first_err == IKB_OK) {
-                    first_err = IKB_ERR_IO;
-                }
+                first_err = IKB_ERR_IO;
+                break;
             }
+        }
+    }
+    if (first_err != IKB_OK) {
+        /* Atomic all-or-nothing rollback: never leak partially reopened handles
+         * across a failed resume / subsequent standby SD unmount. */
+        for (Esp32FileHandle *h = fs->head; h != nullptr; h = h->next) {
+            std::lock_guard<std::mutex> file_guard(h->lock);
+            if (h->opened_in_reattach) {
+                if (h->fp != nullptr) {
+                    std::fclose(h->fp);
+                    h->fp = nullptr;
+                    if (fs->open_count > 0u) {
+                        fs->open_count--;
+                    }
+                }
+                h->detached           = true;
+                h->opened_in_reattach = false;
+            }
+        }
+    } else {
+        for (Esp32FileHandle *h = fs->head; h != nullptr; h = h->next) {
+            h->opened_in_reattach = false;
         }
     }
     return first_err;

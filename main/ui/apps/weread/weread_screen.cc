@@ -5,18 +5,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
 #include <mutex>
 #include <new>
-#include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <unistd.h>
-#include <vector>
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <esp_timer.h>
 #include <lvgl.h>
 
 #include "boards/common/board/board.h"
@@ -25,11 +20,11 @@
 #include "ibr_pal/ibr_pal.h"
 #include "ibr_ui/ibr_local_provider.h"
 #include "ibr_ui/ibr_shell.h"
+#include "infra/image/raster_image.h"
 #include "infra/inkbook/ibr_pal_fs_esp32.h"
 #include "infra/inkbook/ibr_pal_image_esp32.h"
 #include "infra/inkbook/ibr_pal_mem_esp32.h"
 #include "infra/inkbook/ibr_pal_task_esp32.h"
-#include "infra/image/raster_image.h"
 #include "infra/storage/sd_paths.h"
 #include "ui/apps/settings/network/network_screen.h"
 #include "ui/apps/weread/ibr_pal_font_esp32.h"
@@ -48,8 +43,6 @@ namespace {
 
 constexpr const char *kTag = "WeReadScreen";
 constexpr const char *kPerfTag = "WeReadPerf";
-constexpr uint16_t kQrMaxDimPx = 280u;
-constexpr size_t kShelfBatchSize = 20u;
 
 #if CONFIG_METALIO_LINKUI
 constexpr const char *kBooksRootDir = SD_PATH_BOOKS;
@@ -87,13 +80,17 @@ void MigrateLegacyWeReadDirIfNeeded() {
 }
 
 void EnsureStorageDirectories(const ibr_pal_t &pal) {
-    SdAccessTransaction tx;
-    if (!tx || SdAccessIsQuiescing()) {
-        return;
+    bool admitted = false;
+    {
+        SdAccessTransaction tx;
+        if (tx && !SdAccessIsQuiescing()) {
+            admitted = true;
+            (void)SdEnsureDir(SD_PATH_WEREAD);
+            (void)SdEnsureDir(kBooksRootDir);
+        }
     }
-    (void)SdEnsureDir(SD_PATH_WEREAD);
-    (void)SdEnsureDir(kBooksRootDir);
-    if (pal.fs.recover_dir != nullptr) {
+    if (admitted && pal.fs.recover_dir != nullptr) {
+        /* PalFsRecoverDir manages its own SdAccessTransaction (zero nesting). */
         (void)pal.fs.recover_dir(pal.fs.ctx, kBooksRootDir);
     }
 }
@@ -203,877 +200,31 @@ const wra_http_backend_t kEsp32WraHttpBackend = {
     WraBackendDestroyCtx,
 };
 
-/* -------------------------------------------------------------------------
- * ESP32 Online QR-Poll & Shelf/Cover Sync Decorator over `weread_provider`
- * (Reuses 100% of `weread_provider` + `rd_source_weread` without duplication)
- * ------------------------------------------------------------------------- */
-enum class OnlineTaskKind : uint8_t {
-    kNone      = 0,
-    kQrLogin   = 1,
-    kShelfSync = 2,
-};
-
-using ListGetItemFn = bool (*)(void *, uint32_t, ibr_list_item_t *);
-
-struct Esp32WeReadProviderCtx {
-    const ibr_provider_t *inner_prov = nullptr;
-    void                 *inner_ctx = nullptr;
-    ListGetItemFn         inner_list_get_item = nullptr;
-    ibr_host_t            host{};
-    std::string           cache_dir;
-    Esp32HttpTransport   *transport = nullptr;
-    wr_client_t          *client = nullptr;
-
-    std::mutex            mu;
-    uint64_t              epoch = 1ull;
-    bool                  suspended = false;
-    bool                  shutting_down = false;
-    bool                  worker_busy = false;
-    bool                  qr_modal_active = false;
-    bool                  qr_text_dirty = false;
-    bool                  need_inner_reattach = false;
-    bool                  need_inner_refresh = false;
-    bool                  pending_session_dirty = false;
-    bool                  pending_logged_in = false;
-    wr_session_t          pending_session{};
-    char                  qr_body_pending[160]{};
-    char                  qr_body_ui[160]{};
-    rd_bitmap_t           qr_bmp{};
-    uint8_t              *qr_raw_png = nullptr;
-    size_t                qr_raw_len = 0u;
-    bool                  qr_raw_dirty = false;
-};
-
-struct OnlineJobArg {
-    Esp32WeReadProviderCtx *ctx = nullptr;
-    OnlineTaskKind          kind = OnlineTaskKind::kNone;
-    uint64_t                epoch = 0ull;
-    bool                    seed_logged_in = false;
-    wr_session_t            seed_session{};
-};
-
-void FreeQrBitmap(const ibr_host_t &host, rd_bitmap_t &bmp) {
-    if (bmp.pixels != nullptr && host.pal != nullptr) {
-        if (host.pal->image_decoder.release != nullptr) {
-            host.pal->image_decoder.release(host.pal->image_decoder.ctx, &bmp);
-        } else if (host.pal->large_alloc.free != nullptr) {
-            host.pal->large_alloc.free(host.pal->large_alloc.ctx, bmp.pixels);
-        }
+bool WraPlatformStorageBegin(void * /*ctx*/, void **out_token) {
+    if (out_token == nullptr) {
+        return false;
     }
-    std::memset(&bmp, 0, sizeof(bmp));
-}
-
-bool CountBytesCb(const uint8_t * /*chunk*/, size_t len, void *raw) {
-    *static_cast<size_t *>(raw) += len;
+    *out_token = nullptr;
+    if (SdAccessIsQuiescing() || SdAccessStatus().code != StorageErrorCode::None) {
+        return false;
+    }
+    auto *tx = new (std::nothrow) SdAccessTransaction();
+    if (tx == nullptr || !(*tx) || SdAccessIsQuiescing()) {
+        delete tx;
+        return false;
+    }
+    *out_token = tx;
     return true;
 }
 
-struct ShelfIdCollector {
-    std::vector<std::string> ids;
-};
-
-bool OnShelfIdCb(const wr_shelf_id_t *item, void *raw) {
-    if (item != nullptr && item->book_id[0] != '\0' && item->type == 0) {
-        static_cast<ShelfIdCollector *>(raw)->ids.emplace_back(item->book_id);
-    }
-    return true;
+void WraPlatformStorageEnd(void * /*ctx*/, void *token) {
+    delete static_cast<SdAccessTransaction *>(token);
 }
 
-bool OnShelfBookCb(const wr_book_t *book, void *raw) {
-    if (book != nullptr && book->book_id[0] != '\0') {
-        static_cast<std::vector<wr_book_t> *>(raw)->push_back(*book);
-    }
-    return true;
-}
-
-wr_err_t SyncOnlineShelfAndCovers(Esp32WeReadProviderCtx *ctx, wr_client_t *oc, uint64_t job_epoch) {
-    auto aborted = [&]() {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        return ctx->suspended || ctx->shutting_down || ctx->epoch != job_epoch ||
-               ctx->transport->cancelled.load(std::memory_order_acquire);
-    };
-    if (aborted() || oc == nullptr || !wr_client_is_logged_in(oc)) {
-        return WR_ERR_ABORTED;
-    }
-    if (!Board::GetInstance().IsNetworkReady()) {
-        if (Board::GetInstance().IsWifiConfigMode() || !Board::GetInstance().EnsureNetworkReady(10000)) {
-            return WR_ERR_HTTP;
-        }
-    }
-    if (aborted()) {
-        return WR_ERR_ABORTED;
-    }
-
-    ShelfIdCollector id_col;
-    int64_t synckey = 0;
-    int32_t book_count = 0;
-    wr_err_t rc = wr_shelf_sync_ids(oc, 0, OnShelfIdCb, &id_col, &synckey, &book_count);
-    if (rc == WR_ERR_AUTH_EXPIRED && !aborted()) {
-        if (wr_auth_refresh(oc, "/shelf/sync") == WR_OK) {
-            id_col.ids.clear();
-            rc = wr_shelf_sync_ids(oc, 0, OnShelfIdCb, &id_col, &synckey, &book_count);
-        }
-    }
-    if (rc != WR_OK) {
-        return rc;
-    }
-
-    std::vector<wr_book_t> books;
-    books.reserve(id_col.ids.size());
-    for (size_t off = 0u; off < id_col.ids.size(); off += kShelfBatchSize) {
-        if (aborted()) {
-            return WR_ERR_ABORTED;
-        }
-        const size_t take = std::min(kShelfBatchSize, id_col.ids.size() - off);
-        const char *batch[kShelfBatchSize]{};
-        for (size_t i = 0u; i < take; ++i) {
-            batch[i] = id_col.ids[off + i].c_str();
-        }
-        rc = wr_shelf_fetch_books(oc, batch, take, OnShelfBookCb, &books);
-        if (rc == WR_ERR_AUTH_EXPIRED && !aborted() && wr_auth_refresh(oc, "/shelf/syncbook") == WR_OK) {
-            rc = wr_shelf_fetch_books(oc, batch, take, OnShelfBookCb, &books);
-        }
-        if (rc != WR_OK) {
-            return rc;
-        }
-    }
-
-    if (aborted()) {
-        return WR_ERR_ABORTED;
-    }
-
-    /* Persist shelf snapshot & per-book metadata inside SdAccessTransaction */
-    {
-        SdAccessTransaction tx;
-        if (!tx || SdAccessIsQuiescing()) {
-            return WR_ERR_STORAGE;
-        }
-        (void)wr_store_migrate_v2(oc);
-        for (const auto &b : books) {
-            (void)wr_store_save_book_meta(oc, &b);
-        }
-        rc = wr_store_save_shelf(oc, books.empty() ? nullptr : books.data(), books.size());
-        if (rc != WR_OK) {
-            return rc;
-        }
-    }
-
-    /* Warm first page of missing shelf covers (up to 10 books per sync) */
-    const size_t max_covers = std::min<size_t>(books.size(), 10u);
-    for (size_t i = 0u; i < max_covers && !aborted(); ++i) {
-        if (books[i].cover[0] == '\0') {
-            continue;
-        }
-        char key[WR_IMAGE_KEY_LEN]{};
-        if (wr_book_cover_key(&books[i], key) && key[0] != '\0') {
-            size_t cached_bytes = 0u;
-            bool already_cached = false;
-            {
-                SdAccessTransaction tx;
-                if (!tx || SdAccessIsQuiescing()) {
-                    break;
-                }
-                already_cached = (wr_image_read(oc, key, CountBytesCb, &cached_bytes) == WR_OK &&
-                                  cached_bytes > 16u);
-            }
-            if (already_cached) {
-                continue;
-            }
-        }
-        SdAccessTransaction tx;
-        if (!tx || SdAccessIsQuiescing()) {
-            break;
-        }
-        (void)wr_book_cover(oc, &books[i], key);
-    }
-    return WR_OK;
-}
-
-void RunOnlineQrLogin(Esp32WeReadProviderCtx *ctx, wr_client_t *oc, uint64_t job_epoch) {
-    auto aborted = [&]() {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        return ctx->suspended || ctx->shutting_down || ctx->epoch != job_epoch ||
-               !ctx->qr_modal_active || ctx->transport->cancelled.load(std::memory_order_acquire);
-    };
-    auto wake = [&]() {
-        if (ctx->host.pal != nullptr && ctx->host.pal->input.wake_ui != nullptr) {
-            ctx->host.pal->input.wake_ui(ctx->host.pal->input.ctx);
-        }
-    };
-
-    if (!Board::GetInstance().IsNetworkReady()) {
-        if (Board::GetInstance().IsWifiConfigMode() || !Board::GetInstance().EnsureNetworkReady(15000)) {
-            std::lock_guard<std::mutex> guard(ctx->mu);
-            if (ctx->epoch == job_epoch && ctx->qr_modal_active) {
-                std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending), "%s",
-                              "Wi-Fi 未连接，请点击「网络设置」连接后再扫码");
-                ctx->qr_text_dirty = true;
-            }
-            wake();
-            return;
-        }
-    }
-    if (aborted() || oc == nullptr) {
-        return;
-    }
-
-    wr_qr_session_t qr{};
-    wr_err_t rc = wr_auth_start_qr(oc, &qr);
-    if (rc != WR_OK || qr.qr_image == nullptr || qr.qr_image_len == 0u) {
-        wr_qr_session_free(oc, &qr);
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        if (ctx->epoch == job_epoch && ctx->qr_modal_active) {
-            std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending),
-                          "获取登录二维码失败 (%s)", wr_err_str(rc));
-            ctx->qr_text_dirty = true;
-        }
-        wake();
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        if (ctx->epoch == job_epoch && ctx->qr_modal_active) {
-            if (ctx->qr_raw_png != nullptr) {
-                heap_caps_free(ctx->qr_raw_png);
-                ctx->qr_raw_png = nullptr;
-                ctx->qr_raw_len = 0u;
-            }
-            ctx->qr_raw_png = static_cast<uint8_t *>(
-                heap_caps_malloc(qr.qr_image_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (ctx->qr_raw_png != nullptr) {
-                std::memcpy(ctx->qr_raw_png, qr.qr_image, qr.qr_image_len);
-                ctx->qr_raw_len   = qr.qr_image_len;
-                ctx->qr_raw_dirty = true;
-            }
-            std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending), "%s",
-                          "请使用手机微信扫描二维码登录");
-            ctx->qr_text_dirty = true;
-        }
-    }
-    wake();
-
-    for (int round = 0; round < 10 && !aborted(); ++round) {
-        wr_qr_status_t status = WR_QR_WAITING;
-        char wx_code[96]{};
-        rc = wr_auth_poll_qr(oc, &qr, &status, wx_code, sizeof(wx_code));
-        if (aborted()) {
-            break;
-        }
-        if (rc != WR_OK) {
-            std::lock_guard<std::mutex> guard(ctx->mu);
-            if (ctx->epoch == job_epoch && ctx->qr_modal_active) {
-                std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending),
-                              "等待扫码超时或网络中断 (%s)", wr_err_str(rc));
-                ctx->qr_text_dirty = true;
-            }
-            wake();
-            break;
-        }
-        if (status == WR_QR_SCANNED) {
-            constexpr const char *kScannedMsg = "已扫码，请在手机微信中点击确认登录...";
-            bool changed = false;
-            {
-                std::lock_guard<std::mutex> guard(ctx->mu);
-                if (ctx->epoch == job_epoch && ctx->qr_modal_active &&
-                    std::strcmp(ctx->qr_body_pending, kScannedMsg) != 0) {
-                    std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending), "%s", kScannedMsg);
-                    ctx->qr_text_dirty = true;
-                    changed = true;
-                }
-            }
-            if (changed) {
-                wake();
-            }
-            continue;
-        }
-        if (status == WR_QR_TIMEOUT || status == WR_QR_CANCELED || status == WR_QR_ERROR) {
-            std::lock_guard<std::mutex> guard(ctx->mu);
-            if (ctx->epoch == job_epoch && ctx->qr_modal_active) {
-                std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending), "%s",
-                              (status == WR_QR_CANCELED)
-                                  ? "已取消扫码，请点击「扫码登录」重试"
-                                  : "二维码已过期，请点击「扫码登录」重新获取");
-                ctx->qr_text_dirty = true;
-            }
-            wake();
-            break;
-        }
-        if (status == WR_QR_CONFIRMED && wx_code[0] != '\0') {
-            rc = wr_auth_login(oc, wx_code);
-            if (rc == WR_OK) {
-                {
-                    std::lock_guard<std::mutex> guard(ctx->mu);
-                    if (ctx->epoch == job_epoch) {
-                        std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending), "%s",
-                                      "登录成功，正在同步微信读书书架...");
-                        ctx->qr_text_dirty = true;
-                    }
-                }
-                wake();
-                (void)SyncOnlineShelfAndCovers(ctx, oc, job_epoch);
-                {
-                    std::lock_guard<std::mutex> guard(ctx->mu);
-                    if (ctx->epoch == job_epoch) {
-                        ctx->qr_modal_active     = false;
-                        ctx->qr_text_dirty       = true;
-                        ctx->need_inner_reattach = true;
-                        ctx->need_inner_refresh  = true;
-                    }
-                }
-            } else {
-                std::lock_guard<std::mutex> guard(ctx->mu);
-                if (ctx->epoch == job_epoch && ctx->qr_modal_active) {
-                    std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending),
-                                  "登录验证失败 (%s)", wr_err_str(rc));
-                    ctx->qr_text_dirty = true;
-                }
-            }
-            wake();
-            break;
-        }
-    }
-
-    wr_qr_session_free(oc, &qr);
-}
-
-void Esp32OnlineWorkerFn(void *raw_arg) {
-    auto *job = static_cast<OnlineJobArg *>(raw_arg);
-    if (job == nullptr || job->ctx == nullptr) {
-        heap_caps_free(job);
-        return;
-    }
-    Esp32WeReadProviderCtx *ctx = job->ctx;
-    const OnlineTaskKind kind = job->kind;
-    const uint64_t job_epoch = job->epoch;
-    const bool seed_logged_in = job->seed_logged_in;
-    const wr_session_t seed_session = job->seed_session;
-    heap_caps_free(job);
-
-    /* Use a dedicated worker-local wr_client_t so ibr_io NEVER mutates ctx->client
-     * concurrently with the UI thread / weread_provider. Session changes are
-     * marshaled back to ctx->client on the UI thread in Esp32WraOnPoll(). */
-    wr_client_t *oc = (ctx->transport != nullptr)
-                    ? wr_client_create(&ctx->transport->wr_hal, nullptr)
-                    : nullptr;
-    if (oc != nullptr) {
-        (void)wr_client_device_id(oc);
-        if (!ctx->cache_dir.empty()) {
-            (void)wr_client_set_cache_dir(oc, ctx->cache_dir.c_str());
-        }
-        if (kind == OnlineTaskKind::kShelfSync && seed_logged_in && !wr_client_is_logged_in(oc)) {
-            (void)wr_client_set_session(oc, &seed_session);
-        }
-
-        const bool before_logged = wr_client_is_logged_in(oc);
-        wr_session_t before_sess{};
-        if (before_logged) {
-            wr_client_get_session(oc, &before_sess);
-        }
-
-        if (kind == OnlineTaskKind::kQrLogin) {
-            RunOnlineQrLogin(ctx, oc, job_epoch);
-        } else if (kind == OnlineTaskKind::kShelfSync) {
-            if (SyncOnlineShelfAndCovers(ctx, oc, job_epoch) == WR_OK) {
-                std::lock_guard<std::mutex> guard(ctx->mu);
-                if (!ctx->suspended && !ctx->shutting_down && ctx->epoch == job_epoch) {
-                    ctx->need_inner_refresh = true;
-                }
-            }
-        }
-
-        const bool after_logged = wr_client_is_logged_in(oc);
-        wr_session_t after_sess{};
-        if (after_logged) {
-            wr_client_get_session(oc, &after_sess);
-        }
-        const bool sess_changed =
-            (after_logged != before_logged) ||
-            (after_logged && std::memcmp(&after_sess, &before_sess, sizeof(after_sess)) != 0);
-        if (before_logged && !after_logged && !ctx->cache_dir.empty()) {
-            /* Server revoked/kicked session: clear .vid markers immediately on SD so even
-             * an abrupt reboot before UI poll cannot zombie-restore an offline session. */
-            SdAccessTransaction tx;
-            if (tx && !SdAccessIsQuiescing()) {
-                (void)std::remove((ctx->cache_dir + "/session.json").c_str());
-                (void)std::remove((ctx->cache_dir + "/session.kv").c_str());
-                (void)std::remove((ctx->cache_dir + "/session.kv.tmp").c_str());
-                if (DIR *d = ::opendir(ctx->cache_dir.c_str())) {
-                    while (struct dirent *de = ::readdir(d)) {
-                        if (de->d_name[0] == '.') {
-                            continue;
-                        }
-                        std::string sub = ctx->cache_dir + "/" + de->d_name;
-                        (void)std::remove((sub + "/.vid").c_str());
-                        (void)std::remove((sub + "/session.json").c_str());
-                    }
-                    (void)::closedir(d);
-                }
-            }
-        }
-        if (sess_changed) {
-            std::lock_guard<std::mutex> guard(ctx->mu);
-            if (!ctx->suspended && !ctx->shutting_down && ctx->epoch == job_epoch) {
-                ctx->pending_logged_in     = after_logged;
-                ctx->pending_session       = after_sess;
-                ctx->pending_session_dirty = true;
-                ctx->need_inner_reattach   = true;
-                ctx->need_inner_refresh    = true;
-            }
-        }
-        wr_client_destroy(oc);
-    }
-
-    bool should_wake = false;
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->worker_busy = false;
-        should_wake = !ctx->suspended && !ctx->shutting_down &&
-                      (ctx->need_inner_reattach || ctx->need_inner_refresh ||
-                       ctx->qr_raw_dirty || ctx->qr_text_dirty);
-    }
-    if (should_wake && ctx->host.pal != nullptr && ctx->host.pal->input.wake_ui != nullptr) {
-        ctx->host.pal->input.wake_ui(ctx->host.pal->input.ctx);
-    }
-}
-
-bool SubmitOnlineTask(Esp32WeReadProviderCtx *ctx, OnlineTaskKind kind,
-                      bool seed_logged_in = false, const wr_session_t *seed_session = nullptr) {
-    if (ctx == nullptr || ctx->host.pal == nullptr || ctx->host.pal->task.submit_io == nullptr) {
-        return false;
-    }
-    uint64_t job_epoch = 0ull;
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        if (ctx->suspended || ctx->shutting_down || ctx->worker_busy) {
-            return false;
-        }
-        ctx->transport->SetCancelled(false);
-        ctx->worker_busy = true;
-        job_epoch        = ++ctx->epoch;
-        if (kind == OnlineTaskKind::kQrLogin) {
-            ctx->qr_modal_active = true;
-            ctx->qr_text_dirty   = false;
-            std::snprintf(ctx->qr_body_pending, sizeof(ctx->qr_body_pending), "%s",
-                          "正在连接微信获取登录二维码...");
-            std::memcpy(ctx->qr_body_ui, ctx->qr_body_pending, sizeof(ctx->qr_body_ui));
-        }
-    }
-
-    void *raw_arg = heap_caps_malloc(sizeof(OnlineJobArg), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (raw_arg == nullptr) {
-        raw_arg = heap_caps_malloc(sizeof(OnlineJobArg), MALLOC_CAP_8BIT);
-    }
-    if (raw_arg == nullptr) {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->worker_busy = false;
-        if (kind == OnlineTaskKind::kQrLogin) {
-            ctx->qr_modal_active = false;
-            ctx->qr_text_dirty   = false;
-        }
-        return false;
-    }
-    auto *arg = new (raw_arg) OnlineJobArg();
-    arg->ctx            = ctx;
-    arg->kind           = kind;
-    arg->epoch          = job_epoch;
-    arg->seed_logged_in = seed_logged_in;
-    if (seed_logged_in && seed_session != nullptr) {
-        arg->seed_session = *seed_session;
-    }
-
-    if (ctx->host.pal->task.submit_io(ctx->host.pal->task.ctx, Esp32OnlineWorkerFn, arg) != IKB_OK) {
-        heap_caps_free(arg);
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->worker_busy = false;
-        if (kind == OnlineTaskKind::kQrLogin) {
-            ctx->qr_modal_active = false;
-            ctx->qr_text_dirty   = false;
-        }
-        return false;
-    }
-    if (ctx->host.request_redraw != nullptr) {
-        ctx->host.request_redraw(ctx->host.host_ctx);
-    }
-    return true;
-}
-
-ikb_err_t Esp32WraInit(void **out_ctx, const ibr_host_t *host) {
-    if (out_ctx == nullptr || host == nullptr || host->pal == nullptr) {
-        return IKB_ERR_INVALID_ARG;
-    }
-    *out_ctx = nullptr;
-
-    void *raw = host->pal->fast_alloc.alloc(host->pal->fast_alloc.ctx, sizeof(Esp32WeReadProviderCtx));
-    if (raw == nullptr) {
-        return IKB_ERR_NOMEM;
-    }
-    auto *ctx = new (raw) Esp32WeReadProviderCtx();
-    ctx->inner_prov = weread_provider_get();
-    ctx->host       = *host;
-    if (host->cache_dir != nullptr && host->cache_dir[0] != '\0') {
-        ctx->cache_dir = host->cache_dir;
-    }
-    ctx->transport  = g_active_transport;
-
-    weread_provider_set_http_backend(&kEsp32WraHttpBackend);
-
-    ikb_err_t err = ctx->inner_prov->init(&ctx->inner_ctx, host);
-    if (err != IKB_OK) {
-        ctx->~Esp32WeReadProviderCtx();
-        host->pal->fast_alloc.free(host->pal->fast_alloc.ctx, ctx);
-        return err;
-    }
-
-    if (ctx->transport != nullptr) {
-        ctx->client = wr_client_create(&ctx->transport->wr_hal, nullptr);
-        if (ctx->client != nullptr) {
-            (void)wr_client_device_id(ctx->client);
-            if (host->cache_dir != nullptr && host->cache_dir[0] != '\0') {
-                (void)wr_client_set_cache_dir(ctx->client, host->cache_dir);
-            }
-            (void)weread_provider_attach_client(ctx->inner_ctx, ctx->client, false);
-        }
-    }
-
-    *out_ctx = ctx;
-    return IKB_OK;
-}
-
-void Esp32WraSuspend(void *raw_ctx) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr) {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->suspended = true;
-        ctx->epoch++;
-        ctx->need_inner_reattach = false;
-        ctx->need_inner_refresh  = false;
-    }
-    if (ctx->transport != nullptr) {
-        ctx->transport->SetCancelled(true);
-    }
-    if (ctx->inner_prov->suspend != nullptr) {
-        ctx->inner_prov->suspend(ctx->inner_ctx);
-    }
-}
-
-void Esp32WraResume(void *raw_ctx) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr) {
-        return;
-    }
-    if (ctx->transport != nullptr) {
-        ctx->transport->SetCancelled(false);
-    }
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->suspended = false;
-    }
-    if (ctx->inner_prov->resume != nullptr) {
-        ctx->inner_prov->resume(ctx->inner_ctx);
-    }
-}
-
-void Esp32WraShutdown(void *raw_ctx) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr) {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->shutting_down   = true;
-        ctx->suspended       = true;
-        ctx->qr_modal_active = false;
-        ctx->epoch++;
-    }
-    if (ctx->transport != nullptr) {
-        ctx->transport->SetCancelled(true);
-    }
-    if (ctx->host.pal != nullptr && ctx->host.pal->task.wait_idle != nullptr) {
-        ctx->host.pal->task.wait_idle(ctx->host.pal->task.ctx);
-    }
-    if (ctx->inner_prov->shutdown != nullptr) {
-        ctx->inner_prov->shutdown(ctx->inner_ctx);
-        ctx->inner_ctx = nullptr;
-    }
-    if (ctx->qr_raw_png != nullptr) {
-        heap_caps_free(ctx->qr_raw_png);
-        ctx->qr_raw_png = nullptr;
-    }
-    FreeQrBitmap(ctx->host, ctx->qr_bmp);
-    if (ctx->client != nullptr) {
-        wr_client_destroy(ctx->client);
-        ctx->client = nullptr;
-    }
-    const ibr_host_t host = ctx->host;
-    ctx->~Esp32WeReadProviderCtx();
-    host.pal->fast_alloc.free(host.pal->fast_alloc.ctx, ctx);
-}
-
-void CancelAndDrainOnlineJobs(Esp32WeReadProviderCtx *ctx) {
-    if (ctx == nullptr) {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        ctx->epoch++;
-        ctx->qr_modal_active       = false;
-        ctx->qr_text_dirty         = false;
-        ctx->need_inner_reattach   = false;
-        ctx->need_inner_refresh    = false;
-        ctx->pending_session_dirty = false;
-        ctx->qr_raw_dirty          = false;
-    }
-    if (ctx->transport != nullptr) {
-        ctx->transport->SetCancelled(true);
-    }
-    if (ctx->host.pal != nullptr && ctx->host.pal->task.wait_idle != nullptr) {
-        ctx->host.pal->task.wait_idle(ctx->host.pal->task.ctx);
-    }
-    if (ctx->transport != nullptr) {
-        ctx->transport->SetCancelled(false);
-    }
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        if (ctx->qr_raw_png != nullptr) {
-            heap_caps_free(ctx->qr_raw_png);
-            ctx->qr_raw_png = nullptr;
-            ctx->qr_raw_len = 0u;
-        }
-        ctx->qr_raw_dirty = false;
-    }
-    FreeQrBitmap(ctx->host, ctx->qr_bmp);
-}
-
-bool Esp32WraGetListItem(void *raw_ctx, uint32_t index, ibr_list_item_t *out_item) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr || ctx->inner_list_get_item == nullptr) {
-        return false;
-    }
-    return ctx->inner_list_get_item(ctx->inner_ctx, index, out_item);
-}
-
-const ibr_action_item_t kQrModalButtons[] = {
-    { WRA_ACT_LOGIN_START,  "重新获取", false },
-    { WRA_ACT_NET_SETUP,    "网络设置", false },
-    { WRA_ACT_LOGIN_CANCEL, "返回",     false },
-};
-
-ikb_err_t Esp32WraDescribeView(void *raw_ctx, ibr_view_desc_t *out_view) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr || out_view == nullptr) {
-        return IKB_ERR_INVALID_ARG;
-    }
-    bool modal_active = false;
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        modal_active = ctx->qr_modal_active;
-        if (modal_active && ctx->qr_text_dirty) {
-            std::memcpy(ctx->qr_body_ui, ctx->qr_body_pending, sizeof(ctx->qr_body_ui));
-            ctx->qr_text_dirty = false;
-        }
-    }
-    if (modal_active) {
-        ctx->inner_list_get_item          = nullptr;
-        std::memset(out_view, 0, sizeof(*out_view));
-        out_view->kind                    = IBR_VIEW_MODAL;
-        out_view->modal.title             = "微信读书 · 扫码登录";
-        out_view->modal.body              = ctx->qr_body_ui;
-        out_view->modal.center_image      = (ctx->qr_bmp.pixels != nullptr) ? &ctx->qr_bmp : nullptr;
-        out_view->modal.progress_permille = -1;
-        out_view->modal.buttons           = kQrModalButtons;
-        out_view->modal.button_count      = static_cast<uint8_t>(
-            sizeof(kQrModalButtons) / sizeof(kQrModalButtons[0]));
-        return IKB_OK;
-    }
-    ikb_err_t err = ctx->inner_prov->describe_view(ctx->inner_ctx, out_view);
-    if (err == IKB_OK && out_view->kind == IBR_VIEW_LIST && out_view->list.get_item != nullptr) {
-        ctx->inner_list_get_item = out_view->list.get_item;
-        out_view->list.get_item  = Esp32WraGetListItem;
-    } else {
-        ctx->inner_list_get_item = nullptr;
-    }
-    return err;
-}
-
-ikb_err_t Esp32WraOnSelectItem(void *raw_ctx, uint32_t index) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    return (ctx && ctx->inner_prov->on_select_item)
-         ? ctx->inner_prov->on_select_item(ctx->inner_ctx, index)
-         : IKB_ERR_INVALID_ARG;
-}
-
-ikb_err_t Esp32WraOnAction(void *raw_ctx, uint32_t action_id) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr) {
-        return IKB_ERR_INVALID_ARG;
-    }
-
-    if (action_id == WRA_ACT_LOGOUT ||
-        action_id == WRA_ACT_LOGIN_CANCEL ||
-        action_id == WRA_ACT_DELETE_CACHE ||
-        action_id == WRA_ACT_MERGE_IKB ||
-        action_id == WRA_ACT_EXPORT_IKB) {
-        CancelAndDrainOnlineJobs(ctx);
-        return ctx->inner_prov->on_action(ctx->inner_ctx, action_id);
-    }
-
-    if (action_id == WRA_ACT_LOGIN_START) {
-        CancelAndDrainOnlineJobs(ctx);
-        if (SubmitOnlineTask(ctx, OnlineTaskKind::kQrLogin)) {
-            return IKB_OK;
-        }
-        return ctx->inner_prov->on_action(ctx->inner_ctx, action_id);
-    }
-
-    if (action_id == WRA_ACT_REFRESH) {
-        bool busy = false;
-        {
-            std::lock_guard<std::mutex> guard(ctx->mu);
-            ctx->qr_modal_active = false;
-            busy                 = ctx->worker_busy;
-        }
-        ikb_err_t err = ctx->inner_prov->on_action(ctx->inner_ctx, action_id);
-        wra_provider_stats_t pst{};
-        weread_provider_get_stats(ctx->inner_ctx, &pst);
-        if (!busy && ctx->client != nullptr && pst.inflight_jobs == 0u &&
-            !Board::GetInstance().IsWifiConfigMode() && wr_client_is_logged_in(ctx->client)) {
-            wr_session_t seed_sess{};
-            wr_client_get_session(ctx->client, &seed_sess);
-            (void)SubmitOnlineTask(ctx, OnlineTaskKind::kShelfSync, true, &seed_sess);
-        }
-        return err;
-    }
-
-    return ctx->inner_prov->on_action(ctx->inner_ctx, action_id);
-}
-
-bool Esp32WraOnBack(void *raw_ctx) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr) {
-        return false;
-    }
-    bool was_qr = false;
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        was_qr = ctx->qr_modal_active;
-    }
-    if (was_qr) {
-        CancelAndDrainOnlineJobs(ctx);
-        if (ctx->host.request_redraw != nullptr) {
-            ctx->host.request_redraw(ctx->host.host_ctx);
-        }
-        return true;
-    }
-    return ctx->inner_prov->on_back ? ctx->inner_prov->on_back(ctx->inner_ctx) : false;
-}
-
-void Esp32WraOnPoll(void *raw_ctx) {
-    auto *ctx = static_cast<Esp32WeReadProviderCtx *>(raw_ctx);
-    if (ctx == nullptr) {
-        return;
-    }
-
-    uint8_t *png_to_decode = nullptr;
-    size_t png_len = 0u;
-    bool text_changed = false;
-    bool do_reattach = false;
-    bool do_refresh = false;
-    bool apply_session = false;
-    bool new_logged_in = false;
-    wr_session_t new_session{};
-    {
-        std::lock_guard<std::mutex> guard(ctx->mu);
-        if (ctx->suspended || ctx->shutting_down) {
-            return;
-        }
-        if (ctx->qr_text_dirty) {
-            std::memcpy(ctx->qr_body_ui, ctx->qr_body_pending, sizeof(ctx->qr_body_ui));
-            ctx->qr_text_dirty = false;
-            text_changed       = true;
-        }
-        if (ctx->qr_raw_dirty && ctx->qr_raw_png != nullptr && ctx->qr_raw_len > 0u) {
-            png_to_decode     = ctx->qr_raw_png;
-            png_len           = ctx->qr_raw_len;
-            ctx->qr_raw_png   = nullptr;
-            ctx->qr_raw_len   = 0u;
-            ctx->qr_raw_dirty = false;
-        }
-        if (!ctx->worker_busy) {
-            do_reattach                = ctx->need_inner_reattach;
-            do_refresh                 = ctx->need_inner_refresh;
-            apply_session              = ctx->pending_session_dirty;
-            new_logged_in              = ctx->pending_logged_in;
-            new_session                = ctx->pending_session;
-            ctx->need_inner_reattach   = false;
-            ctx->need_inner_refresh    = false;
-            ctx->pending_session_dirty = false;
-        }
-    }
-
-    if (png_to_decode != nullptr) {
-        FreeQrBitmap(ctx->host, ctx->qr_bmp);
-        if (ctx->host.pal != nullptr && ctx->host.pal->image_decoder.decode != nullptr) {
-            ikb_image_info_t info{};
-            info.pixel_fmt = static_cast<uint8_t>(IKB_PIX_PNG);
-            info.codec     = static_cast<uint8_t>(IKB_CODEC_RAW);
-            info.data_size = static_cast<uint32_t>(png_len);
-            (void)ctx->host.pal->image_decoder.decode(ctx->host.pal->image_decoder.ctx,
-                                                      &info, png_to_decode, png_len,
-                                                      kQrMaxDimPx, kQrMaxDimPx, &ctx->qr_bmp);
-        }
-        heap_caps_free(png_to_decode);
-    }
-
-    if (do_reattach && ctx->client != nullptr) {
-        /* Drain any inner weread_provider background job before mutating ctx->client. */
-        if (ctx->host.pal != nullptr && ctx->host.pal->task.wait_idle != nullptr) {
-            ctx->host.pal->task.wait_idle(ctx->host.pal->task.ctx);
-        }
-        FreeQrBitmap(ctx->host, ctx->qr_bmp);
-        if (apply_session && !new_logged_in) {
-            /* Server kicked / revoked session: route through WRA_ACT_LOGOUT so
-             * weread_provider deletes .vid markers, clears NVS, detaches docs,
-             * clears shelf, and enters AUTH_MODAL without zombie offline re-login. */
-            do_refresh = false;
-            if (ctx->inner_prov->on_action != nullptr) {
-                (void)ctx->inner_prov->on_action(ctx->inner_ctx, WRA_ACT_LOGOUT);
-            }
-        } else {
-            if (apply_session && new_logged_in) {
-                (void)wr_client_set_session(ctx->client, &new_session);
-            }
-            (void)weread_provider_attach_client(ctx->inner_ctx, ctx->client, false);
-        }
-    }
-    if (do_refresh && ctx->inner_prov->on_action != nullptr) {
-        (void)ctx->inner_prov->on_action(ctx->inner_ctx, WRA_ACT_REFRESH);
-    }
-    if (ctx->inner_prov->on_poll != nullptr) {
-        ctx->inner_prov->on_poll(ctx->inner_ctx);
-    }
-    if ((text_changed || png_to_decode != nullptr || do_reattach || do_refresh) &&
-        ctx->host.request_redraw != nullptr) {
-        ctx->host.request_redraw(ctx->host.host_ctx);
-    }
-}
-
-const ibr_provider_t kEsp32WeReadProvider = {
-    "weread",
-    "微信读书",
-    IBR_PROVIDER_API_V1,
-    Esp32WraInit,
-    Esp32WraSuspend,
-    Esp32WraResume,
-    Esp32WraShutdown,
-    Esp32WraDescribeView,
-    Esp32WraOnSelectItem,
-    Esp32WraOnAction,
-    Esp32WraOnBack,
-    Esp32WraOnPoll,
+const wra_platform_hooks_t kEsp32WraPlatformHooks = {
+    nullptr,
+    WraPlatformStorageBegin,
+    WraPlatformStorageEnd,
 };
 
 /* -------------------------------------------------------------------------
@@ -1105,8 +256,10 @@ struct WeReadScreenRuntime {
     bool                   suspended = false;
     bool                   pending_fs_reattach = false;
     uint8_t                reattach_mounted_retries = 0u;
+    uint8_t                reattach_backoff_ticks = 0u;
 
     Esp32HttpTransport     http_transport;
+    wr_client_t           *wr_client = nullptr;
     ibr_pal_mem_esp32_t   *mem_pal = nullptr;
     ibr_pal_fs_esp32_t    *fs_pal = nullptr;
     ibr_pal_task_esp32_t  *task_pal = nullptr;
@@ -1122,33 +275,50 @@ WeReadScreenRuntime *g_rt = nullptr;
 
 void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt);
 
-bool EnsureFsAttached(WeReadScreenRuntime *rt) {
-    if (rt == nullptr || !rt->pending_fs_reattach) {
-        return true;
-    }
-    if (SdAccessIsQuiescing() || SdAccessStatus().code != StorageErrorCode::None) {
+bool TryResumeShellFromStandby(WeReadScreenRuntime *rt, bool user_initiated) {
+    if (rt == nullptr || rt->shell == nullptr) {
         return false;
     }
-    const ikb_err_t err = (rt->pal.fs.reattach_all != nullptr)
-                        ? rt->pal.fs.reattach_all(rt->pal.fs.ctx)
-                        : IKB_OK;
-    if (err != IKB_OK) {
-        if (++rt->reattach_mounted_retries < 5u) {
+    if (!user_initiated && rt->reattach_mounted_retries >= 5u) {
+        /* Back off periodic 200ms retries to every ~5s once mounted SD reattach
+         * fails repeatedly, while keeping pending_fs_reattach armed so any user
+         * input or later restoration immediately recovers without wedging UI. */
+        if (++rt->reattach_backoff_ticks < 25u) {
             return false;
         }
-        ESP_LOGW(kTag, "deferred standby fs reattach exhausted retries (err=%d)",
-                 static_cast<int>(err));
+        rt->reattach_backoff_ticks = 0u;
     }
-    rt->pending_fs_reattach      = false;
-    rt->reattach_mounted_retries = 0u;
+    if (SdAccessIsQuiescing() || SdAccessStatus().code != StorageErrorCode::None) {
+        rt->pending_fs_reattach = true;
+        return false;
+    }
+    rt->http_transport.SetCancelled(false);
     ibr_pal_font_esp32_resume_sd(rt->font_pal);
-    if (rt->shell != nullptr) {
-        (void)ibr_shell_force_present(rt->shell);
+    const ikb_err_t resume_err = ibr_shell_resume(rt->shell);
+    if (resume_err == IKB_OK) {
+        rt->pending_fs_reattach      = false;
+        rt->reattach_mounted_retries = 0u;
+        rt->reattach_backoff_ticks   = 0u;
         LogReaderPerfIfNeeded(rt);
+        ESP_LOGI(kTag, "standby resume complete: open_handles=%u",
+                 static_cast<unsigned>(ibr_pal_fs_esp32_open_handle_count(rt->fs_pal)));
+        return true;
     }
-    ESP_LOGI(kTag, "deferred standby fs reattach complete: open_handles=%u",
-             static_cast<unsigned>(ibr_pal_fs_esp32_open_handle_count(rt->fs_pal)));
-    return true;
+    rt->pending_fs_reattach    = true;
+    rt->reattach_backoff_ticks = 0u;
+    ibr_pal_font_esp32_suspend_sd(rt->font_pal);
+    if (rt->reattach_mounted_retries < 5u) {
+        ++rt->reattach_mounted_retries;
+        ESP_LOGW(kTag, "standby resume deferred (err=%d, sd=%d, retry=%u)",
+                 static_cast<int>(resume_err),
+                 static_cast<int>(SdAccessStatus().code),
+                 static_cast<unsigned>(rt->reattach_mounted_retries));
+    } else {
+        ESP_LOGW(kTag, "standby resume still pending (err=%d, sd=%d)",
+                 static_cast<int>(resume_err),
+                 static_cast<int>(SdAccessStatus().code));
+    }
+    return false;
 }
 
 void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt) {
@@ -1349,7 +519,7 @@ void PalInputWakeUi(void *raw_ctx) {
                     g_rt->suspended || g_rt->shell == nullptr) {
                     return;
                 }
-                if (!EnsureFsAttached(g_rt)) {
+                if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, false)) {
                     return;
                 }
                 (void)ibr_shell_poll_providers(g_rt->shell);
@@ -1388,7 +558,7 @@ void DispatchKeyToShell(ibr_key_t key) {
     if (g_rt == nullptr || g_rt->shell == nullptr || g_rt->suspended) {
         return;
     }
-    if (!EnsureFsAttached(g_rt)) {
+    if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
         return;
     }
     ibr_event_t ev{};
@@ -1412,6 +582,10 @@ bool OnVkKey(const char *key) {
         return true;
     }
     if (std::strcmp(key, "vk_home") == 0) {
+        if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
+            ScreenGoHome();
+            return true;
+        }
         const uint32_t before_seq = g_rt->present_seq;
         ibr_shell_stats_t before_st{};
         ibr_shell_get_stats(g_rt->shell, &before_st);
@@ -1435,6 +609,9 @@ bool OnBootClick() {
     if (g_rt == nullptr || g_rt->shell == nullptr || g_rt->suspended) {
         return false;
     }
+    if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
+        return true;
+    }
     ibr_shell_stats_t st{};
     ibr_shell_get_stats(g_rt->shell, &st);
     if (st.in_reader && !st.sheet_open) {
@@ -1449,6 +626,9 @@ bool OnBootLongPress() {
     if (g_rt == nullptr || g_rt->shell == nullptr || g_rt->suspended) {
         return false;
     }
+    if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
+        return true;
+    }
     const ibr_view_kind_t vk = ibr_shell_active_view_kind(g_rt->shell);
     if (vk == IBR_VIEW_LIST) {
         DispatchKeyToShell(IBR_KEY_MENU);
@@ -1462,7 +642,7 @@ void OnPeriodicUpdate() {
     if (g_rt == nullptr || g_rt->shell == nullptr || g_rt->suspended) {
         return;
     }
-    if (!EnsureFsAttached(g_rt)) {
+    if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, false)) {
         return;
     }
     (void)ibr_shell_poll_providers(g_rt->shell);
@@ -1479,32 +659,26 @@ void OnPowerEvent(UiPagePowerEvent event) {
         if (!g_rt->suspended) {
             g_rt->http_transport.SetCancelled(true);
             ibr_shell_suspend(g_rt->shell);
+            if (g_rt->pal.fs.detach_all != nullptr) {
+                /* Defense-in-depth: guarantee 0 open handles even if shell was already suspended. */
+                g_rt->pal.fs.detach_all(g_rt->pal.fs.ctx);
+            }
             ibr_pal_font_esp32_suspend_sd(g_rt->font_pal);
             g_rt->suspended                = true;
             g_rt->pending_fs_reattach      = false;
             g_rt->reattach_mounted_retries = 0u;
+            g_rt->reattach_backoff_ticks   = 0u;
             ESP_LOGI(kTag, "standby suspend complete: open_handles=%u sd_idle=%d",
                      static_cast<unsigned>(ibr_pal_fs_esp32_open_handle_count(g_rt->fs_pal)),
                      SdAccessIsIdle() ? 1 : 0);
         }
     } else if (event == UiPagePowerEvent::ResumeViews) {
         if (g_rt->suspended) {
-            g_rt->http_transport.SetCancelled(false);
-            ibr_pal_font_esp32_resume_sd(g_rt->font_pal);
             g_rt->suspended                = false;
+            g_rt->pending_fs_reattach      = false;
             g_rt->reattach_mounted_retries = 0u;
-            const ikb_err_t resume_err = ibr_shell_resume(g_rt->shell);
-            if (resume_err != IKB_OK) {
-                g_rt->pending_fs_reattach = true;
-                ESP_LOGW(kTag, "standby resume deferred fs reattach (err=%d, sd=%d)",
-                         static_cast<int>(resume_err),
-                         static_cast<int>(SdAccessStatus().code));
-            } else {
-                g_rt->pending_fs_reattach = false;
-                LogReaderPerfIfNeeded(g_rt);
-                ESP_LOGI(kTag, "standby resume complete: open_handles=%u",
-                         static_cast<unsigned>(ibr_pal_fs_esp32_open_handle_count(g_rt->fs_pal)));
-            }
+            g_rt->reattach_backoff_ticks   = 0u;
+            (void)TryResumeShellFromStandby(g_rt, false);
         }
     }
 }
@@ -1521,6 +695,13 @@ void DestroyRuntime() {
     if (rt->shell != nullptr) {
         ibr_shell_destroy(rt->shell);
         rt->shell = nullptr;
+    }
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(nullptr);
+
+    if (rt->wr_client != nullptr) {
+        wr_client_destroy(rt->wr_client);
+        rt->wr_client = nullptr;
     }
     if (g_active_transport == &rt->http_transport) {
         g_active_transport = nullptr;
@@ -1681,6 +862,18 @@ lv_obj_t *WeReadScreen::Create() {
     MigrateLegacyWeReadDirIfNeeded();
     EnsureStorageDirectories(rt->pal);
 
+    rt->wr_client = wr_client_create(&rt->http_transport.wr_hal, nullptr);
+    if (rt->wr_client != nullptr) {
+        (void)wr_client_device_id(rt->wr_client);
+        SdAccessTransaction tx;
+        if (tx && !SdAccessIsQuiescing()) {
+            (void)wr_client_set_cache_dir(rt->wr_client, SD_PATH_WEREAD);
+        }
+    }
+
+    weread_provider_set_http_backend(&kEsp32WraHttpBackend);
+    weread_provider_set_platform_hooks(&kEsp32WraPlatformHooks);
+
     ibr_shell_cfg_t sh_cfg{};
     ibr_shell_cfg_default(&sh_cfg);
     sh_cfg.pal                   = &rt->pal;
@@ -1691,9 +884,11 @@ lv_obj_t *WeReadScreen::Create() {
     sh_cfg.full_refresh_interval = BOARD_DISPLAY_PARTIALS_PER_FULL;
     sh_cfg.enable_prerender      = true;
 
-    if (ibr_shell_create(&rt->shell, &sh_cfg) != IKB_OK ||
-        ibr_shell_add_provider(rt->shell, &kEsp32WeReadProvider, &rt->wra_prov_ctx) != IKB_OK ||
-        ibr_shell_add_provider(rt->shell, ibr_local_provider_get(), &rt->local_prov_ctx) != IKB_OK) {
+    if (rt->wr_client == nullptr ||
+        ibr_shell_create(&rt->shell, &sh_cfg) != IKB_OK ||
+        ibr_shell_add_provider(rt->shell, weread_provider_get(), &rt->wra_prov_ctx) != IKB_OK ||
+        ibr_shell_add_provider(rt->shell, ibr_local_provider_get(), &rt->local_prov_ctx) != IKB_OK ||
+        weread_provider_attach_client(rt->wra_prov_ctx, rt->wr_client, false) != IKB_OK) {
         ESP_LOGE(kTag, "ibr_shell / provider mount failed");
         DestroyRuntime();
         return scr;
@@ -1705,7 +900,7 @@ lv_obj_t *WeReadScreen::Create() {
             if (g_rt == nullptr || g_rt->shell == nullptr || g_rt->suspended) {
                 return;
             }
-            if (!EnsureFsAttached(g_rt)) {
+            if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
                 return;
             }
             lv_indev_t *indev = lv_event_get_indev(e);

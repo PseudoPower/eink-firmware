@@ -481,8 +481,8 @@ std::vector<uint8_t> MakeTestGrayPng(uint16_t w, uint16_t h, uint8_t seed) {
     };
 
     uint8_t ihdr[13] = {
-        static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w & 0xFFu),
-        static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h & 0xFFu),
+        0u, 0u, static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w & 0xFFu),
+        0u, 0u, static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h & 0xFFu),
         8u, 0u, 0u, 0u, 0u
     };
     append_chunk("IHDR", ihdr, sizeof(ihdr));
@@ -1012,10 +1012,16 @@ void TestStandbySdUnmountAndEpochIsolation(const fs::path &root) {
                               &probe_io) == IKB_ERR_IO);
 
     /* Simulate transient slow SD remount: Resume arrives BEFORE SD card finishes mounting!
-     * ibr_shell_resume MUST fail with IKB_ERR_IO leaving handles detached, and a subsequent
-     * deferred reattach_all() after SD remount MUST restore open handles and exact page! */
+     * ibr_shell_resume MUST fail-closed with IKB_ERR_IO leaving handles detached and shell
+     * suspended, and a subsequent ibr_shell_resume() after SD remount MUST restore open
+     * handles, trigger provider->resume(), and recover the exact reading page! */
     assert(ibr_shell_resume(shell) == IKB_ERR_IO);
     assert(ibr_pal_fs_esp32_open_handle_count(h.fs) == 0u);
+    {
+        ibr_shell_stats_t st_fail{};
+        ibr_shell_get_stats(shell, &st_fail);
+        assert(st_fail.suspended);
+    }
 
     /* Now finish SD remount and execute the pre-sleep queued IO job across the wake boundary:
      * its pre-sleep suspend_epoch MUST still prevent it from emitting a completion! */
@@ -1023,9 +1029,8 @@ void TestStandbySdUnmountAndEpochIsolation(const fs::path &root) {
     assert(ibr_pal_task_esp32_run_one_io(h.task));
 
     /* Deferred retry succeeds once SD is mounted */
-    assert(h.pal.fs.reattach_all(h.pal.fs.ctx) == IKB_OK);
+    assert(ibr_shell_resume(shell) == IKB_OK);
     assert(ibr_pal_fs_esp32_open_handle_count(h.fs) >= 1u);
-    assert(ibr_shell_force_present(shell) == IKB_OK);
 
     sess = ibr_shell_reader_session(shell);
     assert(sess != nullptr && sess->active && sess->cur.valid);
@@ -1340,6 +1345,1139 @@ void Test200PageSoakAndPsramWatermark(const fs::path &root) {
     std::puts("PASS  Test 3: 225+ page illustrated soak (684x1216 I4 + 480x800 I1), 0 leaks, and PSRAM watermark guard");
 }
 
+/* ============================================================================
+ * Test 4: Generic `weread_provider` + ESP32 PAL + `SdAccessTransaction` Hooks
+ *         P0 Online QR Login / Cancel / 2-Batch Shelf / Offline Reopen,
+ *         P1 Slow-Network Non-Blocking Turns,
+ *         P1 Late Materialization Navigation Guard,
+ *         P2 Materialize-Before-Poll Sleep / Failed Mount / Remount Wake + 3 Cycles
+ * ========================================================================== */
+struct TestSdPlatformHooks {
+    std::atomic<uint32_t> begin_calls{0u};
+    std::atomic<uint32_t> end_calls{0u};
+
+    static bool BeginCb(void *raw, void **out_token) {
+        auto *self = static_cast<TestSdPlatformHooks *>(raw);
+        if (out_token == nullptr) {
+            return false;
+        }
+        *out_token = nullptr;
+        if (self != nullptr) {
+            self->begin_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (SdAccessIsQuiescing() || SdAccessStatus().code != StorageErrorCode::None) {
+            return false;
+        }
+        auto *tx = new (std::nothrow) SdAccessTransaction();
+        if (tx == nullptr || !(*tx) || SdAccessIsQuiescing()) {
+            delete tx;
+            return false;
+        }
+        *out_token = tx;
+        return true;
+    }
+
+    static void EndCb(void *raw, void *token) {
+        auto *self = static_cast<TestSdPlatformHooks *>(raw);
+        if (self != nullptr) {
+            self->end_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        delete static_cast<SdAccessTransaction *>(token);
+    }
+
+    wra_platform_hooks_t Hooks() {
+        return {this, BeginCb, EndCb};
+    }
+};
+
+std::string Base64Encode(const std::vector<uint8_t> &in) {
+    static constexpr char kTab[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2u) / 3u) * 4u);
+    for (size_t i = 0u; i < in.size(); i += 3u) {
+        const uint32_t v = (static_cast<uint32_t>(in[i]) << 16)
+                         | ((i + 1u < in.size()) ? (static_cast<uint32_t>(in[i + 1u]) << 8) : 0u)
+                         | ((i + 2u < in.size()) ? static_cast<uint32_t>(in[i + 2u]) : 0u);
+        out.push_back(kTab[(v >> 18) & 0x3Fu]);
+        out.push_back(kTab[(v >> 12) & 0x3Fu]);
+        out.push_back((i + 1u < in.size()) ? kTab[(v >> 6) & 0x3Fu] : '=');
+        out.push_back((i + 2u < in.size()) ? kTab[v & 0x3Fu] : '=');
+    }
+    return out;
+}
+
+std::vector<uint8_t> MakeStoreZipWrc(const std::string &entry_name, const std::string &xhtml) {
+    std::vector<uint8_t> zip_out;
+    std::vector<uint8_t> zip_cd;
+    auto p16 = [](std::vector<uint8_t> &v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    };
+    auto p32 = [&](std::vector<uint8_t> &v, uint32_t x) {
+        p16(v, static_cast<uint16_t>(x & 0xFFFFu));
+        p16(v, static_cast<uint16_t>((x >> 16) & 0xFFFFu));
+    };
+    const uint32_t ecrc = static_cast<uint32_t>(
+        crc32(0L, reinterpret_cast<const Bytef *>(xhtml.data()), static_cast<uInt>(xhtml.size())));
+    p32(zip_out, 0x04034B50u);
+    p16(zip_out, 20u); p16(zip_out, 0u); p16(zip_out, 0u);
+    p16(zip_out, 0u);  p16(zip_out, 33u);
+    p32(zip_out, ecrc);
+    p32(zip_out, static_cast<uint32_t>(xhtml.size()));
+    p32(zip_out, static_cast<uint32_t>(xhtml.size()));
+    p16(zip_out, static_cast<uint16_t>(entry_name.size()));
+    p16(zip_out, 0u);
+    zip_out.insert(zip_out.end(), entry_name.begin(), entry_name.end());
+    zip_out.insert(zip_out.end(), xhtml.begin(), xhtml.end());
+
+    p32(zip_cd, 0x02014B50u);
+    p16(zip_cd, 20u); p16(zip_cd, 20u); p16(zip_cd, 0u);
+    p16(zip_cd, 0u);  p16(zip_cd, 0u);  p16(zip_cd, 33u);
+    p32(zip_cd, ecrc);
+    p32(zip_cd, static_cast<uint32_t>(xhtml.size()));
+    p32(zip_cd, static_cast<uint32_t>(xhtml.size()));
+    p16(zip_cd, static_cast<uint16_t>(entry_name.size()));
+    p16(zip_cd, 0u); p16(zip_cd, 0u); p16(zip_cd, 0u); p16(zip_cd, 0u);
+    p32(zip_cd, 0u); p32(zip_cd, 0u);
+    zip_cd.insert(zip_cd.end(), entry_name.begin(), entry_name.end());
+
+    const uint32_t cd_off = static_cast<uint32_t>(zip_out.size());
+    zip_out.insert(zip_out.end(), zip_cd.begin(), zip_cd.end());
+    p32(zip_out, 0x06054B50u);
+    p16(zip_out, 0u); p16(zip_out, 0u);
+    p16(zip_out, 1u); p16(zip_out, 1u);
+    p32(zip_out, static_cast<uint32_t>(zip_cd.size()));
+    p32(zip_out, cd_off);
+    p16(zip_out, 0u);
+    return zip_out;
+}
+
+bool ListContainsTitle(const ibr_provider_t *prov, void *pctx, const char *substr) {
+    ibr_view_desc_t vd{};
+    if (prov->describe_view(pctx, &vd) != IKB_OK || vd.kind != IBR_VIEW_LIST ||
+        vd.list.get_item == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < vd.list.item_count; ++i) {
+        ibr_list_item_t it{};
+        if (vd.list.get_item(pctx, i, &it) && it.title != nullptr &&
+            std::strstr(it.title, substr) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SelectListItemByTitle(ibr_shell_t *shell, const ibr_provider_t *prov,
+                           void *pctx, const char *substr) {
+    ibr_view_desc_t vd{};
+    assert(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+    uint32_t target = UINT32_MAX;
+    for (uint32_t i = 0u; i < vd.list.item_count; ++i) {
+        ibr_list_item_t it{};
+        if (vd.list.get_item(pctx, i, &it) && it.title != nullptr &&
+            std::strstr(it.title, substr) != nullptr) {
+            target = i;
+            break;
+        }
+    }
+    assert(target != UINT32_MAX);
+    for (uint32_t i = 0u; i < vd.list.item_count; ++i) {
+        SendKey(shell, IBR_KEY_PREV);
+    }
+    for (uint32_t i = 0u; i < target; ++i) {
+        SendKey(shell, IBR_KEY_NEXT);
+    }
+    SendKey(shell, IBR_KEY_SELECT);
+}
+
+bool ExtractJsonInt(const char *json, const char *key, int32_t *out_val) {
+    if (json == nullptr || key == nullptr || out_val == nullptr) {
+        return false;
+    }
+    const std::string needle = std::string("\"") + key + "\":";
+    const char *p = std::strstr(json, needle.c_str());
+    if (p == nullptr) {
+        return false;
+    }
+    p += needle.size();
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    char *endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) {
+        return false;
+    }
+    *out_val = static_cast<int32_t>(v);
+    return true;
+}
+
+wr_client_t *OpenTestInspectorClient(const fs::path &cache_dir, const char *vid, wr_hal_t *out_hal) {
+    std::memset(out_hal, 0, sizeof(*out_hal));
+    out_hal->http_request = [](void *, const wr_http_req_t *, wr_http_on_header_cb,
+                               wr_http_on_body_cb, void *, wr_http_resp_t *) -> wr_err_t {
+        return WR_ERR_HTTP;
+    };
+    out_hal->now_ms       = [](void *) -> int64_t { return 1735600000000LL; };
+    out_hal->random_bytes = [](void *, uint8_t *p, size_t n) { std::memset(p, 0x5Au, n); };
+    wr_client_t *c = wr_client_create(out_hal, nullptr);
+    assert(c != nullptr);
+    assert(wr_client_set_cache_dir(c, cache_dir.c_str()) == WR_OK);
+    wr_session_t sess{};
+    std::snprintf(sess.vid, sizeof(sess.vid), "%s", vid);
+    std::snprintf(sess.access_token, sizeof(sess.access_token), "%s", "test_tok_v4");
+    std::snprintf(sess.user_name, sizeof(sess.user_name), "%s", "TestReader");
+    assert(wr_client_set_session(c, &sess) == WR_OK);
+    return c;
+}
+
+void DeleteBookProgressFiles(wr_client_t *c, const char *book_id, int32_t ver) {
+    static constexpr const char *kExts[4] = {"wrp", "wrp.bak", "wrq", "wrq.bak"};
+    for (const char *ext : kExts) {
+        char p[640]{};
+        if (wr_store_progress_path(c, book_id, ver, ext, p, sizeof(p)) == WR_OK) {
+            std::remove(p);
+        }
+    }
+}
+
+/* ---- Test 4A (P0): Online QR Login + Cancel + 2-Batch Shelf + Offline Reopen ---- */
+struct P0MockHttp {
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    cancelled = false;
+    bool                    pause_poll = false;
+    bool                    poll_entered = false;
+    bool                    release_poll = false;
+    int                     poll_step = 0;
+    int                     poll_calls = 0;
+    int                     qr_start_calls = 0;
+    int                     login_calls = 0;
+    int                     syncbook_calls = 0;
+    int                     shelf_round = 0;
+    std::vector<uint8_t>    qr_png;
+    std::string             qr_b64;
+    std::vector<uint8_t>    cover_png;
+};
+
+P0MockHttp *g_p0_http = nullptr;
+
+void *P0HttpCreate() {
+    if (g_p0_http != nullptr) {
+        std::lock_guard<std::mutex> lk(g_p0_http->mu);
+        g_p0_http->cancelled = false;
+    }
+    return g_p0_http;
+}
+
+void P0HttpSetCancelled(void *raw, bool cancelled) {
+    auto *st = static_cast<P0MockHttp *>(raw);
+    if (st == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->cancelled = cancelled;
+    }
+    if (cancelled) {
+        st->cv.notify_all();
+    }
+}
+
+void P0HttpDestroy(void * /*raw*/) {}
+
+wr_err_t P0HttpRequest(void *raw,
+                       const wr_http_req_t *req,
+                       wr_http_on_header_cb /*on_header*/,
+                       wr_http_on_body_cb on_body,
+                       void *cb_ctx,
+                       wr_http_resp_t *resp) {
+    auto *st = static_cast<P0MockHttp *>(raw);
+    if (st == nullptr || req == nullptr || req->url == nullptr || resp == nullptr) {
+        return WR_ERR_HTTP;
+    }
+    resp->status_code = 200;
+
+    std::unique_lock<std::mutex> lk(st->mu);
+    if (st->cancelled) {
+        return WR_ERR_ABORTED;
+    }
+
+    if (std::strstr(req->url, "/wxticket") != nullptr) {
+        lk.unlock();
+        static constexpr char kBody[] = "{\"timeStamp\":\"1735600000\",\"signature\":\"sig_fw_p0\"}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(kBody), sizeof(kBody) - 1u, cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "open.weixin.qq.com/connect/sdk/qrconnect") != nullptr) {
+        const int qid = ++st->qr_start_calls;
+        const std::string b64 = st->qr_b64;
+        lk.unlock();
+        const std::string body =
+            "{\"errcode\":0,\"uuid\":\"uuid_fw_" + std::to_string(qid) +
+            "\",\"qrcode\":{\"qrcodebase64\":\"" + b64 + "\"}}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(body.data()), body.size(), cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "long.open.weixin.qq.com/connect/l/qrconnect") != nullptr) {
+        st->poll_calls++;
+        if (st->pause_poll) {
+            st->poll_entered = true;
+            st->cv.notify_all();
+            st->cv.wait(lk, [st]() { return st->release_poll || st->cancelled; });
+            if (st->cancelled) {
+                return WR_ERR_ABORTED;
+            }
+        }
+        const int step = st->poll_step++;
+        lk.unlock();
+        const char *resp_json = "{\"wx_errcode\":408}";
+        if (step == 1) {
+            resp_json = "{\"wx_errcode\":404}";
+        } else if (step >= 2) {
+            resp_json = "{\"wx_errcode\":405,\"wx_code\":\"wx_code_fw_88001\"}";
+        }
+        (void)on_body(reinterpret_cast<const uint8_t *>(resp_json), std::strlen(resp_json), cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "/login") != nullptr) {
+        st->login_calls++;
+        lk.unlock();
+        static constexpr char kBody[] =
+            "{\"vid\":\"88001\",\"accessToken\":\"tok_fw_p0\","
+            "\"refreshToken\":\"ref_fw_p0\",\"name\":\"FwP0User\"}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(kBody), sizeof(kBody) - 1u, cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "/shelf/sync?") != nullptr) {
+        const int round = st->shelf_round;
+        lk.unlock();
+        std::string body = "{\"synckey\":100,\"bookCount\":24,\"bookIds\":[";
+        for (int i = 1; i <= 20; ++i) {
+            char tok[16]{};
+            std::snprintf(tok, sizeof(tok), "%s\"B%02d\"", (i > 1) ? "," : "", i);
+            body += tok;
+        }
+        body += ",\"B02\""; /* duplicate ID to verify dedup */
+        const int b2_start = (round == 0) ? 21 : 25;
+        for (int i = 0; i < 4; ++i) {
+            char tok[16]{};
+            std::snprintf(tok, sizeof(tok), ",\"B%02d\"", b2_start + i);
+            body += tok;
+        }
+        body += "]}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(body.data()), body.size(), cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "/shelf/syncbook") != nullptr) {
+        st->syncbook_calls++;
+        const int round = st->shelf_round;
+        lk.unlock();
+        const char *rbody = (req->body != nullptr) ? reinterpret_cast<const char *>(req->body) : "";
+        const bool is_batch2 =
+            (std::strstr(rbody, "\"B21\"") != nullptr || std::strstr(rbody, "\"B25\"") != nullptr);
+        const int start_id = is_batch2 ? ((round == 0) ? 21 : 25) : 1;
+        const int end_id   = is_batch2 ? (start_id + 3) : 20;
+        std::string body = "{\"books\":[";
+        for (int id = start_id; id <= end_id; ++id) {
+            const char *cov = "https://static.reader.qq.com/fw_cover_ok.png";
+            if (id == 2) {
+                cov = "https://static.reader.qq.com/fw_cover_fail.png";
+            } else if (id > 3) {
+                cov = "";
+            }
+            char item[384]{};
+            std::snprintf(item, sizeof(item),
+                          "%s{\"bookId\":\"B%02d\",\"title\":\"在线书%02d\",\"author\":\"作者%02d\","
+                          "\"format\":\"epub\",\"version\":1,\"chapterSize\":2,"
+                          "\"readUpdateTime\":%d,\"cover\":\"%s\"}",
+                          (id > start_id) ? "," : "",
+                          id, id, id, 1735600000 + (30 - id), cov);
+            body += item;
+        }
+        body += "],\"bookProgress\":[]}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(body.data()), body.size(), cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "fw_cover_ok.png") != nullptr) {
+        const auto png = st->cover_png;
+        lk.unlock();
+        (void)on_body(png.data(), png.size(), cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "fw_cover_fail.png") != nullptr) {
+        lk.unlock();
+        resp->status_code = 500;
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "/book/chapterInfos") != nullptr) {
+        lk.unlock();
+        static constexpr char kBody[] =
+            "{\"data\":[{\"bookId\":\"B02\",\"synckey\":1,\"updated\":["
+            "{\"chapterUid\":101,\"chapterIdx\":1,\"level\":1,\"title\":\"第一章\"}]}]}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(kBody), sizeof(kBody) - 1u, cb_ctx);
+        return WR_OK;
+    }
+
+    if (std::strstr(req->url, "/book/getProgress") != nullptr) {
+        lk.unlock();
+        static constexpr char kBody[] = "{\"book\":null}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(kBody), sizeof(kBody) - 1u, cb_ctx);
+        return WR_OK;
+    }
+
+    lk.unlock();
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+const wra_http_backend_t kP0MockHttpBackend = {
+    P0HttpCreate,
+    P0HttpRequest,
+    P0HttpSetCancelled,
+    P0HttpDestroy,
+};
+
+void Test4A_P0OnlineQrLoginBatchedShelfAndOfflineReopen(const fs::path &root) {
+    const fs::path cache_dir = root / "test4a_p0_cache";
+    fs::create_directories(cache_dir);
+
+    P0MockHttp mock;
+    mock.qr_png    = MakeTestGrayPng(48u, 48u, 3u);
+    mock.qr_b64    = Base64Encode(mock.qr_png);
+    mock.cover_png = MakeTestGrayPng(48u, 64u, 9u);
+    g_p0_http      = &mock;
+
+    TestSdPlatformHooks sd_hooks;
+    const wra_platform_hooks_t phooks = sd_hooks.Hooks();
+
+    Esp32PalHarness h;
+    h.Init(684u, 1216u, 16u, IKB_PIX_I4, nullptr, /*manual_io=*/false);
+    h.net_online = true;
+
+    weread_provider_set_http_backend(&kP0MockHttpBackend);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t sh_cfg{};
+    ibr_shell_cfg_default(&sh_cfg);
+    sh_cfg.pal              = &h.pal;
+    sh_cfg.cache_dir        = cache_dir.c_str();
+    sh_cfg.enable_prerender = false;
+
+    ibr_shell_t *shell = nullptr;
+    assert(ibr_shell_create(&shell, &sh_cfg) == IKB_OK);
+    void *wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(shell, weread_provider_get(), &wra_ctx) == IKB_OK);
+    assert(ibr_shell_force_present(shell) == IKB_OK);
+    assert(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* 1) Mid-poll Cancel on live ibr_io thread -> aborted cleanly, 0 login, stays on MODAL */
+    {
+        std::lock_guard<std::mutex> lk(mock.mu);
+        mock.pause_poll   = true;
+        mock.poll_entered = false;
+        mock.release_poll = false;
+        mock.poll_step    = 2; /* would confirm if not cancelled */
+    }
+    assert(weread_provider_get()->on_action(wra_ctx, WRA_ACT_LOGIN_START) == IKB_OK);
+    {
+        std::unique_lock<std::mutex> lk(mock.mu);
+        mock.cv.wait(lk, [&]() { return mock.poll_entered; });
+    }
+    assert(weread_provider_get()->on_action(wra_ctx, WRA_ACT_LOGIN_CANCEL) == IKB_OK);
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(mock.login_calls == 0);
+    assert(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* 2) Re-login in manual_io mode -> QR ready -> WAITING -> SCANNED -> CONFIRMED -> 2-batch shelf */
+    ibr_pal_task_esp32_set_manual_io(h.task, true);
+    {
+        std::lock_guard<std::mutex> lk(mock.mu);
+        mock.pause_poll = false;
+        mock.poll_step  = 0;
+        mock.poll_calls = 0;
+    }
+    assert(weread_provider_get()->on_action(wra_ctx, WRA_ACT_LOGIN_START) == IKB_OK);
+
+    /* Step QR_START -> decoded QR image shown */
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    ibr_view_desc_t vd{};
+    assert(weread_provider_get()->describe_view(wra_ctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    assert(vd.modal.center_image != nullptr && vd.modal.center_image->pixels != nullptr);
+
+    /* Step QR_POLL #1 (WAITING) -> #2 (SCANNED) -> #3 (CONFIRMED + /login) */
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(weread_provider_get()->describe_view(wra_ctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    assert(vd.modal.body != nullptr && std::strstr(vd.modal.body, "已扫码") != nullptr);
+
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(mock.login_calls == 1);
+    assert(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+
+    /* Step SHELF_SYNC (2 batches: 20 + 4 = 24 deduped books + covers) */
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(mock.syncbook_calls == 2);
+    assert(weread_provider_get()->describe_view(wra_ctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+    assert(vd.list.item_count == 24u);
+    assert(ListContainsTitle(weread_provider_get(), wra_ctx, "在线书01"));
+    assert(ListContainsTitle(weread_provider_get(), wra_ctx, "在线书02"));
+    assert(ListContainsTitle(weread_provider_get(), wra_ctx, "在线书24"));
+
+    /* Refresh round 1 changes batch 2 to B25..B28 */
+    mock.shelf_round = 1;
+    assert(weread_provider_get()->on_action(wra_ctx, WRA_ACT_REFRESH) == IKB_OK);
+    while (ibr_pal_task_esp32_run_one_io(h.task)) {
+        assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    }
+    assert(weread_provider_get()->describe_view(wra_ctx, &vd) == IKB_OK && vd.list.item_count == 24u);
+    assert(!ListContainsTitle(weread_provider_get(), wra_ctx, "在线书21"));
+    assert(ListContainsTitle(weread_provider_get(), wra_ctx, "在线书28"));
+
+    ibr_shell_destroy(shell);
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(nullptr);
+    h.DestroyAndAssertClean();
+    assert(sd_hooks.begin_calls.load() > 0u);
+    assert(sd_hooks.begin_calls.load() == sd_hooks.end_calls.load());
+
+    /* 3) Completely offline reopen -> verifies 24-book saved shelf restored with 0 network */
+    Esp32PalHarness h_off;
+    h_off.Init(684u, 1216u, 16u, IKB_PIX_I4, nullptr, /*manual_io=*/true);
+    h_off.net_online = false;
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t off_cfg{};
+    ibr_shell_cfg_default(&off_cfg);
+    off_cfg.pal              = &h_off.pal;
+    off_cfg.cache_dir        = cache_dir.c_str();
+    off_cfg.enable_prerender = false;
+
+    ibr_shell_t *off_shell = nullptr;
+    assert(ibr_shell_create(&off_shell, &off_cfg) == IKB_OK);
+    void *off_wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(off_shell, weread_provider_get(), &off_wra_ctx) == IKB_OK);
+    assert(ibr_shell_force_present(off_shell) == IKB_OK);
+    assert(ibr_shell_active_view_kind(off_shell) == IBR_VIEW_LIST);
+    assert(weread_provider_get()->describe_view(off_wra_ctx, &vd) == IKB_OK && vd.list.item_count == 24u);
+    assert(ListContainsTitle(weread_provider_get(), off_wra_ctx, "在线书01"));
+    assert(ListContainsTitle(weread_provider_get(), off_wra_ctx, "在线书28"));
+
+    ibr_shell_destroy(off_shell);
+    weread_provider_set_platform_hooks(nullptr);
+    h_off.DestroyAndAssertClean();
+    g_p0_http = nullptr;
+    std::puts("PASS  Test 4A (P0): Online QR login, mid-poll cancel, 2-batch shelf sync (24 books), and offline reopen via SdAccessTransaction hooks");
+}
+
+/* ---- Test 4B (P1): Slow-Network Non-Blocking Page Turn ---- */
+struct P1SlowMockHttp {
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    cancelled = false;
+    bool                    pause_get = false;
+    bool                    get_started = false;
+    bool                    release_get = false;
+    int32_t                 server_uid = 101;
+    int32_t                 server_offset = 0;
+    int                     post_count = 0;
+};
+
+P1SlowMockHttp *g_p1_slow_http = nullptr;
+
+void *P1SlowCreate() {
+    if (g_p1_slow_http != nullptr) {
+        std::lock_guard<std::mutex> lk(g_p1_slow_http->mu);
+        g_p1_slow_http->cancelled = false;
+    }
+    return g_p1_slow_http;
+}
+
+void P1SlowSetCancelled(void *raw, bool cancelled) {
+    auto *st = static_cast<P1SlowMockHttp *>(raw);
+    if (st == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->cancelled = cancelled;
+    }
+    if (cancelled) {
+        st->cv.notify_all();
+    }
+}
+
+void P1SlowDestroy(void * /*raw*/) {}
+
+wr_err_t P1SlowRequest(void *raw,
+                       const wr_http_req_t *req,
+                       wr_http_on_header_cb /*on_header*/,
+                       wr_http_on_body_cb on_body,
+                       void *cb_ctx,
+                       wr_http_resp_t *resp) {
+    auto *st = static_cast<P1SlowMockHttp *>(raw);
+    resp->status_code = 200;
+    std::unique_lock<std::mutex> lk(st->mu);
+    if (st->cancelled) {
+        return WR_ERR_ABORTED;
+    }
+    if (std::strstr(req->url, "/book/getProgress") != nullptr) {
+        if (st->pause_get) {
+            st->pause_get   = false;
+            st->get_started = true;
+            st->cv.notify_all();
+            st->cv.wait(lk, [st]() { return st->release_get || st->cancelled; });
+            if (st->cancelled) {
+                return WR_ERR_ABORTED;
+            }
+        }
+        const int32_t suid = st->server_uid;
+        const int32_t soff = st->server_offset;
+        lk.unlock();
+        char body[256]{};
+        std::snprintf(body, sizeof(body),
+                      "{\"book\":{\"bookId\":\"BOOK_A\",\"chapterUid\":%d,\"chapterIdx\":1,"
+                      "\"chapterOffset\":%d,\"progress\":10,\"updateTime\":1800000000}}",
+                      static_cast<int>(suid), static_cast<int>(soff));
+        (void)on_body(reinterpret_cast<const uint8_t *>(body), std::strlen(body), cb_ctx);
+        return WR_OK;
+    }
+    if (std::strstr(req->url, "/feature") != nullptr) {
+        lk.unlock();
+        static constexpr char kBody[] = "{\"feature\":{\"guest_token\":\"tok_fw_slow\"}}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(kBody), sizeof(kBody) - 1u, cb_ctx);
+        return WR_OK;
+    }
+    if (std::strstr(req->url, "/book/read") != nullptr) {
+        const char *rb = (req->body != nullptr) ? reinterpret_cast<const char *>(req->body) : "";
+        int32_t uid = 101;
+        int32_t off = 0;
+        (void)ExtractJsonInt(rb, "chapterUid", &uid);
+        (void)ExtractJsonInt(rb, "chapterOffset", &off);
+        st->server_uid    = uid;
+        st->server_offset = off;
+        st->post_count++;
+        lk.unlock();
+        static constexpr char kBody[] = "{\"succ\":1}";
+        (void)on_body(reinterpret_cast<const uint8_t *>(kBody), sizeof(kBody) - 1u, cb_ctx);
+        return WR_OK;
+    }
+    lk.unlock();
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+const wra_http_backend_t kP1SlowHttpBackend = {
+    P1SlowCreate,
+    P1SlowRequest,
+    P1SlowSetCancelled,
+    P1SlowDestroy,
+};
+
+void WriteChapter102Wrc(wr_client_t *sc, const wr_book_t *ba) {
+    char pwrc102[620]{};
+    assert(wr_offline_path(sc, ba, 102, pwrc102, sizeof(pwrc102)) == WR_OK);
+    std::string xhtml102 = "<html><body><h1>第二章 待展开章节</h1>";
+    for (int i = 0; i < 200; ++i) {
+        xhtml102 += "<p>第二章后台展开正文第" + std::to_string(i) +
+                    "段，用于验证云端非零锚点定位与休眠唤醒占位页自动恢复，保留足够页数触发预取窗口。</p>";
+    }
+    xhtml102 += "</body></html>";
+    const auto wrc102 = MakeStoreZipWrc("OEBPS/c102.xhtml", xhtml102);
+    WriteBytesFile(pwrc102, wrc102.data(), wrc102.size());
+}
+
+void SeedThreeChapterBookFixture(const fs::path &cache_dir, bool unpack_102) {
+    fs::create_directories(cache_dir);
+    wr_hal_t hal{};
+    wr_client_t *sc = OpenTestInspectorClient(cache_dir, "92", &hal);
+
+    char acc_dir[620]{};
+    assert(wr_store_account_dir(sc, acc_dir, sizeof(acc_dir)) == WR_OK);
+    fs::create_directories(acc_dir);
+    const std::string vid_marker = "92\n";
+    WriteBytesFile(fs::path(acc_dir) / ".vid", vid_marker.data(), vid_marker.size());
+
+    wr_book_t ba{};
+    std::strcpy(ba.book_id, "BOOK_A");
+    std::strcpy(ba.title, "慢网与补章测试书");
+    std::strcpy(ba.author, "墨水屏测试");
+    ba.version      = 1;
+    ba.format       = WR_FORMAT_EPUB;
+    ba.chapter_size = 3;
+    assert(wr_store_migrate_v2(sc) == WR_OK);
+    assert(wr_store_save_book_meta(sc, &ba) == WR_OK);
+    assert(wr_store_save_shelf(sc, &ba, 1u) == WR_OK);
+
+    wr_chapter_t chs[3]{};
+    chs[0].chapter_uid = 101; chs[0].chapter_idx = 1; std::strcpy(chs[0].title, "第一章");
+    chs[1].chapter_uid = 102; chs[1].chapter_idx = 2; std::strcpy(chs[1].title, "第二章");
+    chs[2].chapter_uid = 103; chs[2].chapter_idx = 3; std::strcpy(chs[2].title, "第三章");
+    assert(wr_store_save_catalog(sc, &ba, chs, 3u) == WR_OK);
+
+    std::string body_101;
+    std::string body_103;
+    for (int i = 0; i < 160; ++i) {
+        body_101 += "第一章慢网本地翻页测试正文段落，确保网络阻塞时翻页与本地落盘零等待。\n";
+        body_103 += "第三章已缓存导航目标正文段落，验证补章迟到不会回跳覆盖用户翻章选择。\n";
+    }
+    const auto ikc101 = BuildValidIkcBytes(101u, body_101, {});
+    const auto ikc103 = BuildValidIkcBytes(103u, body_103, {});
+    char p101[620]{}, p103[620]{};
+    assert(wr_ikc_chapter_path(sc, &ba, 101, p101, sizeof(p101)) == WR_OK);
+    assert(wr_ikc_chapter_path(sc, &ba, 103, p103, sizeof(p103)) == WR_OK);
+    WriteBytesFile(p101, ikc101.data(), ikc101.size());
+    WriteBytesFile(p103, ikc103.data(), ikc103.size());
+    WriteChapter102Wrc(sc, &ba);
+
+    if (unpack_102) {
+        wr_ikc_resolved_t res{};
+        assert(wr_ikb_materialize_chapter(sc, &ba, 102, &res) == WR_OK);
+        assert(wr_ikc_resolved_is_ready(&res));
+    }
+
+    wr_client_destroy(sc);
+}
+
+void Test4B_P1SlowNetworkNonBlockingPageTurn(const fs::path &root) {
+    const fs::path cache_dir = root / "test4b_p1_slow";
+    SeedThreeChapterBookFixture(cache_dir, /*unpack_102=*/true);
+
+    wr_hal_t ihal{};
+    wr_client_t *ic = OpenTestInspectorClient(cache_dir, "92", &ihal);
+
+    /* Establish verified cloud baseline at (101, 0) */
+    wr_progress_t base_p{};
+    base_p.present        = true;
+    base_p.chapter_uid    = 101;
+    base_p.chapter_idx    = 1;
+    base_p.chapter_offset = 0;
+    base_p.percent        = 10;
+    base_p.updated        = 1800000000LL;
+    assert(wr_sync_adopt_cloud(ic, "BOOK_A", 1, nullptr, &base_p, nullptr) == WR_OK);
+
+    P1SlowMockHttp mock;
+    g_p1_slow_http = &mock;
+
+    TestSdPlatformHooks sd_hooks;
+    const wra_platform_hooks_t phooks = sd_hooks.Hooks();
+
+    Esp32PalHarness h;
+    h.Init(684u, 1216u, 16u, IKB_PIX_I4, nullptr, /*manual_io=*/false);
+    h.net_online = true;
+
+    weread_provider_set_http_backend(&kP1SlowHttpBackend);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t sh_cfg{};
+    ibr_shell_cfg_default(&sh_cfg);
+    sh_cfg.pal              = &h.pal;
+    sh_cfg.cache_dir        = cache_dir.c_str();
+    sh_cfg.enable_prerender = false;
+
+    ibr_shell_t *shell = nullptr;
+    assert(ibr_shell_create(&shell, &sh_cfg) == IKB_OK);
+    void *wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(shell, weread_provider_get(), &wra_ctx) == IKB_OK);
+    assert(ibr_shell_force_present(shell) == IKB_OK);
+
+    /* Open BOOK_A -> wait initial cloud check -> advance to page 1 */
+    SelectListItemByTitle(shell, weread_provider_get(), wra_ctx, "慢网");
+    h.pal.task.wait_idle(h.pal.task.ctx);
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    SendKey(shell, IBR_KEY_NEXT);
+
+    /* Pause mock HTTP inside WRA_JOB_PUSH_SYNC (/book/getProgress) */
+    {
+        std::lock_guard<std::mutex> lk(mock.mu);
+        mock.pause_get   = true;
+        mock.get_started = false;
+        mock.release_get = false;
+    }
+    assert(weread_provider_get()->on_action(wra_ctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    {
+        std::unique_lock<std::mutex> lk(mock.mu);
+        mock.cv.wait(lk, [&]() { return mock.get_started; });
+    }
+
+    const uint32_t present_before = h.present_count;
+    /* Turn 2 cached pages WHILE WRA_JOB_PUSH_SYNC HTTP is paused! */
+    SendKey(shell, IBR_KEY_NEXT);
+    SendKey(shell, IBR_KEY_NEXT);
+
+    assert(h.present_count >= present_before + 2u);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur_page == 3u);
+    rd_position_t latest_pos{};
+    assert(rd_session_get_position(sess, &latest_pos) == IKB_OK);
+    assert(latest_pos.chapter_uid == 101u && latest_pos.text_offset > 0u);
+
+    /* Confirm local .wrp & .wrq updated BEFORE releasing paused HTTP! */
+    wr_position_t wrp_mid{};
+    wr_sync_record_t wrq_mid{};
+    assert(wr_sync_load_position(ic, "BOOK_A", 1, &wrp_mid) == WR_OK);
+    assert(wr_sync_load_record(ic, "BOOK_A", 1, &wrq_mid) == WR_OK);
+    assert(wrp_mid.offset == latest_pos.text_offset);
+    assert(wrq_mid.local.offset == latest_pos.text_offset);
+
+    {
+        std::lock_guard<std::mutex> lk(mock.mu);
+        assert(!mock.release_get);
+        mock.release_get = true;
+    }
+    mock.cv.notify_all();
+
+    h.pal.task.wait_idle(h.pal.task.ctx);
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* After old HTTP response returns, latest local position MUST remain preserved! */
+    wr_position_t wrp_after{};
+    wr_sync_record_t wrq_after{};
+    assert(wr_sync_load_position(ic, "BOOK_A", 1, &wrp_after) == WR_OK);
+    assert(wr_sync_load_record(ic, "BOOK_A", 1, &wrq_after) == WR_OK);
+    assert(wrp_after.offset == latest_pos.text_offset);
+    assert(wrq_after.local.offset == latest_pos.text_offset);
+    assert(wrq_after.pending && !wrq_after.blocked);
+
+    ibr_shell_destroy(shell);
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(nullptr);
+    wr_client_destroy(ic);
+    h.DestroyAndAssertClean();
+    assert(sd_hooks.begin_calls.load() > 0u);
+    assert(sd_hooks.begin_calls.load() == sd_hooks.end_calls.load());
+    g_p1_slow_http = nullptr;
+    std::puts("PASS  Test 4B (P1): Slow-network non-blocking page turn, present(), and .wrp/.wrq update before HTTP release");
+}
+
+/* ---- Test 4C (P1): Late Materialization Navigation Guard ---- */
+void Test4C_P1LateMaterializationNavigationGuard(const fs::path &root) {
+    const fs::path cache_dir = root / "test4c_p1_latemat";
+    SeedThreeChapterBookFixture(cache_dir, /*unpack_102=*/true);
+
+    wr_hal_t ihal{};
+    wr_client_t *ic = OpenTestInspectorClient(cache_dir, "92", &ihal);
+
+    wr_book_t ba{};
+    std::strcpy(ba.book_id, "BOOK_A");
+    std::strcpy(ba.title, "补章防回跳测试书");
+    std::strcpy(ba.author, "墨水屏测试");
+    ba.version      = 1;
+    ba.format       = WR_FORMAT_EPUB;
+    ba.chapter_size = 3;
+
+    /* Compute valid non-zero cloud UTF-16 offset in 102 */
+    int32_t cloud_u16 = -1;
+    uint32_t expected_u8 = 0u;
+    for (uint32_t cand = 1200u; cand < 1230u; ++cand) {
+        if (wr_ikb_chapter_utf8_to_utf16(ic, &ba, 102, cand, &cloud_u16) == WR_OK && cloud_u16 > 0) {
+            expected_u8 = cand;
+            break;
+        }
+    }
+    assert(cloud_u16 > 0 && expected_u8 >= 1200u);
+
+    ba.progress_chapter_uid    = 102;
+    ba.progress_chapter_idx    = 2;
+    ba.progress_chapter_offset = cloud_u16;
+    ba.read_update_time        = 1735600000LL;
+    assert(wr_store_save_shelf(ic, &ba, 1u) == WR_OK);
+
+    char ikc102[620]{};
+    assert(wr_ikc_chapter_path(ic, &ba, 102, ikc102, sizeof(ikc102)) == WR_OK);
+
+    TestSdPlatformHooks sd_hooks;
+    const wra_platform_hooks_t phooks = sd_hooks.Hooks();
+
+    Esp32PalHarness h;
+    h.Init(684u, 1216u, 16u, IKB_PIX_I4, nullptr, /*manual_io=*/true);
+    h.net_online = false;
+
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t sh_cfg{};
+    ibr_shell_cfg_default(&sh_cfg);
+    sh_cfg.pal              = &h.pal;
+    sh_cfg.cache_dir        = cache_dir.c_str();
+    sh_cfg.enable_prerender = false;
+
+    ibr_shell_t *shell = nullptr;
+    assert(ibr_shell_create(&shell, &sh_cfg) == IKB_OK);
+    void *wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(shell, weread_provider_get(), &wra_ctx) == IKB_OK);
+    assert(ibr_shell_force_present(shell) == IKB_OK);
+
+    /* Capture direct-cache-hit baseline page for (102, cloud_u16) */
+    SendKey(shell, IBR_KEY_SELECT);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    const uint32_t direct_page = sess->cur_page;
+    assert(direct_page > 0u);
+    SendKey(shell, IBR_KEY_BACK);
+
+    /* Group A: Remove 102.ikc & restore pending 102.wrc -> open from non-zero cloud offset ->
+     * flip to cached 103 -> let 102 finish -> assert stays on 103 (current page AND reopen position)! */
+    assert(fs::remove(ikc102));
+    WriteChapter102Wrc(ic, &ba);
+    DeleteBookProgressFiles(ic, "BOOK_A", 1);
+
+    SendKey(shell, IBR_KEY_SELECT);
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    /* Flip to cached 103 and advance 1 page inside 103 */
+    SendKey(shell, IBR_KEY_NEXT);
+    SendKey(shell, IBR_KEY_NEXT);
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    const uint32_t page_103   = sess->cur_page;
+    const uint32_t anchor_103 = sess->anchor_offset;
+    assert(anchor_103 > 0u);
+
+    /* Let 102 materialize on disk and poll UI */
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(fs::exists(ikc102));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* MUST stay on 103! */
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    assert(sess->cur_page == page_103 && sess->anchor_offset == anchor_103);
+
+    /* Close and reopen -> MUST still reopen at 103 / anchor_103! */
+    SendKey(shell, IBR_KEY_BACK);
+    SendKey(shell, IBR_KEY_SELECT);
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    assert(sess->cur_page == page_103 && sess->anchor_offset == anchor_103);
+    SendKey(shell, IBR_KEY_BACK);
+
+    /* Group B (Control): Stay on 102 waiting -> lands on exact cloud anchor matching direct hit! */
+    assert(fs::remove(ikc102));
+    WriteChapter102Wrc(ic, &ba);
+    DeleteBookProgressFiles(ic, "BOOK_A", 1);
+
+    SendKey(shell, IBR_KEY_SELECT);
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    assert(sess->cur_page == direct_page);
+    rd_page_info_t pinfo{};
+    assert(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    assert(expected_u8 >= pinfo.text_offset && expected_u8 < pinfo.text_end_offset);
+
+    ibr_shell_destroy(shell);
+    weread_provider_set_platform_hooks(nullptr);
+    wr_client_destroy(ic);
+    h.DestroyAndAssertClean();
+    assert(sd_hooks.begin_calls.load() > 0u);
+    assert(sd_hooks.begin_calls.load() == sd_hooks.end_calls.load());
+    std::puts("PASS  Test 4C (P1): Late materialization navigation guard (stays on 103; control lands on exact 102 cloud anchor)");
+}
+
+/* ---- Test 4D (P2): Materialize-Before-Poll + Sleep + Failed Mount + Remount Wake + 3 Cycles ---- */
+void Test4D_P2WakePlaceholderRecoveryAndCycles(const fs::path &root) {
+    const fs::path cache_dir = root / "test4d_p2_wake";
+    SeedThreeChapterBookFixture(cache_dir, /*unpack_102=*/false);
+
+    wr_hal_t ihal{};
+    wr_client_t *ic = OpenTestInspectorClient(cache_dir, "92", &ihal);
+
+    wr_book_t ba{};
+    std::strcpy(ba.book_id, "BOOK_A");
+    ba.version      = 1;
+    ba.format       = WR_FORMAT_EPUB;
+    ba.chapter_size = 3;
+
+    char ikc102[620]{};
+    assert(wr_ikc_chapter_path(ic, &ba, 102, ikc102, sizeof(ikc102)) == WR_OK);
+    assert(!fs::exists(ikc102));
+
+    /* Replace 103.ikc with pending 103.wrc before opening so step 6 can queue a
+     * pre-sleep prefetch(103) job when turning to the end of chapter 102! */
+    char ikc103[620]{};
+    assert(wr_ikc_chapter_path(ic, &ba, 103, ikc103, sizeof(ikc103)) == WR_OK);
+    assert(fs::remove(ikc103));
+    char pwrc103[620]{};
+    assert(wr_offline_path(ic, &ba, 103, pwrc103, sizeof(pwrc103)) == WR_OK);
+    const auto wrc103 = MakeStoreZipWrc("OEBPS/c103.xhtml", "<html><body><p>第三章预取</p></body></html>");
+    WriteBytesFile(pwrc103, wrc103.data(), wrc103.size());
+
+    const uint32_t target_off = 1400u;
+    wr_position_t pos102{};
+    pos102.uid      = 102;
+    pos102.offset   = target_off;
+    pos102.chapter  = 2u;
+    pos102.chapters = 3u;
+    pos102.page     = 2u;
+    pos102.pages    = 4u;
+    pos102.sequence = 10u;
+    pos102.updated  = 1735600100LL;
+    assert(wr_sync_save_position(ic, "BOOK_A", 1, &pos102) == WR_OK);
+
+    TestSdPlatformHooks sd_hooks;
+    const wra_platform_hooks_t phooks = sd_hooks.Hooks();
+
+    Esp32PalHarness h;
+    h.Init(684u, 1216u, 16u, IKB_PIX_I4, nullptr, /*manual_io=*/true);
+    h.net_online = false;
+
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t sh_cfg{};
+    ibr_shell_cfg_default(&sh_cfg);
+    sh_cfg.pal              = &h.pal;
+    sh_cfg.cache_dir        = cache_dir.c_str();
+    sh_cfg.enable_prerender = false;
+
+    ibr_shell_t *shell = nullptr;
+    assert(ibr_shell_create(&shell, &sh_cfg) == IKB_OK);
+    void *wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(shell, weread_provider_get(), &wra_ctx) == IKB_OK);
+    assert(ibr_shell_force_present(shell) == IKB_OK);
+
+    /* 1) Open BOOK_A -> lands on placeholder for 102, queues materialize job */
+    SendKey(shell, IBR_KEY_SELECT);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    /* 2) 102 finishes writing to disk BEFORE UI calls poll! */
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(fs::exists(ikc102));
+    assert(sess->cur.missing);
+
+    wra_provider_stats_t pst_before_sleep{};
+    weread_provider_get_stats(wra_ctx, &pst_before_sleep);
+
+    /* 3) Suspend + Quiesce -> assert 0 open handles -> Unmount SD */
+    ibr_shell_suspend(shell);
+    SdAccessQuiesce();
+    assert(ibr_pal_fs_esp32_open_handle_count(h.fs) == 0u);
+    assert(SdAccessIsIdle());
+    SimulatedSdUnmount();
+
+    /* 4) Failed mount first resume -> MUST fail with IKB_ERR_IO, 0 storage reads, stay suspended! */
+    const uint32_t storage_before_fail = sd_hooks.begin_calls.load();
+    const uint32_t present_before_fail = h.present_count;
+    assert(ibr_shell_resume(shell) == IKB_ERR_IO);
+    assert(sd_hooks.begin_calls.load() == storage_before_fail);
+    assert(h.present_count == present_before_fail);
+    assert(ibr_pal_fs_esp32_open_handle_count(h.fs) == 0u);
+    {
+        ibr_shell_stats_t st{};
+        ibr_shell_get_stats(shell, &st);
+        assert(st.suspended);
+    }
+
+    /* 5) Remount SD + second resume -> wra_resume detects 102 on disk -> renders real text
+     *    immediately with 0 manual page turns and 0 re-downloads! */
+    SimulatedSdRemount();
+    assert(ibr_shell_resume(shell) == IKB_OK);
+    assert(h.present_count > present_before_fail);
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    assert(sess->cur_page > 0u);
+    rd_page_info_t pinfo{};
+    assert(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    assert(target_off >= pinfo.text_offset && target_off < pinfo.text_end_offset);
+
+    wra_provider_stats_t pst_after_wake{};
+    weread_provider_get_stats(wra_ctx, &pst_after_wake);
+    assert(pst_after_wake.jobs_submitted == pst_before_sleep.jobs_submitted); /* 0 re-downloads! */
+
+    /* 6) Inject a late pre-sleep task completion after wake -> current page/progress untouched! */
+    assert(sess->cur.layout.page_count >= 4u);
+    while (sess->cur_page + 1u < sess->cur.layout.page_count) {
+        SendKey(shell, IBR_KEY_NEXT);
+    }
+    wra_provider_stats_t pst_pre_late{};
+    weread_provider_get_stats(wra_ctx, &pst_pre_late);
+    assert(pst_pre_late.inflight_jobs >= 1u);
+    const uint32_t saved_page_late = sess->cur_page;
+    rd_position_t saved_pos_late{};
+    assert(rd_session_get_position(sess, &saved_pos_late) == IKB_OK);
+    assert(saved_pos_late.chapter_uid == 102u);
+
+    /* Suspend -> unmount -> remount -> resume -> THEN run pre-sleep job after wake! */
+    ibr_shell_suspend(shell);
+    SdAccessQuiesce();
+    assert(ibr_pal_fs_esp32_open_handle_count(h.fs) == 0u && SdAccessIsIdle());
+    SimulatedSdUnmount();
+    SimulatedSdRemount();
+    assert(ibr_shell_resume(shell) == IKB_OK);
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(!fs::exists(ikc103)); /* pre-sleep epoch aborted before writing */
+
+    sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    assert(sess->cur_page == saved_page_late);
+    rd_position_t check_pos_late{};
+    assert(rd_session_get_position(sess, &check_pos_late) == IKB_OK);
+    assert(check_pos_late.chapter_uid == saved_pos_late.chapter_uid);
+    assert(check_pos_late.text_offset == saved_pos_late.text_offset);
+
+    /* 7) 3 repeated suspend/resume cycles -> 0 handle/memory/task growth! */
+    const size_t base_open_handles = ibr_pal_fs_esp32_open_handle_count(h.fs);
+    const size_t base_reg_handles  = ibr_pal_fs_esp32_registered_handle_count(h.fs);
+    ibr_pal_mem_esp32_stats_t base_mem{};
+    ibr_pal_mem_esp32_get_stats(h.mem, &base_mem);
+    const uint32_t base_io_tasks  = g_task_audit.io_creates.load();
+    const uint32_t base_pre_tasks = g_task_audit.pre_creates.load();
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        ibr_shell_suspend(shell);
+        SdAccessQuiesce();
+        assert(ibr_pal_fs_esp32_open_handle_count(h.fs) == 0u);
+        assert(SdAccessIsIdle());
+        SimulatedSdUnmount();
+        assert(ibr_shell_resume(shell) == IKB_ERR_IO);
+        SimulatedSdRemount();
+        assert(ibr_shell_resume(shell) == IKB_OK);
+        assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    }
+
+    ibr_pal_mem_esp32_stats_t end_mem{};
+    ibr_pal_mem_esp32_get_stats(h.mem, &end_mem);
+    assert(ibr_pal_fs_esp32_open_handle_count(h.fs) == base_open_handles);
+    assert(ibr_pal_fs_esp32_registered_handle_count(h.fs) == base_reg_handles);
+    assert(end_mem.fast_live_bytes <= base_mem.fast_live_bytes);
+    assert(end_mem.large_live_bytes <= base_mem.large_live_bytes);
+    assert(g_task_audit.io_creates.load() == base_io_tasks);
+    assert(g_task_audit.pre_creates.load() == base_pre_tasks);
+
+    ibr_shell_destroy(shell);
+    weread_provider_set_platform_hooks(nullptr);
+    wr_client_destroy(ic);
+    h.DestroyAndAssertClean();
+    assert(sd_hooks.begin_calls.load() == sd_hooks.end_calls.load());
+    std::puts("PASS  Test 4D (P2): Materialize-before-poll sleep, fail-closed mount (0 reads), remount auto-reload, late pre-sleep isolation, and 3-cycle stability");
+}
+
 }  // namespace
 
 int main() {
@@ -1350,11 +2488,15 @@ int main() {
     TestStandbySdUnmountAndEpochIsolation(work_root);
     TestPowerLossAtomicRecovery(work_root);
     Test200PageSoakAndPsramWatermark(work_root);
+    Test4A_P0OnlineQrLoginBatchedShelfAndOfflineReopen(work_root);
+    Test4B_P1SlowNetworkNonBlockingPageTurn(work_root);
+    Test4C_P1LateMaterializationNavigationGuard(work_root);
+    Test4D_P2WakePlaceholderRecoveryAndCycles(work_root);
 
     fs::remove_all(work_root);
     assert(g_sim_heap.psram_used == 0u);
-    assert(g_task_audit.io_creates.load() >= 4u);
-    assert(g_task_audit.pre_creates.load() >= 4u);
+    assert(g_task_audit.io_creates.load() >= 9u);
+    assert(g_task_audit.pre_creates.load() >= 9u);
     assert(g_task_audit.internal_deletes.load() == g_task_audit.io_creates.load());
     assert(g_task_audit.caps_deletes.load() == g_task_audit.pre_creates.load());
     std::puts("ALL EINK-FIRMWARE ESP32 PAL INTEGRATION TESTS PASSED");
