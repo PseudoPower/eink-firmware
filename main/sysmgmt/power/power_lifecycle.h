@@ -5,9 +5,6 @@
 /** @brief 在板级初始化前绑定电源生命周期协作入口。 */
 void PowerLifecycleInit();
 
-/** @brief 实际退出待机后恢复蜂窝联网，定时唤醒不调用。 */
-void PowerLifecycleResumeCellular();
-
 /** @brief 暂停当前联网射频，保留网络对象。 */
 esp_err_t PowerLifecyclePauseNetwork();
 

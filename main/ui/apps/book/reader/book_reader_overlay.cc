@@ -204,8 +204,6 @@ void ShowReadSettingsSheet(bool default_duration) {
         TtfPanelClose();
         ResetBookmarkSelection();
         st.settings.reader_tab = 5;
-        st.settings.audiobook_voice_picker = false;
-        st.settings.audiobook_custom_timer_picker = false;
     }
     if (st.settings.reader_tab == 1) {
         StartReadFontScan(true);
@@ -227,23 +225,17 @@ void ShowReadSettingsSheet(bool default_duration) {
 void OpenReadToc() {
     ResetBookmarkSelection();
     Book_State().settings.reader_tab = 0;
-    Book_State().settings.audiobook_voice_picker = false;
-    Book_State().settings.audiobook_custom_timer_picker = false;
     ShowReadSettingsSheet(false);
 }
 
 void OpenReadBookmarks() {
     Book_State().settings.reader_tab = 3;
-    Book_State().settings.audiobook_voice_picker = false;
-    Book_State().settings.audiobook_custom_timer_picker = false;
     ShowReadSettingsSheet(false);
 }
 
 void OpenReadFontSettings() {
     ResetBookmarkSelection();
     Book_State().settings.reader_tab = 1;
-    Book_State().settings.audiobook_voice_picker = false;
-    Book_State().settings.audiobook_custom_timer_picker = false;
     ShowReadSettingsSheet(false);
 }
 
@@ -251,7 +243,5 @@ void OpenReadSettings() {
     ResetBookmarkSelection();
     Book_State().settings.reader_tab = 4;
     Book_State().settings.reader_settings_page = 0;
-    Book_State().settings.audiobook_voice_picker = false;
-    Book_State().settings.audiobook_custom_timer_picker = false;
     ShowReadSettingsSheet(false);
 }

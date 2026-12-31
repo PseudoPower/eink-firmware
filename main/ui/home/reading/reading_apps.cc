@@ -16,18 +16,10 @@ static const lv_image_dsc_t* ReadingAppIcon(UiAppId id) {
     switch (id) {
         case UiAppId::Wallpaper:
             return &kReadingAppWallpaper;
-        case UiAppId::Assistant:
-            return &kReadingAppAi;
         case UiAppId::Cloud:
             return &kReadingAppTransfer;
-        case UiAppId::Checklist:
-            return &kReadingAppNote;
-        case UiAppId::WorkBuddy:
-            return &kReadingAppBuddy;
         case UiAppId::Files:
             return &kReadingAppFiles;
-        case UiAppId::Store:
-            return &kReadingAppStore;
         default:
             return nullptr;
     }

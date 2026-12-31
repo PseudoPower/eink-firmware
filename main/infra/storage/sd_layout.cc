@@ -2,7 +2,7 @@
 #include <esp_random.h>
 #include "infra/storage/sd_paths.h"
 #include "sd_work_file.h"
-#include "infra/network/endpoints/cloudzao_endpoints.h"
+#include "infra/network/endpoints/api_endpoints.h"
 #include "lang_literals.h"
 
 struct SdLayoutDirectory {
@@ -141,16 +141,16 @@ int SdEnsureUploadReadme(void) {
     unlink(SD_MOUNT_POINT "/README_UPLOAD.txt");
     unlink(SD_APP_ROOT "/上传前必读说明.txt");
 
-    // UTF-8 BOM；工具站 URL 来自 cloudzao_endpoints.c（开源版为空则写无链接说明）
+    // UTF-8 BOM；工具站 URL 为空则写无链接说明
     char zh[512];
     char en[640];
-    if (cloudzao_book_tools_url[0] != '\0') {
+    if (kApiBookToolsUrl[0] != '\0') {
         snprintf(zh, sizeof(zh),
                  LangLiteral_SD_UPLOAD_CONVERSION_HINT_ZH,
-                 cloudzao_book_tools_url);
+                 kApiBookToolsUrl);
         snprintf(en, sizeof(en),
                  LangLiteral_SD_UPLOAD_CONVERSION_HINT_EN,
-                 cloudzao_book_tools_url);
+                 kApiBookToolsUrl);
     } else {
         snprintf(zh, sizeof(zh),
                  LangLiteral_SD_UPLOAD_CONVERSION_HINT_NO_LINK_ZH);

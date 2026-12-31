@@ -3,13 +3,11 @@
 #include <optional>
 #include <esp_log.h>
 #include <lvgl.h>
-#include "business/conversation/conversation_presentation.h"
 #include "ui/apps/book/book_vk.h"
 #include "boards/common/storage/sd_access.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/display_orient.h"
 #include "ui/common/drawing/font/ttf_convert.h"
-#include "ui/apps/assistant/assistant_screen.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/apps/book/book_geom.h"
 #include "ui/apps/book/book_nav.h"
@@ -25,7 +23,6 @@
 #include "ui/apps/book/reader/book_reader_overlay.h"
 #include "business/reader/book_reader_prefs.h"
 #include "ui/apps/book/reader/book_toc_footer.h"
-#include "ui/apps/book/settings/book_audiobook_ctrl.h"
 #include "ui/apps/book/settings/book_font_multi.h"
 #include "ui/apps/book/settings/book_settings_sheet.h"
 #include "ui/apps/book/settings/book_ttf_actions.h"
@@ -96,12 +93,7 @@ bool BookScreen::OnBootClick() {
 }
 
 bool BookScreen::OnBootLongPress() {
-#if !CONFIG_METALIO_READER
-    RequestOpenAssistantFromBook();
-    return true;
-#else
     return false;
-#endif
 }
 
 bool BookScreen::OnVkKeyLongPress(const char* key_name) {
@@ -170,15 +162,7 @@ bool BookScreen::OnVkKey(const char* key_name) {
         // 正文 vk_home 短按：设置/目录浮层→收起；长按经阅读退出清理回系统首页
         if (std::strcmp(key_name, "vk_home") == 0) {
             if (st.reader.read_chrome != BookUiState::ReadChrome::kReading) {
-#if !CONFIG_METALIO_READER
-                if (st.settings.reader_tab == 2 && st.settings.audiobook_voice_picker) {
-                    BookLvAsync([](void*) { BookAudiobookCloseVoicePicker(); });
-                } else if (st.settings.reader_tab == 2 && st.settings.audiobook_custom_timer_picker) {
-                    BookLvAsync([](void*) { BookAudiobookCloseCustomTimerPicker(); });
-                } else if (st.settings.reader_tab == 4 && st.settings.reader_settings_page != 0) {
-#else
                 if (st.settings.reader_tab == 4 && st.settings.reader_settings_page != 0) {
-#endif
                     BookLvAsync([](void*) { SelectReadingSheetTab(4); });
                 } else {
                     BookLvAsync(AsyncHideReadChrome);
@@ -209,12 +193,6 @@ bool BookScreen::OnVkKey(const char* key_name) {
                             ReturnToTtfList();
                         }
                     });
-#if !CONFIG_METALIO_READER
-                } else if (st.settings.reader_tab == 2 && st.settings.audiobook_voice_picker) {
-                    BookLvAsync([](void*) { BookAudiobookCloseVoicePicker(); });
-                } else if (st.settings.reader_tab == 2 && st.settings.audiobook_custom_timer_picker) {
-                    BookLvAsync([](void*) { BookAudiobookCloseCustomTimerPicker(); });
-#endif
                 } else if (st.settings.reader_tab == 4 && st.settings.reader_settings_page != 0) {
                     BookLvAsync([](void*) { SelectReadingSheetTab(4); });
                 } else {
@@ -286,9 +264,6 @@ static bool s_ttf_return_after_standby = false;                   // 导入页�
 static std::optional<SdAccessTransaction> s_reader_standby_hold;  // 资源收尾完成前阻止 SD 卸卡
 
 void BookScreen::OnEnterStandby() {
-#if !CONFIG_METALIO_READER
-    BookAudiobookLeaveReader();
-#endif
     StopReaderAutoOrient();
     s_ttf_return_after_standby |= Book_State().ttf.ttf_mode != BookUiState::TtfMode::kNone;
     TtfPanelClose();
@@ -384,28 +359,11 @@ void BookScreen::PollStandbyWork() {
         }
         RequestSettingsSheetPaint();
     }
-#if !CONFIG_METALIO_READER
-    BookAudiobookMaybeResume();
-#endif
 }
 
 void BookScreen::OnResumeFromStandby() {
     PollStandbyWork();
 }
-
-#if !CONFIG_METALIO_READER
-void RequestOpenAssistantFromBook() {
-    const char* screen = VkKey_ActiveScreen();
-    if (screen != nullptr && std::strcmp(screen, kScreenRead) == 0) {
-        ESP_LOGI(TAG, "AI long (%s) -> release session, assistant", screen);
-        RequestOpenAssistantFromReader();
-        return;
-    }
-    CancelListCoverFill();
-    ESP_LOGI(TAG, "AI long (%s) -> assistant", screen != nullptr ? screen : "?");
-    ConversationPresentation::RequestOpen();
-}
-#endif
 
 bool BookPageRepeatStep(int page_delta) {
     const char* screen = VkKey_ActiveScreen();

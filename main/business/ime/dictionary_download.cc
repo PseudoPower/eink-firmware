@@ -51,7 +51,7 @@ static bool ParseDictionaryInfo(const std::string& body, const std::string& file
         if (!cJSON_IsString(address)) {
             return false;
         }
-        const std::string endpoint = cloudzao_dictionaries_url;
+        const std::string endpoint = kApiDictionariesUrl;
         const auto slash = endpoint.find('/', sizeof("https://") - 1);
         if (slash == std::string::npos || std::strncmp(address->valuestring, endpoint.c_str(), slash + 1) != 0) {
             return false;
@@ -89,7 +89,7 @@ static bool ReadDictionaryInfo(DictionaryDownloadRequest& request, std::string& 
     }
     http->SetTimeout(15000);
     ApiApplyCommonHeaders(http);
-    if (!http->Open("GET", cloudzao_dictionaries_url)) {
+    if (!http->Open("GET", kApiDictionariesUrl)) {
         return false;
     }
     const int status = http->GetStatusCode();

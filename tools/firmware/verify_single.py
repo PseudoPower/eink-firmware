@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify 470-reader-single single-slot build, 10 MiB user_font layout and linked features."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -28,17 +29,21 @@ EXPECTED = [
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build" / PROFILE)
+    cli_args = parser.parse_args()
     require("IDF_PATH" in os.environ, "Activate ESP-IDF 6.1 first")
     sys.path.insert(0, str(Path(os.environ["IDF_PATH"]) / "components/partition_table"))
     import gen_esp32part as pt
 
-    build = ROOT / "build" / PROFILE
+    build = cli_args.build_dir.resolve()
     require((build / "board-profile.txt").read_text().strip() == PROFILE, "Wrong board profile")
     config = set((build / "sdkconfig").read_text().splitlines())
     for key, expected in (
         ("PRODUCT_DOMESTIC", True),
         ("BOARD_TYPE_METALIO_E_INK4_PLUS", True),
         ("METALIO_READER", True),
+        ("WR_WITH_IKB", True),
         ("METALIO_SINGLE_SLOT", True),
         ("METALIO_LINKUI", False),
         ("BT_ENABLED", False),

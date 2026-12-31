@@ -1,6 +1,4 @@
 #pragma once
-/** @brief 在顶部显示包含目标 SIM 卡名称的切卡提示。 */
-void ScreenShowSimToast(const char* format, int slot);
 
 #include <cstddef>
 #include <functional>
@@ -51,9 +49,6 @@ void ScreenShowToast(const char* text);
 
 /** @brief 显示带操作按钮的顶部提示，回调的用户数据为提示容器。 */
 void ScreenShowActionToast(const char* text, const char* action, lv_event_cb_t clicked);
-
-/** @brief 蜂窝操作进行中时显示顶部提示，返回是否已拦截本次点击。 */
-bool ScreenShowCellularBusy();
 
 /** @brief 应用网点背景样式；尺寸与位置由调用方布局管理，全局显示入口负责边界裁剪 */
 void ScreenApplyDotBackdrop(lv_obj_t* obj);

@@ -37,13 +37,10 @@ choice PRODUCT_VARIANT
 endchoice
 
 config METALIO_READER
-    bool "Reader profile / 阅读版"
-    depends on (!METALIO_LEGACY_BOARD || BOARD_TYPE_METALIO_E_INK4_PLUS || BOARD_TYPE_METALIO_E_INK_4) && PRODUCT_DOMESTIC
-    default y if !METALIO_LEGACY_BOARD
-    default n
+    bool "Pure Wi-Fi E-Ink reader firmware / 纯 Wi-Fi 阅读固件"
+    default y
     help
-        Use a *-reader profile to build the Wi-Fi only, silent reader.
-        This profile also disables the ESP-IDF Bluetooth stack.
+        Pure Wi-Fi E-Ink reader firmware without cellular, audio, camera or Bluetooth.
 
 config METALIO_LINKUI
     bool "Experimental 470 reader for LinkUI single-slot devices"

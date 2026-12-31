@@ -7,8 +7,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "panel_calibration_storage.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#include "boards/common/audio/bluetooth/simple_uart.hpp"
+#include "boards/common/io/simple_uart.hpp"
 #include "config.h"
 
 static constexpr int kSlot = 470;  // 保留既有蓝牙芯片校准记录槽，不随板型名称改变
@@ -81,11 +80,7 @@ static PanelCalibrationStorageResult Execute(bool write, int mv, const char* pan
     }
     result.stage = "ready";
     auto& uart = SimpleUart::getInstance();
-#if CONFIG_METALIO_READER
     if (!uart.isInitialized()) {
-#else
-    if (!BluetoothAudio_WaitModeReady(12000)) {
-#endif
         return Failure(result, "BH_NOT_READY");
     }
     std::unique_lock<std::recursive_timed_mutex> transaction(uart.commandMutex(), std::defer_lock);

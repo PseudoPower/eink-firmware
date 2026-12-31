@@ -7,7 +7,6 @@
 #include <wifi_station.h>
 #include "sysmgmt/tasks/task_executor.h"
 #include "power_policy.h"
-#include "boards/common/board/dual_network_board.h"
 #include "boards/common/power/power_hw.h"
 #include "config.h"
 #include "infra/storage/settings.h"
@@ -80,17 +79,6 @@ static bool DeviceWantsPerf(DeviceState st) {
         case kDeviceStateListening:
         case kDeviceStateSpeaking:
         case kDeviceStateUpgrading:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// PA：仅播报/音频测试；Connecting/Listening 保网但不拉 PA（避免进百问 PA on→off）
-static bool DeviceWantsPa(DeviceState st) {
-    switch (st) {
-        case kDeviceStateSpeaking:
-        case kDeviceStateAudioTesting:
             return true;
         default:
             return false;
@@ -197,8 +185,7 @@ static PowerPolicyMode EvaluateProvisioningLocked() {
 }
 
 static bool IsWifiBoard() {
-    auto* dual = dynamic_cast<DualNetworkBoard*>(power_policy_board);
-    return dual == nullptr || dual->GetNetworkType() == NetworkType::WIFI;
+    return true;
 }
 
 static void RestoreProvisioningUiAsync(void* /*arg*/) {
@@ -588,15 +575,6 @@ void PowerPolicyApplyLocked(PowerPolicyMode next) {
                 PowerPolicyQueueMainRailForModeLocked(true);
             }
         }
-        // 档位未变时仍按 DeviceState 刷 PA：Idle↔Speaking 等常停在 NetActive
-        const bool want_pa = !NeedHeld(PowerNeed::PeripheralReset) && !NeedHeld(PowerNeed::UiKeepNet) &&
-                             ((next == PowerPolicyMode::Full) ||
-                              (next == PowerPolicyMode::NetActive &&
-                               (DeviceWantsPa(power_policy_device_state) || NeedHeld(PowerNeed::AudioTesting))) ||
-                              (next != PowerPolicyMode::StandbyUi && NeedHeld(PowerNeed::LocalPlayback)));
-        if (!NeedHeld(PowerNeed::UiKeepNet)) {
-            power_hw_pa_set(want_pa);
-        }
         return;
     }
 
@@ -622,17 +600,6 @@ void PowerPolicyApplyLocked(PowerPolicyMode next) {
         PowerPolicyWakeTouchLocked();
     }
 
-    const bool want_pa = !NeedHeld(PowerNeed::PeripheralReset) && !NeedHeld(PowerNeed::UiKeepNet) &&
-                         ((next == PowerPolicyMode::Full) ||
-                          (next == PowerPolicyMode::NetActive &&
-                           (DeviceWantsPa(power_policy_device_state) || NeedHeld(PowerNeed::AudioTesting))) ||
-                          (next != PowerPolicyMode::StandbyUi && NeedHeld(PowerNeed::LocalPlayback)));
-
-    if (!NeedHeld(PowerNeed::UiKeepNet)) {
-        power_hw_pa_set(want_pa);
-    }
-
-    // MAIN_PWR 与保网掉电同生命周期（含蜂窝网络 AppIdle）
     PowerPolicyQueueMainRailForModeLocked(want_main_rail_off);
 }
 

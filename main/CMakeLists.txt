@@ -69,14 +69,7 @@ endif()
 
 # 所有板型共用的实现，每份源码只编译一次。
 set(BOARD_COMMON_SRCS
-    "boards/common/audio/bluetooth/bt_audio_codec.cc"
-    "boards/common/audio/bluetooth/bluetooth_audio.cc"
-    "boards/common/audio/bluetooth/bt_chip_ota.cc"
-    "boards/common/bluetooth/ble_page_turner.cc"
     "boards/common/board/board.cc"
-    "boards/common/board/dual_network_board.cc"
-    "boards/common/board/nt26_board.cc"
-    "boards/common/board/uart_eth_modem.cc"
     "boards/common/board/wifi_board.cc"
     "boards/common/bus/flash_access.cc"
     "boards/common/display/backlight.cc"
@@ -100,11 +93,8 @@ set(BOARD_COMMON_SRCS
 )
 
 set(BOARD_INCLUDE_DIRS
-    "boards/common/audio/bluetooth"
-    "boards/common/bluetooth"
     "boards/common/board"
     "boards/common/bus"
-    "boards/common/camera"
     "boards/common/display"
     "boards/common/haptics"
     "boards/common/input"
@@ -156,7 +146,7 @@ if(_board_ssd1677)
             esp_lvgl_port
         )
     else()
-        # 397：SPI 显示、CST816S 触摸与 USB UVC 摄像头。
+        # 397：SPI 显示与 CST816S 触摸。
         if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
             set(BOARD_TYPE metalio-e-ink4-lite)
         else()
@@ -182,23 +172,15 @@ if(_board_ssd1677)
             )
         endif()
         list(APPEND BOARD_INCLUDE_DIRS
-            "boards/common/camera/uvc"
             "ui/common/drawing/adapter/ssd1677"
             "boards/common/input/buttons/gpio"
             "boards/${BOARD_TYPE}"
-        )
-        list(APPEND BOARD_SRCS
-            boards/common/camera/uvc/usb_uvc_still.cc
-            boards/common/camera/uvc/uvc_still_camera.cc
-            boards/common/camera/uvc/capture_adapter.cc
         )
         list(APPEND BOARD_SRCS
             boards/common/input/buttons/button.cc
         )
         set(BOARD_REQUIRES
             esp_lvgl_port
-            usb_host_uvc
-            usb
         )
     endif()
     # 资源清单限定打包范围；仅差异图片保留在 compact，公共图片按名称复用。
@@ -232,7 +214,7 @@ if(_board_ssd1677)
     set(BOARD_I1_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/drawing/rendering/epd_i1_glyph_thin.h")
 
 else()
-    # 470：并行显示、FT6336U 触摸与 DVP 摄像头。
+    # 470：并行显示与 FT6336U 触摸。
     set(BOARD_TARGET esp32s31)
     set(BOARD_TYPE metalio-e-ink4-plus)
     set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/metalio-e-ink4-plus")
@@ -248,8 +230,6 @@ else()
         "boards/metalio-e-ink4-plus/metalio_e_ink4_plus_board.cc"
     )
     list(APPEND BOARD_INCLUDE_DIRS
-        "boards/common/camera/dvp"
-        "boards/common/camera/dvp/gc2145"
         "ui/common/drawing/adapter/epdiy"
         "boards/common/input/buttons/io_expander"
         "boards/common/input/touch/ft6336u"
@@ -260,34 +240,8 @@ else()
         ui/common/drawing/adapter/epdiy/lv_adapter_epdiy_touch.cc
         ui/common/drawing/adapter/epdiy/epd_refresh.cc
     )
-    list(APPEND BOARD_SRCS
-        boards/common/camera/dvp/dvp_camera.cc
-        boards/common/camera/dvp/dvp_camera_adapter.cc
-        boards/common/camera/dvp/capture_adapter.cc
-    )
     list(APPEND BOARD_SRCS ui/common/drawing/font/epd_font24/epd_font24.c)
-    set(_touch_board_config "${CMAKE_CURRENT_LIST_DIR}/boards/metalio-e-ink4-plus/config.h")
-    file(STRINGS "${_touch_board_config}" _touch_upgrade_define
-        REGEX "^#define BOARD_TOUCH_UPGRADE_ON_BOOT [01]([ \t]|$)")
-    list(LENGTH _touch_upgrade_define _touch_upgrade_count)
-    if(NOT _touch_upgrade_count EQUAL 1)
-        message(FATAL_ERROR "BOARD_TOUCH_UPGRADE_ON_BOOT must be defined once as 0 or 1 in the board config.h")
-    endif()
-    if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_touch_board_config}")
-    endif()
-    # Keep the updater and its supplier image out of 470-reader together.
-    if(NOT CONFIG_METALIO_READER AND _touch_upgrade_define MATCHES "^#define BOARD_TOUCH_UPGRADE_ON_BOOT 1([ \t]|$)")
-        list(APPEND BOARD_EMBED_FILES boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin)
-        if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-            set_property(SOURCE boards/common/input/touch/ft6336u/touch_firmware.cc
-                         APPEND PROPERTY COMPILE_DEFINITIONS FT6336U_UPGRADE_EMBEDDED=1)
-        endif()
-    endif()
-    set(BOARD_REQUIRES
-        esp_driver_cam
-        esp_driver_jpeg
-    )
+    set(BOARD_REQUIRES "")
     set(BOARD_ASSET_DIR "${PROJECT_DIR}/main/assets/device")
     set(BOARD_PIXEL_DIR "${PROJECT_DIR}/main/assets/embedded/pixel")
 endif()
@@ -319,11 +273,6 @@ set(APP_SOURCE_GLOB_FLAGS)
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(APP_SOURCE_GLOB_FLAGS CONFIGURE_DEPENDS)
 endif()
-file(GLOB WORKBUDDY_SRCS ${APP_SOURCE_GLOB_FLAGS} "${CMAKE_CURRENT_SOURCE_DIR}/business/workbuddy/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/workbuddy/*.cc")
-
-file(GLOB APP_STORE_SRCS ${APP_SOURCE_GLOB_FLAGS} "${CMAKE_CURRENT_SOURCE_DIR}/business/app_store/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/app_store/*.cc")
 
 file(GLOB HOME_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/home/*.cc"
@@ -333,21 +282,12 @@ file(GLOB HOME_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
 
 # Settings sources include manual log upload and its UI.
 file(GLOB SETTINGS_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/settings/pager/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/settings/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/settings/settings_test/*.cc"
 )
 
-file(GLOB BLUETOOTH_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/settings/bluetooth/*.cc"
-)
-
 file(GLOB NETWORK_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/settings/network/*.cc"
-)
-
-file(GLOB ASSISTANT_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/assistant/*.cc"
 )
 
 file(GLOB BOOK_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
@@ -374,43 +314,21 @@ file(GLOB STANDBY_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/standby/*.cc"
 )
 
-file(GLOB CELLULAR_APP_SRCS ${APP_SOURCE_GLOB_FLAGS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/telephony/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/telephony/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/sms/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/sms/*.cc"
-)
-
 file(GLOB READER_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/business/reader/*.cc"
-)
-
-file(GLOB A2UI_SRCS ${APP_SOURCE_GLOB_FLAGS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/drawing/a2ui/*.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/drawing/a2ui/*.cc"
 )
 
 file(GLOB OTA_UI_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/update/*.cc"
 )
 
-set(PROTOCOL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/infra/protocols/protocol.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/infra/protocols/websocket_protocol.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/infra/protocols/mqtt_protocol.cc"
-)
-
 file(GLOB FEATURE_SERVICE_SRCS ${APP_SOURCE_GLOB_FLAGS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/bluetooth/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/cloud/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/weather/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/checklist/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/haptics/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/network/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/ime/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/transfer/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/wallpaper/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/audiobook/*.cc"
 )
 
 file(GLOB UI_COMMON_SRCS ${APP_SOURCE_GLOB_FLAGS}
@@ -427,7 +345,11 @@ set(FIRMWARE_SRCS
         "ui/application_ui.cc"
         ${UI_COMMON_SRCS}
         ${FEATURE_SERVICE_SRCS}
-        "business/conversation/assistant_chat_store.cc"
+        "infra/network/background_polling.cc"
+        "infra/network/http/esp_network.cc"
+        "infra/network/http/esp_tcp.cc"
+        "infra/network/http/esp_ssl.cc"
+        "infra/network/http/http_client.cc"
         "infra/network/http/http_download_file.cc"
         "infra/network/wifi_radio.cc"
 
@@ -436,28 +358,14 @@ set(FIRMWARE_SRCS
         "sysmgmt/system_state.cc"
         "sysmgmt/system_control.cc"
         "sysmgmt/update/firmware_update.cc"
-        "sysmgmt/update/bt_chip_update.cc"
-        "business/conversation/chat_activation.cc"
-        "business/conversation/conversation_controller.cc"
-        "business/conversation/conversation_settings.cc"
-        "business/conversation/conversation_photo.cc"
-        "business/conversation/conversation_protocol.cc"
-        "business/conversation/conversation_question.cc"
-        "business/conversation/conversation_text.cc"
         "ui/common/drawing/rendering/system_notice.cc"
-        "business/conversation/activation_polling.cc"
-        "sysmgmt/audio/audio_runtime.cc"
         "sysmgmt/power/power_lifecycle.cc"
         "sysmgmt/tasks/task_executor.cc"
         "infra/time/time_service.cc"
         "sysmgmt/time/network_time.cc"
         "business/diagnostics/log_upload.cc"
         "business/diagnostics/aging_test.cc"
-        "business/diagnostics/cell_diagnostic.cc"
-        "business/diagnostics/camera_diagnostic.cc"
-        "business/mcp_tool/mcp_tools.cc"
         "business/device_profile.cc"
-        "business/yunxin_binding/yunxin_binding.cc"
         "infra/storage/settings.cc"
         "sysmgmt/storage/user_config.cc"
         "infra/storage/key_bindings.cc"
@@ -467,14 +375,11 @@ set(FIRMWARE_SRCS
         "ui/common/runtime/haptic_feedback.cc"
 
         "assets/lang_home.cc"
-        "infra/network/device_config_client.cc"
         "infra/ota/firmware_image.cc"
         "infra/network/time/ntp_server.cc"
         "infra/ota/firmware_ignore.cc"
-        "infra/protocols/mcp/mcp_server.cc"
         "infra/platform/system_info.cc"
         "infra/platform/picolibc_bufio_fix.c"
-        "infra/network/endpoints/cloudzao_endpoints.c"
         "ui/common/drawing/display.cc"
 
         "ui/common/drawing/ui_theme.cc"
@@ -508,65 +413,28 @@ set(FIRMWARE_SRCS
         "infra/image/jpeg/jpeg_to_image.c"
         "infra/image/jpeg/jpeg_memory.cc"
 
-        "business/conversation/vision/camera_vision.cc"
-
-        "ui/apps/checklist/checklist_screen.cc"
         "ui/apps/files/files_screen.cc"
-        "boards/common/audio/audio_codec.cc"
-        "infra/audio/audio_service.cc"
-        "infra/audio/audio_service_capture.cc"
-
-        "infra/audio/processors/pcm_audio_processor.cc"
-        ${PROTOCOL_SRCS}
-        ${A2UI_SRCS}
-        ${ASSISTANT_SCREEN_SRCS}
+        "infra/inkbook/ibr_pal_mem_esp32.cc"
+        "infra/inkbook/ibr_pal_fs_esp32.cc"
+        "infra/inkbook/ibr_pal_task_esp32.cc"
+        "infra/inkbook/ibr_pal_image_esp32.cc"
+        "ui/apps/weread/ibr_pal_font_esp32.cc"
+        "ui/apps/weread/weread_screen.cc"
         ${BOOK_SCREEN_SRCS}
         ${CLOUD_SCREEN_SRCS}
         ${WALLPAPER_SCREEN_SRCS}
         ${STANDBY_SCREEN_SRCS}
-        ${CELLULAR_APP_SRCS}
         ${READER_SRCS}
         ${OTA_UI_SRCS}
         ${HOME_SCREEN_SRCS}
-        ${APP_STORE_SRCS}
-        ${WORKBUDDY_SRCS}
         ${SETTINGS_SCREEN_SRCS}
-        ${BLUETOOTH_SCREEN_SRCS}
         ${NETWORK_SCREEN_SRCS}
         ${BOARD_COMMON_SRCS}
         ${BOARD_SRCS}
 )
 
-# Keep the original source order for stock builds. The reader uses the same
-# panel, partition layout and Wi-Fi transport, without audio or cellular tasks.
-if(CONFIG_METALIO_READER)
-    if(CONFIG_BT_ENABLED)
-        message(FATAL_ERROR "470-reader requires CONFIG_BT_ENABLED=n")
-    endif()
-    list(REMOVE_ITEM FIRMWARE_SRCS
-        ${PROTOCOL_SRCS} ${A2UI_SRCS} ${ASSISTANT_SCREEN_SRCS} ${WORKBUDDY_SRCS}
-        ${CELLULAR_APP_SRCS} ${BLUETOOTH_SCREEN_SRCS}
-        boards/common/board/nt26_board.cc boards/common/board/uart_eth_modem.cc
-        business/diagnostics/cell_diagnostic.cc business/mcp_tool/mcp_tools.cc
-        sysmgmt/update/bt_chip_update.cc infra/protocols/mcp/mcp_server.cc
-    )
-    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)(audio|bluetooth|audiobook|pager)/")
-    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)app_audio_[^/]+[.]cc$")
-    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)business/conversation/")
-    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)(book_audiobook_ctrl|paged_chat_view|pager_key_handler)[.]cc$")
-    list(FILTER FIRMWARE_SRCS EXCLUDE REGEX "(^|/)settings_(device_binding|(conversation|pager|incoming)_tab|test_(audio|cell))[.]cc$")
-    list(APPEND FIRMWARE_SRCS
-        infra/inkbook/ibr_pal_mem_esp32.cc
-        infra/inkbook/ibr_pal_fs_esp32.cc
-        infra/inkbook/ibr_pal_task_esp32.cc
-        infra/inkbook/ibr_pal_image_esp32.cc
-        ui/apps/weread/ibr_pal_font_esp32.cc
-        ui/apps/weread/weread_screen.cc
-    )
-    # Pause/resume arbitration is also used by OTA and file transfers.
-    list(APPEND FIRMWARE_SRCS business/conversation/activation_polling.cc)
-else()
-    list(PREPEND BOARD_EMBED_FILES "${PROJECT_DIR}/main/assets/factory-test/factory_test_audio.ogg")
+if(NOT CMAKE_BUILD_EARLY_EXPANSION AND CONFIG_BT_ENABLED)
+    message(FATAL_ERROR "Pure Wi-Fi E-Ink reader firmware requires CONFIG_BT_ENABLED=n")
 endif()
 
 if(CONFIG_METALIO_LINKUI)
@@ -575,30 +443,21 @@ if(CONFIG_METALIO_LINKUI)
 endif()
 
 idf_component_register(
-    SRCS ${FIRMWARE_SRCS} boards/common/bluetooth/ble_page_turner_profiles.cc
+    SRCS ${FIRMWARE_SRCS}
     EMBED_FILES ${BOARD_EMBED_FILES}
     INCLUDE_DIRS
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "."
         "sysmgmt"
-        "business/conversation"
-        "business/conversation/yunxin"
-        "business/conversation/vision"
         "infra/network/http"
         "infra/network/endpoints"
         "infra/network/time"
         "infra/storage"
-        "infra/protocols/mcp"
-        "boards/common/audio"
         "ui/common/drawing/adapter"
         "ui/common/drawing/rendering"
         "assets"
-        "infra/audio"
-        "infra/audio/processors"
-        "infra/protocols"
         "business/reader"
         "ui"
-        "ui/common/drawing/a2ui"
         "ui/common/drawing/font/epd_font24"
         "ui/common/drawing/font"
         "infra/image/jpeg"
@@ -606,27 +465,24 @@ idf_component_register(
         "ui/home"
         "ui/apps/settings"
         "ui/apps/settings/settings_test"
-        "ui/apps/settings/bluetooth"
         "ui/apps/settings/network"
-        "ui/apps/assistant"
         "ui/apps/book"
         "ui/apps/cloud"
         "ui/apps/wallpaper"
         "ui/apps/standby"
         "ui/apps/update"
-        "ui/apps/checklist"
         "ui/apps/files"
         ${BOARD_INCLUDE_DIRS}
     REQUIRES
         eink_bsp
         lvgl esp_partition fatfs nvs_flash esp_mmap_assets esp_lvgl_adapter
         app_update spi_flash esp_psram esp_wifi esp_netif esp_http_client esp_http_server
-        mbedtls esp_timer efuse espcoredump 78__uart-uhci espressif__iot_eth esp_driver_i2c ${BOARD_REQUIRES}
-        driver esp_driver_gpio esp_driver_i2s esp_driver_uart esp_driver_rmt esp_driver_ledc esp_driver_sdmmc esp_adc esp_lcd esp_hw_support esp_mm esp_event freertos log sdmmc
+        esp-tls mbedtls esp_timer efuse espcoredump esp_driver_i2c ${BOARD_REQUIRES}
+        driver esp_driver_gpio esp_driver_uart esp_driver_rmt esp_driver_ledc esp_driver_sdmmc esp_adc esp_lcd esp_hw_support esp_mm esp_event freertos log sdmmc
     PRIV_REQUIRES
         esp_driver_usb_serial_jtag
-        bt elf_loader minimp3 espressif__zlib espressif__freetype espressif__esp_new_jpeg
-        esp-wifi-connect esp-ml307 espressif__cjson 78__esp-opus-encoder 78__esp-opus
+        espressif__zlib espressif__freetype espressif__esp_new_jpeg
+        esp-wifi-connect espressif__cjson
 )
 
 idf_component_get_property(_wifi_connect_lib esp-wifi-connect COMPONENT_LIB)

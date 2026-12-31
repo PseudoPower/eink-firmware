@@ -10,16 +10,11 @@
 #include "sysmgmt/product_defaults.h"
 #include "sysmgmt/storage/user_config.h"
 #include "sysmgmt/tasks/task_executor.h"
-#include "business/conversation/conversation_presentation.h"
 #include "ui/home/pixel/home_pixel.h"
 #include "ui/home/reading/home_reading.h"
 #include "ui/home/reading/reading_apps.h"
 #include "ui/home/reading/reading_nav.h"
 #include "assets/lang_config.h"
-#include "boards/common/storage/SdCardManager.hpp"
-#include "boards/common/storage/sd_access.h"
-#include "business/app_store/app_store.h"
-#include "business/app_store/app_store_icons.h"
 #include "ui/home/home_apps_slash.h"
 #include "ui/home/home_screen_priv.h"
 #include "ui/home/home_screen_ui.h"
@@ -29,7 +24,6 @@
 #include "ui/common/widgets/screen_text.h"
 #include "ui/common/runtime/haptic_feedback.h"
 #include "ui/common/drawing/rendering/home_icon_source.h"
-#include "ui/apps/app_store/app_store_screen.h"
 #include "ui/home/home_hero.h"
 #include "ui/common/widgets/screen_common.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
@@ -56,25 +50,11 @@ void Home_OnAppNameDraw(lv_event_t* e) {
 }
 
 static constexpr UiAppId kBuiltinApps[] = {
-#if !CONFIG_METALIO_READER
-    UiAppId::Checklist, UiAppId::Assistant, UiAppId::Book, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
-    #if !CONFIG_PRODUCT_GLOBAL
-    UiAppId::WorkBuddy,
-    #endif
-#else
-    UiAppId::Book, UiAppId::WeRead, UiAppId::Checklist, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
-#endif
+    UiAppId::Book, UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Files, UiAppId::Settings,
 };
 
 static constexpr UiAppId kBuiltinSlashApps[] = {
-#if !CONFIG_METALIO_READER
-    UiAppId::Book, UiAppId::Wallpaper, UiAppId::Assistant, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
-    #if !CONFIG_PRODUCT_GLOBAL
-    UiAppId::WorkBuddy,
-    #endif
-#else
-    UiAppId::Book, UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
-#endif
+    UiAppId::Book, UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Files, UiAppId::Settings,
 };
 
 static AppEntry BuiltinApp(UiAppId id) {
@@ -85,43 +65,22 @@ static AppEntry BuiltinApp(UiAppId id) {
     return entry;
 }
 
-// 根据当前主题分页，新增应用排在内置应用之后。
 std::vector<AppEntry> kApps;
 std::vector<AppEntry> kSlashApps;
 int kTotalApps = 0;
 int kSlashAppCount = 0;
-static std::vector<AppStoreItem> s_home_installed;
-static uint32_t s_home_loaded_change_count = 0; // 首页加载列表时的变更次数，零表示尚未加载
-static uint32_t s_home_scan_change_count = 0; // 后台扫描开始时的列表变更次数
-static uint32_t s_home_failed_scan_change_count = 0; // 本页扫描失败时的变更次数，列表再次变化或重新进页后可重试
-static std::shared_ptr<AppStoreResult> s_home_scan; // 跨离页保留结果，后台不借用页面
 
 const char* Home_AppLabel(const AppEntry& entry) {
     if (entry.builtin_id != UiAppId::None) {
         return UiGetAppInfo(entry.builtin_id).name;
     }
-    return std::strcmp(LangCurrent(), "zh-CN") == 0 ? entry.installed_name.c_str() : entry.installed_name_en.c_str();
-}
-
-static const void* Home_AppIcon(const AppEntry& entry, const char* fallback) {
-    if (entry.builtin_id == UiAppId::Store) {
-        return AppStoreIconsSource("app-store");
-    }
-    if (!entry.installed_id.empty()) {
-        for (const auto& item : s_home_installed) {
-            if (item.app_id == entry.installed_id) {
-                return AppStoreIconsSource(item);
-            }
-        }
-        return AppStoreIconsSource(nullptr);
-    }
-    return HomeIconSource(fallback ? fallback : entry.icon_path);
+    return "";
 }
 
 void Home_SetAppIcon(lv_obj_t* image, const AppEntry& entry, int edge, const char* fallback) {
-    if (!entry.installed_id.empty() || entry.builtin_id == UiAppId::Store ||
-        !HomeIconSetFullSource(image, fallback ? fallback : entry.icon_path)) {
-        AppStoreIconsSetSource(image, Home_AppIcon(entry, fallback), edge);
+    const char* path = fallback ? fallback : entry.icon_path;
+    if (!HomeIconSetFullSource(image, path)) {
+        lv_image_set_src(image, HomeIconSource(path));
     }
     lv_obj_set_size(image, edge, edge);
     lv_image_header_t header{};
@@ -146,19 +105,11 @@ void Home_SetAppIcon(lv_obj_t* image, const AppEntry& entry, int edge, const cha
     lv_obj_clear_flag(image, LV_OBJ_FLAG_CLICKABLE);
 }
 
-static void Home_RefreshInstalledApps(std::vector<AppStoreItem> items) {
+static void Home_RefreshApps() {
     kApps.clear();
     kSlashApps.clear();
     if (UiThemeIsReading()) {
-#if !CONFIG_METALIO_READER
-        for (const auto id : {UiAppId::Wallpaper, UiAppId::Assistant, UiAppId::Cloud, UiAppId::Checklist,
-                              #if !CONFIG_PRODUCT_GLOBAL
-                              UiAppId::WorkBuddy,
-                              #endif
-                              UiAppId::Files, UiAppId::Store}) {
-#else
-        for (const auto id : {UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Checklist, UiAppId::Files, UiAppId::Store}) {
-#endif
+        for (const auto id : {UiAppId::WeRead, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Files}) {
             kApps.push_back(BuiltinApp(id));
         }
     } else {
@@ -169,96 +120,8 @@ static void Home_RefreshInstalledApps(std::vector<AppStoreItem> items) {
             kSlashApps.push_back(BuiltinApp(id));
         }
     }
-    #if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-    for (const auto id : {UiAppId::Phone, UiAppId::Sms}) {
-        if (UiGetAppInfo(id).name != nullptr) {
-            kApps.push_back(BuiltinApp(id));
-            if (!UiThemeIsReading()) {
-                kSlashApps.push_back(BuiltinApp(id));
-            }
-        }
-    }
-    #endif
-    if (!UiThemeIsReading()) {
-        kApps.push_back(BuiltinApp(UiAppId::Store));
-        kSlashApps.push_back(BuiltinApp(UiAppId::Store));
-        kApps.push_back(BuiltinApp(UiAppId::Files));
-        kSlashApps.push_back(BuiltinApp(UiAppId::Files));
-    }
-    s_home_installed = std::move(items);
-    for (const auto& item : s_home_installed) {
-        const AppEntry entry = {"A:ic_app_home_task.spng", nullptr, item.app_id, item.name, item.name_en};
-        kApps.push_back(entry);
-        if (!UiThemeIsReading()) {
-            kSlashApps.push_back(entry);
-        }
-    }
     kTotalApps = static_cast<int>(kApps.size());
     kSlashAppCount = static_cast<int>(kSlashApps.size());
-}
-
-static bool Home_TryApplyStorageApps(std::vector<AppStoreItem>&& items);
-
-static void Home_DeleteInstalledAppsTimer(lv_event_t* event) {
-    lv_timer_delete(static_cast<lv_timer_t*>(lv_event_get_user_data(event)));
-}
-
-static void Home_PollInstalledApps(lv_timer_t* timer) {
-    if (lv_timer_get_user_data(timer) != Home_scr || Home_scr != lv_screen_active()) {
-        return;
-    }
-    const auto change_count = AppStoreInstalledAppsChangeCount();
-    if (s_home_loaded_change_count == change_count || s_home_failed_scan_change_count == change_count) {
-        return;
-    }
-    // 换卡或卸载后先撤下旧入口，即使新扫描无法开始。
-    if (!s_home_installed.empty() && !Home_TryApplyStorageApps({})) {
-        return;
-    }
-    if (!SdCardManager::GetInstance().IsMounted()) {
-        return;
-    }
-    if (!s_home_scan) {
-        if (AppStoreBusy() || SdAccessStatus()) {
-            return;
-        }
-        s_home_scan_change_count = change_count;
-        s_home_scan = AppStoreSubmit(AppStoreOperation::Scan, {}, {}, {});
-        if (!s_home_scan) {
-            s_home_failed_scan_change_count = change_count;
-            ESP_LOGE(TAG, "app list submit failed");
-        }
-        return;
-    }
-    if (!s_home_scan->done.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (s_home_scan_change_count != change_count) {
-        s_home_scan.reset();
-        return;
-    }
-    if (!s_home_scan->scanned) {
-        s_home_failed_scan_change_count = change_count;
-        s_home_scan.reset();
-        return;
-    }
-    if (!Home_TryApplyStorageApps(std::move(s_home_scan->installed))) {
-        return;
-    }
-    s_home_loaded_change_count = change_count;
-    s_home_scan.reset();
-}
-
-static void Home_StartInstalledAppsTimer(lv_obj_t* screen) {
-    s_home_failed_scan_change_count = 0;
-    auto* timer = lv_timer_create(Home_PollInstalledApps, 500, screen);
-    if (!timer) {
-        ESP_LOGE(TAG, "app list timer failed");
-        return;
-    }
-    lv_obj_add_event_cb(screen, Home_DeleteInstalledAppsTimer, LV_EVENT_DELETE, timer);
-    // 立刻尝试提交扫描，避免首屏只显示内置应用后再补安装应用
-    lv_timer_ready(timer);
 }
 
 lv_obj_t* Home_apps = nullptr;
@@ -378,46 +241,6 @@ static void Home_CreatePageIndicator(lv_obj_t* screen) {
     Home_UpdatePageIndicator();
 }
 
-static bool Home_TryApplyStorageApps(std::vector<AppStoreItem>&& items) {
-    if (!EpdTryBeginUiRender()) {
-        return false;
-    }
-    struct HomeScreenUiRenderGuard {
-        ~HomeScreenUiRenderGuard() { EpdEndUiRender(); }
-    } guard;
-    const int old_pages = Home_PageCount();
-    Home_RefreshInstalledApps(std::move(items));
-    const int pages = Home_PageCount();
-    if (Home_page < 0 || Home_page >= pages) {
-        Home_page = 0;
-    }
-    if (old_pages != pages && Home_scr && (!UiThemeIsReading() || Home_apps)) {
-        if (Home_page_lbl) {
-            lv_obj_delete(Home_page_lbl);
-        }
-        Home_CreatePageIndicator(Home_scr);
-        if (Home_apps && !Home_slash_layout && !UiThemeIsReading() && HomeScreen::LoadCardStyle() != kHomeStylePixel) {
-            lv_obj_t* hero = nullptr;
-            lv_obj_t* parent = lv_obj_get_parent(Home_apps);
-            const uint32_t count = lv_obj_get_child_count(parent);
-            for (uint32_t i = 0; i < count; ++i) {
-                lv_obj_t* child = lv_obj_get_child(parent, i);
-                if (child == Home_apps) {
-                    break;
-                }
-                hero = child;
-            }
-            if (hero != nullptr) {
-                Home_PlaceClassicApps(hero);
-            }
-        }
-    }
-    // 只更新当前首页的应用区，不重新进入首页，也不请求切页推白。
-    Home_FillAppsPage();
-    ESP_LOGI(TAG, "app list ready count=%u", static_cast<unsigned>(s_home_installed.size()));
-    return true;
-}
-
 ScreenPaintCoalesce s_home_paint{};
 
 void Home_RequestFillAppsPage() {
@@ -508,15 +331,8 @@ bool Home_OnVkKeyLongPress(const char* key) {
     return VkPageRepeatTryStart(key, HomePageRepeatStep);
 }
 
-// BOOT 长按快捷进百问（仍按住则 hold-through 聆听）；短按进待机改走电源键
 bool Home_OnBootLongPress() {
-#if !CONFIG_METALIO_READER
-    ESP_LOGI(TAG, "boot long -> assistant (hold-through PTT if still pressed)");
-    ConversationPresentation::RequestOpen();
-    return true;
-#else
     return false;
-#endif
 }
 
 void Home_OnHomeDeleted(lv_event_t* e) {
@@ -535,21 +351,11 @@ void Home_OnHomeDeleted(lv_event_t* e) {
 
 void Home_LaunchAppAsync(void* user_data) {
     std::unique_ptr<AppEntry> entry(static_cast<AppEntry*>(user_data));
-    if (entry == nullptr || (entry->create == nullptr && entry->installed_id.empty() && entry->builtin_id == UiAppId::None)) {
-        return;
-    }
-    if (!entry->installed_id.empty() && s_home_loaded_change_count != AppStoreInstalledAppsChangeCount()) {
+    if (entry == nullptr || (entry->create == nullptr && entry->builtin_id == UiAppId::None)) {
         return;
     }
     ESP_LOGI(TAG, "operation=launch builtin=%u", static_cast<unsigned>(entry->builtin_id));
-    if (!entry->installed_id.empty()) {
-        for (const auto& item : s_home_installed) {
-            if (item.app_id == entry->installed_id) {
-                AppStoreScreen::Launch(item);
-                break;
-            }
-        }
-    } else if (entry->create != nullptr) {
+    if (entry->create != nullptr) {
         ScreenNavigateTo(entry->create);
     } else {
         UiOpenApp(entry->builtin_id);
@@ -569,7 +375,7 @@ void Home_OnAppClicked(lv_event_t* e) try {
     if (entry == nullptr) {
         entry = static_cast<const AppEntry*>(lv_event_get_user_data(e));
     }
-    if (entry == nullptr || (entry->create == nullptr && entry->installed_id.empty() && entry->builtin_id == UiAppId::None)) {
+    if (entry == nullptr || (entry->create == nullptr && entry->builtin_id == UiAppId::None)) {
         return;
     }
     // 事件回调里删当前屏不安全，延后一拍再切（与返回键一致）
@@ -680,7 +486,7 @@ void HomeScreen::SaveCardStyle(int style) {
     if (UiThemeIsReading() != reading) {
         UiThemeSetReading(reading);
         Home_page = 0;
-        Home_RefreshInstalledApps(std::move(s_home_installed));
+        Home_RefreshApps();
     }
     std::lock_guard<std::mutex> lock(s_card_style_persist_mutex);
     s_pending_card_style = style;
@@ -697,15 +503,11 @@ void HomeScreen::SaveCardStyle(int style) {
 static lv_obj_t* CreateHomeScreen(bool apps) {
     HomePixel_Stop();
     const int card_style = HomeScreen::LoadCardStyle();
-    if (kApps.empty() || (s_home_loaded_change_count &&
-                         s_home_loaded_change_count != AppStoreInstalledAppsChangeCount())) {
-        Home_RefreshInstalledApps({});
-        s_home_loaded_change_count = 0;
+    if (kApps.empty()) {
+        Home_RefreshApps();
     }
     lv_obj_t* scr = lv_obj_create(nullptr);
     Home_scr = scr;
-    // 阅读首页也提前扫描，进「我的应用」时列表通常已就绪
-    Home_StartInstalledAppsTimer(scr);
     lv_obj_set_style_bg_color(scr, UiColorBackground(), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_text_font(scr, UiFont(), 0);

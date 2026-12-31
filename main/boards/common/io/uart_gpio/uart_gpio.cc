@@ -9,7 +9,7 @@
 #include <freertos/task.h>
 #include "uart_gpio.h"
 #include "boards/common/io/IOExpander.hpp"
-#include "boards/common/audio/bluetooth/simple_uart.hpp"
+#include "boards/common/io/simple_uart.hpp"
 #include "infra/tasks/task_create.h"
 
 static constexpr const char* TAG = "UartGpio";

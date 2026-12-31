@@ -39,9 +39,6 @@ void ReleaseReaderForSystemHome();
 /** @brief 从目录/设置等返回已有正文屏 */
 lv_obj_t* ResumeReaderScreen();
 
-/** @brief 从正文请求打开百问 */
-void RequestOpenAssistantFromReader();
-
 /** @brief 打开壁纸应用，并在退出后恢复当前书籍的阅读设置。 */
 void OpenReadingWallpaper();
 
@@ -80,9 +77,6 @@ void AttachReadBodyInput(lv_obj_t* obj);
 
 /** @brief 异步退回系统首页 */
 void GoHomeFromBookAsync(void* user_data);
-
-/** @brief 异步打开百问（LVGL 任务） */
-void OpenAssistantFromReaderAsync(void* user_data);
 
 /** @brief 作废列表/目录封面补全；须在清槽/离页前调用。 */
 void CancelListCoverFill();

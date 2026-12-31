@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Check both domestic 470 builds, their flash layout and linked features. No device needed."""
+"""Verify the 470-reader dual-slot 5 MiB build, flash layout, and linked features. No device needed."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -12,12 +13,15 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 SLOT_SIZE = 5 * 1024 * 1024
 
-# Check linked code, not SDK archives, which IDF can build for both profiles.
+# Removed stock Metalio bloat symbols that must NEVER appear in pure reader firmware.
 STOCK_ONLY = (
     "ble_hs_init", "nimble_port_init", "BlePageTurnerInit", "BluetoothAudio_", "BTAudioCodec",
-    "UartEthModem::", "Nt26Board::", "PhoneCall", "SmsModem", "ConversationController::",
-    "AssistantScreen::", "WorkBuddyScreen::", "McpServer::", "ChatActivation::",
+    "UartEthModem::", "Nt26Board::", "DualNetworkBoard::", "PhoneCall", "SmsModem",
+    "ConversationController::", "AssistantScreen::", "WorkBuddyScreen::", "McpServer::",
+    "ChatActivation::", "YunxinBinding", "DeviceConfigClient", "WebSocketProtocol::", "MqttProtocol::",
     "AudioRuntime::", "AudioService::", "AppAudio", "AppRecord", "Audiobook",
+    "AppStoreSubmit", "AppStoreScreen::", "ChecklistScreen::", "WeatherCacheSnapshot",
+    "DvpCamera::", "UvcStillCamera::", "A2uiImage", "elf_loader",
     "opus_encode", "opus_decode", "mp3dec_", "_binary_factory_test_audio_ogg",
 )
 READER_ONLY = (
@@ -46,13 +50,20 @@ def image_info(image):
     return info
 
 
-def verify(profile, pt):
-    build = ROOT / "build" / profile
-    reader = profile == "470-reader"
-    require((build / "board-profile.txt").read_text().strip() == profile, f"{profile} directory mismatch")
-    config = (build / "sdkconfig").read_text().splitlines()
-    for key, expected in (("PRODUCT_DOMESTIC", True), ("BOARD_TYPE_METALIO_E_INK4_PLUS", True),
-                          ("METALIO_READER", reader), ("BT_ENABLED", not reader), ("BT_NIMBLE_ENABLED", not reader)):
+def verify(build, pt):
+    profile = (build / "board-profile.txt").read_text().strip()
+    require(profile in ("470-reader", "470"), f"Unexpected board profile '{profile}' in {build}")
+    config = set((build / "sdkconfig").read_text().splitlines())
+    for key, expected in (
+        ("PRODUCT_DOMESTIC", True),
+        ("BOARD_TYPE_METALIO_E_INK4_PLUS", True),
+        ("METALIO_READER", True),
+        ("WR_WITH_IKB", True),
+        ("METALIO_SINGLE_SLOT", False),
+        ("METALIO_LINKUI", False),
+        ("BT_ENABLED", False),
+        ("BT_NIMBLE_ENABLED", False),
+    ):
         require((f"CONFIG_{key}=y" in config) == expected, f"{profile} unexpected CONFIG_{key}")
 
     args = json.loads((build / "flasher_args.json").read_text())
@@ -82,31 +93,31 @@ def verify(profile, pt):
     info = image_info(app)
     require(hashlib.sha256(elf.read_bytes()).hexdigest() in info, f"{profile} ELF and binary mismatch")
     symbols = subprocess.check_output(["riscv32-esp-elf-nm", "-C", "--defined-only", str(elf)], text=True)
-    if reader:
-        touch = ROOT / "main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin"
-        require("_binary_ft6336u_" not in symbols and "Ft6336uUpgradeRun" not in symbols,
-                "470-reader still links the touch controller updater")
-        require(touch.read_bytes() not in app.read_bytes(), "470-reader still embeds the touch firmware")
-    for name in READER_ONLY:
-        require((name in symbols) == reader, f"{profile} unexpected symbol state for {name}")
-    for name in SHARED + STOCK_ONLY:
-        require((name in symbols) == (not reader or name in SHARED), f"{profile} unexpected symbol state for {name}")
+    touch = ROOT / "main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin"
+    require("_binary_ft6336u_" not in symbols and "Ft6336uUpgradeRun" not in symbols,
+            f"{profile} still links the touch controller updater")
+    require(touch.read_bytes() not in app.read_bytes(), f"{profile} still embeds the touch firmware")
+    for name in READER_ONLY + SHARED:
+        require(name in symbols, f"{profile} missing expected symbol {name}")
+    for name in STOCK_ONLY:
+        require(name not in symbols, f"{profile} unexpected bloat symbol {name}")
 
     size = app.stat().st_size
-    print(f"{profile:12} {size:,} bytes, {SLOT_SIZE - size:,} bytes free per slot")
-    return size, raw, files
+    print(f"{profile:16} {size:,} bytes, {SLOT_SIZE - size:,} bytes free per 5 MiB slot "
+          f"(SHA256 {hashlib.sha256(app.read_bytes()).hexdigest()})")
+    return size
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build" / "470-reader")
+    args = parser.parse_args()
     require("IDF_PATH" in os.environ, "Activate ESP-IDF 6.1 first")
     sys.path.insert(0, str(Path(os.environ["IDF_PATH"]) / "components/partition_table"))
     import gen_esp32part as pt
 
-    stock, table, files = verify("470", pt)
-    reader, reader_table, reader_files = verify("470-reader", pt)
-    require(table == reader_table and files == reader_files, "Flash layouts differ")
-    require(reader < stock, "Reader image did not shrink")
-    print(f"PASS  Identical partition tables and flash offsets, {stock - reader:,} bytes saved ({1-reader/stock:.1%})")
+    verify(args.build_dir.resolve(), pt)
+    print("PASS  470-reader dual-slot pure Wi-Fi E-Ink reader firmware verified")
 
 
 if __name__ == "__main__":

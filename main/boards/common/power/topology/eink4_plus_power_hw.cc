@@ -12,10 +12,6 @@
 #include <freertos/task.h>
 #include "bsp_input.h"
 #include "bsp_power.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#include "boards/common/audio/bluetooth/simple_uart.hpp"
-#include "boards/common/bluetooth/ble_page_turner.h"
-#include "boards/common/bus/flash_access.h"
 #include "drivers/display/epdiy/panel/epd_board_adapter.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/haptics/vibration.h"
@@ -146,17 +142,6 @@ esp_err_t power_hw_sd_restore(void) {
     return restored ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
-    return epd_board_adapter_audio_route_set(cellular);
-}
-
-static void ResetAudioRouteToBluetooth() {
-    const esp_err_t err = power_hw_cellular_voice_route_set(false);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "operation=park_audio_route code=%d", int(err));
-    }
-}
-
 static esp_err_t CutStandbyRails(void) {
     if (!s_standby_rails_prepared) {
         Frontlight::GetInstance().ForceAllLow();
@@ -180,7 +165,6 @@ static esp_err_t RestoreStandbyRails(void) {
 }
 
 static bsp_err_t StandbyRailsParkHook(void) {
-    ResetAudioRouteToBluetooth();
     if (!s_standby_rails_prepared) {
         const esp_err_t err = epd_board_adapter_pmic_enter_sleep();
         if (err != ESP_OK) {
@@ -221,39 +205,6 @@ static void SleepAbort(const char* why, unsigned applied) {
     }
 }
 
-esp_err_t power_hw_pa_set(bool on) {
-#if !CONFIG_METALIO_READER
-    return BluetoothAudio_SetPa(on);
-#else
-    return on ? ESP_ERR_NOT_SUPPORTED : epd_board_adapter_pa_set(false);
-#endif
-}
-
-esp_err_t power_hw_bt_power_reset(void) {
-#if !CONFIG_METALIO_READER
-    std::lock_guard<std::recursive_timed_mutex> transaction(SimpleUart::getInstance().commandMutex());
-    power_hw_network_prepare_off();
-    esp_err_t err;
-    {
-        FlashCacheGuard panel_guard;
-        Vibration_Set(false);
-        BluetoothAudio_SetPa(false);
-        BluetoothAudio_OnPowerOff();
-        err = epd_board_adapter_bt_power_reset();
-        if (err == ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(POWER_RAIL_SETTLE_MS));
-        }
-    }
-    if (err == ESP_OK) {
-        BluetoothAudio_OnPowerRestored();
-        power_hw_network_restored(true);
-    }
-    return err;
-#else
-    return ESP_ERR_NOT_SUPPORTED;
-#endif
-}
-
 esp_err_t power_hw_main_rail_set(bool on) {
     const int next = on ? 1 : 0;
     if (s_main_rail_state.exchange(next) == next) {
@@ -275,7 +226,6 @@ bool power_hw_main_rail_is_known(void) {
 }
 
 static bsp_err_t PreparePowerOffHook(void) {
-    ResetAudioRouteToBluetooth();
     return StandbyRailsRestoreHook();
 }
 
@@ -299,11 +249,6 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
     if (!SdAccessIsQuiescing() || !SdAccessIsIdle() || is_cancelled()) {
         return BSP_ERR_ABORTED;
     }
-#if !CONFIG_METALIO_READER
-    if (!BlePageTurnerPrepareSleep()) {
-        return BSP_ERR_INVALID_STATE;
-    }
-#endif
     SdAccessTransition transition;
     if (!transition) {
         return BSP_ERR_TIMEOUT;

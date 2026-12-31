@@ -8,20 +8,11 @@ public:
     /** @brief 创建分组设置首页 */
     static lv_obj_t* Create();
 
-    /** @brief 从功能提示直接打开绑定页，返回原功能。 */
-    static lv_obj_t* CreateBinding();
-
     /** @brief 创建设置→网络子页入口 */
     static lv_obj_t* CreateNetwork();
 
-    /** @brief 从引导进入当前模式对应的网络设置，返回时恢复引导步骤。 */
+    /** @brief 从引导进入网络设置，返回时恢复引导步骤。 */
     static lv_obj_t* CreateGuideNetwork();
-
-    /** @brief 创建设置→翻页器子页入口 */
-    static lv_obj_t* CreatePager();
-
-    /** @brief 创建设置→蓝牙子页入口 */
-    static lv_obj_t* CreateBluetooth();
 
     /** @brief 创建设置→测试子页入口 */
     static lv_obj_t* CreateTest();
@@ -35,7 +26,7 @@ public:
     /** @brief 更新当前设置子页的导航标题。 */
     static void SetTitle(const char* title);
 
-    /** @brief 配网成功后返回原引导或绑定页，普通设置停留在 Wi-Fi 列表。 */
+    /** @brief 配网成功后返回原引导页，普通设置停留在 Wi-Fi 列表。 */
     static void OnWifiConnected();
 
     /** @brief 切换 Wi-Fi 列表与详情的导航标题和首页控件，空标题表示返回列表。 */

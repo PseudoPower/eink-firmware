@@ -14,11 +14,9 @@
 #include "ui/common/widgets/screen_text.h"
 #include "ui/common/widgets/reading_assets.h"
 #include "ui/common/runtime/modal.h"
-#include "assets/lang_cellular.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
 #include "boards/common/board/board.h"
-#include "business/network/network_settings.h"
 #include "config.h"
 #include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/widgets/screen_common_priv.h"
@@ -536,37 +534,6 @@ void ScreenShowActionToast(const char* text, const char* action, lv_event_cb_t c
     }
     lv_obj_delete_delayed(notice, action ? 10000 : 3000);
 }
-
-void ScreenShowSimToast(const char* format, int slot) {
-    const char* name = slot == BOARD_CELLULAR_INTERNAL_SIM_SLOT ? LangString_SETTINGS_NET_SIM_INT
-                                                               : LangString_SETTINGS_NET_SIM_EXT;
-    char text[80];
-    std::snprintf(text, sizeof(text), format, name);
-    ScreenShowToast(text);
-}
-
-#if !CONFIG_METALIO_READER
-bool ScreenShowCellularBusy() {
-    const auto state = NetworkCellularGetSwitchState();
-    if (NetworkSwitchBusy(state)) {
-        ScreenShowToast(state == NetworkSwitchState::kEnabling ? LangString_SETTINGS_CONV_ENABLING
-                                                              : LangString_SETTINGS_CONV_DISABLING);
-        return true;
-    }
-    const auto request = NetworkSettingsCurrent();
-    if (!request) {
-        return false;
-    }
-    if (request->operation == NetworkSettingsOperation::QuerySim) {
-        ScreenShowToast(LangString_SIM_QUERYING);
-    } else if (request->operation == NetworkSettingsOperation::SwitchSim) {
-        ScreenShowSimToast(LangString_SETTINGS_NET_SWITCH_SIM_FMT, request->target_slot);
-    } else {
-        ScreenShowToast(LangString_NETWORK_BUSY_RETRY);
-    }
-    return true;
-}
-#endif
 
 void ScreenApplyDotBackdrop(lv_obj_t* obj) {
     if (obj == nullptr) {

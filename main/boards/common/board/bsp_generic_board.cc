@@ -17,7 +17,6 @@
 #include "bsp_storage.h"
 #include "boards/common/board/board.h"
 #include "boards/common/board/wifi_board.h"
-#include "boards/common/camera/camera_capture.h"
 #include "boards/common/input/input.h"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/storage/SdCardManager.hpp"
@@ -147,20 +146,6 @@ bool InputKeyIsDown(InputKey key) {
         default:
             return false;
     }
-}
-
-/* Generic BSP boards do not carry a hardcoded Metalio UVC/DVP camera pipeline. */
-esp_err_t CameraDetect(const CameraCaptureRequest& /*request*/) {
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
-esp_err_t CameraCapturePreview(RasterImage& /*image*/, const CameraCaptureRequest& /*request*/) {
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
-esp_err_t CameraStreamPreview(const CameraCaptureRequest& /*request*/, CameraPreviewFrameHandler /*handler*/,
-                              void* /*context*/) {
-    return ESP_ERR_NOT_SUPPORTED;
 }
 
 class BspGenericBoard : public WifiBoard {

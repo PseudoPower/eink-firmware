@@ -11,7 +11,6 @@
 #include <font_awesome.h>
 #include "display.h"
 #include "assets/lang_config.h"
-#include "boards/common/audio/audio_codec.h"
 #include "boards/common/board/board.h"
 #include "ui/common/drawing/ui_theme.h"
 

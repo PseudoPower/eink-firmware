@@ -3,14 +3,10 @@
 
 #include <string>
 #include <functional>
-#include <http.h>
-#include <web_socket.h>
-#include <mqtt.h>
-#include <udp.h>
-#include <network_interface.h>
 #include <esp_err.h>
 #include "boards/common/display/backlight.h"
-class Camera;
+#include "infra/network/http/http.h"
+#include "infra/network/http/network_interface.h"
 
 // 网络事件枚举：统一给业务层回调。
 enum class NetworkEvent {
@@ -53,7 +49,6 @@ void* create_board();
 
 /** @brief 启动阶段登记存储配置装配入口，板级挂载后、创建显示前执行。 */
 void BoardConfigurePreferences(void (*load)());
-class AudioCodec;
 class Board;
 class Display;
 
@@ -117,19 +112,11 @@ public:
         return nullptr;
     }
 
-    /** @brief 获取可选音频硬件接口，不支持时返回空指针。 */
-    virtual AudioCodec* GetAudioCodec() {
-        return nullptr;
-    }
-
     /** @brief 读取芯片温度，失败返回false。 */
     virtual bool GetTemperature(float& esp32temp);
 
     /** @brief 获取显示设备入口。 */
     virtual Display* GetDisplay();
-
-    /** @brief 获取可选摄像头入口，不可用时返回空指针。 */
-    virtual Camera* GetCamera();
 
     /** @brief 获取当前联网接口。 */
     virtual NetworkInterface* GetNetwork() = 0;
@@ -202,16 +189,6 @@ public:
     /** @brief 直接切换持续振动，绕过按键反馈开关；无马达板型不执行操作 */
     virtual void SetVibration(bool on) {
         (void)on;
-    }
-
-    /**
-     * @brief 切换功放输入到蜂窝通话音频或恢复默认音频
-     * @param cellular true 选择蜂窝通话，false 恢复默认音频
-     * @return 成功返回 ESP_OK，无对应通路返回 ESP_ERR_NOT_SUPPORTED，其他失败返回对应错误码
-     */
-    virtual esp_err_t SetCellularVoiceRoute(bool cellular) {
-        (void)cellular;
-        return ESP_ERR_NOT_SUPPORTED;
     }
 
     /** @brief 按当前触摸芯片约定进入休眠，不支持时返回错误。 */

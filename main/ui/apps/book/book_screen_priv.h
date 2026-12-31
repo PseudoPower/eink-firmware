@@ -196,9 +196,6 @@ struct BookUiState {
         lv_coord_t reader_scroll[6] = {};
         lv_coord_t reader_scroll_last = 0;
         lv_obj_t* settings_sheet = nullptr;  // 悬浮设置卡片（盖正文）
-        bool audiobook_voice_picker = false;
-        bool audiobook_custom_timer_picker = false;  // 听书定时「自定义时间」子页
-        int audiobook_voice_scroll = 0;  // 音色列表滚动，与主面板 reader_scroll[audiobook] 分离
 
         // 设置卡共享的字体标题与多选操作条
         lv_obj_t* sheet_font_title = nullptr;      // 「字体」/「已选 N」

@@ -3,11 +3,10 @@
 #include <ctime>
 #include <esp_log.h>
 #include <lvgl.h>
-#include "ui/common/widgets/weather_view.h"
+#include "ui/common/widgets/date_row.h"
 #include "assets/lang_config.h"
 #include "ui/home/home_hero_priv.h"
 #include "ui/common/drawing/font/ui_fonts.h"
-#include "ui/common/drawing/rendering/home_icon_source.h"
 
 HomeHeroUiState& HomeHero_State() {
     static HomeHeroUiState s;
@@ -28,7 +27,7 @@ const lv_font_t* HomeHero_SlashTimeFont() {
     return &font;
 }
 
-const lv_font_t* HomeHero_WeatherFont() {
+const lv_font_t* HomeHero_DateFont() {
     return UiFont(UiFontRole::Large);
 }
 
@@ -44,7 +43,8 @@ static void LogHomeClock(time_t now, const tm& local, bool valid) {
              local.tm_min, local.tm_sec, valid, valid ? "system time" : "00:00 placeholder");
 }
 
-void HomeHero_FormatClassicClock(char* time_buf, size_t time_len, char* date_buf, size_t date_len) {
+void HomeHero_FormatClassicClock(char* time_buf, size_t time_len, char* date_buf, size_t date_len, char* wday_buf,
+                                 size_t wday_len) {
     time_t now = time(nullptr);
     struct tm tm_info = {};
     const bool valid = localtime_r(&now, &tm_info) != nullptr && tm_info.tm_year >= (2020 - 1900);
@@ -52,10 +52,12 @@ void HomeHero_FormatClassicClock(char* time_buf, size_t time_len, char* date_buf
     if (!valid) {
         std::snprintf(time_buf, time_len, "00:00");
         std::snprintf(date_buf, date_len, LangString_HOME_DATE_PLACEHOLDER);
+        std::snprintf(wday_buf, wday_len, "%s", "");
         return;
     }
     std::snprintf(time_buf, time_len, "%02d:%02d", tm_info.tm_hour, tm_info.tm_min);
     std::snprintf(date_buf, date_len, LangString_HOME_DATE_FMT, tm_info.tm_mon + 1, tm_info.tm_mday);
+    std::snprintf(wday_buf, wday_len, "%s", DateRow_WeekdayShortName(tm_info.tm_wday));
 }
 
 void HomeHero_FormatSlashClock(char* hour_buf, size_t hour_len, char* min_buf, size_t min_len, char* date_buf,
@@ -75,7 +77,7 @@ void HomeHero_FormatSlashClock(char* hour_buf, size_t hour_len, char* min_buf, s
     std::snprintf(min_buf, min_len, "%02d", tm_info.tm_min);
     std::snprintf(date_buf, date_len, LangString_HOME_DATE_SLASH_FMT, tm_info.tm_year + 1900, tm_info.tm_mon + 1,
                   tm_info.tm_mday);
-    std::snprintf(wday_buf, wday_len, "%s", WeatherView_WeekdayShortName(tm_info.tm_wday));
+    std::snprintf(wday_buf, wday_len, "%s", DateRow_WeekdayShortName(tm_info.tm_wday));
 }
 
 void HomeHero_RefreshClock(bool force) {
@@ -123,7 +125,8 @@ void HomeHero_RefreshClock(bool force) {
 
     char time_str[8];
     char date_str[48];
-    HomeHero_FormatClassicClock(time_str, sizeof(time_str), date_str, sizeof(date_str));
+    char wday[24];
+    HomeHero_FormatClassicClock(time_str, sizeof(time_str), date_str, sizeof(date_str), wday, sizeof(wday));
 
     if (force || std::strcmp(time_str, HomeHero_State().last_time) != 0) {
         lv_label_set_text(HomeHero_State().time_lbl, time_str);
@@ -133,101 +136,11 @@ void HomeHero_RefreshClock(bool force) {
         lv_label_set_text(HomeHero_State().date_lbl, date_str);
         std::snprintf(HomeHero_State().last_date, sizeof(HomeHero_State().last_date), "%s", date_str);
     }
-}
-
-void HomeHero_FillWeatherWidgets(const WeatherUiView& snap) {
-    if (HomeHero_State().weather_text != nullptr) {
-        lv_label_set_text(HomeHero_State().weather_text, snap.text);
+    if (HomeHero_State().weekday_lbl != nullptr &&
+        (force || std::strcmp(wday, HomeHero_State().last_weekday) != 0)) {
+        lv_label_set_text(HomeHero_State().weekday_lbl, wday);
+        std::snprintf(HomeHero_State().last_weekday, sizeof(HomeHero_State().last_weekday), "%s", wday);
     }
-    if (HomeHero_State().weather_temp != nullptr) {
-        if (snap.has_temp) {
-            char buf[16];
-            std::snprintf(buf, sizeof(buf), "%d℃", snap.temp);
-            lv_label_set_text(HomeHero_State().weather_temp, buf);
-        } else {
-            lv_label_set_text(HomeHero_State().weather_temp, "");
-        }
-    }
-    if (HomeHero_State().weather_icon != nullptr) {
-        if (snap.icon_code[0] != '\0') {
-            char path[48];
-            std::snprintf(path, sizeof(path), "A:ic_s_weather_%s.spng", snap.icon_code);
-            if (HomeIconSetFullSource(HomeHero_State().weather_icon, path)) {
-                lv_obj_remove_flag(HomeHero_State().weather_icon, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(HomeHero_State().weather_icon, LV_OBJ_FLAG_HIDDEN);
-            }
-        } else {
-            lv_obj_add_flag(HomeHero_State().weather_icon, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-}
-
-void HomeHero_ApplyWeatherUi() {
-    if (!HomeHero_alive) {
-        return;
-    }
-
-    WeatherUiView snap;
-    const bool weather_ok = WeatherView_Copy(&snap) && snap.valid;
-
-    if (HomeHero_State().kind == HeroKind::Slash) {
-        if (HomeHero_State().lunar_lbl != nullptr) {
-            char lunar[24] = {};
-            if (weather_ok && std::strcmp(LangCode, "zh-CN") == 0) {
-                WeatherView_FormatLunarOrWeekday(lunar, sizeof(lunar), snap.lunar);
-            }
-            if (std::strcmp(lunar, HomeHero_State().last_lunar) != 0) {
-                lv_label_set_text(HomeHero_State().lunar_lbl, lunar);
-                std::snprintf(HomeHero_State().last_lunar, sizeof(HomeHero_State().last_lunar), "%s", lunar);
-            }
-            if (lunar[0] == '\0') {
-                lv_obj_add_flag(HomeHero_State().lunar_lbl, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_remove_flag(HomeHero_State().lunar_lbl, LV_OBJ_FLAG_HIDDEN);
-            }
-        }
-
-        if (HomeHero_State().weather_row == nullptr) {
-            return;
-        }
-        if (!weather_ok) {
-            lv_obj_add_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-            return;
-        }
-        HomeHero_FillWeatherWidgets(snap);
-        lv_obj_remove_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-
-    if (HomeHero_State().weather_row == nullptr) {
-        return;
-    }
-    if (!weather_ok) {
-        lv_obj_add_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-        if (HomeHero_State().meta_split != nullptr) {
-            lv_obj_add_flag(HomeHero_State().meta_split, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (HomeHero_State().lunar_lbl != nullptr) {
-            lv_label_set_text(HomeHero_State().lunar_lbl, "");
-        }
-        return;
-    }
-
-    if (HomeHero_State().lunar_lbl != nullptr) {
-        char sub[24];
-        WeatherView_FormatLunarOrWeekday(sub, sizeof(sub), snap.lunar);
-        lv_label_set_text(HomeHero_State().lunar_lbl, sub);
-    }
-    HomeHero_FillWeatherWidgets(snap);
-    lv_obj_remove_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-    if (HomeHero_State().meta_split != nullptr) {
-        lv_obj_remove_flag(HomeHero_State().meta_split, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-void HomeHero_OnWeatherListener() {
-    HomeHero_ApplyWeatherUi();
 }
 
 void HomeHero_OnClockTimer(lv_timer_t* /*timer*/) {
@@ -265,18 +178,14 @@ void HomeHero_Start() {
         return;
     }
     HomeHero_RefreshClock(true);
-    HomeHero_ApplyWeatherUi();
-    WeatherView_AddListener(HomeHero_OnWeatherListener);
     if (HomeHero_State().timer != nullptr) {
         lv_timer_delete(HomeHero_State().timer);
         HomeHero_State().timer = nullptr;
     }
     HomeHero_State().timer = lv_timer_create(HomeHero_OnClockTimer, kClockTickMs, nullptr);
-    WeatherView_RequestEnsure();
 }
 
 void HomeHero_Stop() {
-    WeatherView_RemoveListener(HomeHero_OnWeatherListener);
     if (HomeHero_State().timer != nullptr) {
         lv_timer_delete(HomeHero_State().timer);
         HomeHero_State().timer = nullptr;

@@ -4,8 +4,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <lvgl.h>
-#include "business/conversation/conversation_presentation.h"
-#include "ui/apps/assistant/assistant_screen.h"
 #include "ui/common/widgets/screen_frontlight.h"
 #include "ui/apps/standby/standby_screen.h"
 #include "ui/apps/standby/standby_classic.h"
@@ -245,12 +243,8 @@ bool StandbyPresentation::IsResuming() {
     return PowerLifecycleIsStandbyResuming();
 }
 
-void StandbyPresentation::RequestWake(bool assistant) {
-#if !CONFIG_METALIO_READER
-    s_wake_request.store(assistant ? 2 : 1, std::memory_order_release);
-#else
+void StandbyPresentation::RequestWake(bool /*assistant*/) {
     s_wake_request.store(1, std::memory_order_release);
-#endif
 }
 
 bool StandbyPresentation::HasWakeRequest() {
@@ -258,16 +252,8 @@ bool StandbyPresentation::HasWakeRequest() {
 }
 
 void StandbyPresentation::FinishWake() {
-#if !CONFIG_METALIO_READER
-    const unsigned request = s_wake_request.exchange(0);
-    Dismiss();
-    if (request == 2) {
-        ConversationPresentation::RequestOpen();
-    }
-#else
     s_wake_request.exchange(0);
     Dismiss();
-#endif
 }
 
 bool StandbyPresentation::IsPaintReady() {
@@ -353,11 +339,6 @@ bool StandbyPresentation::HandleBootLongPress() {
     if (!PowerLifecycleIsStandby()) {
         return false;
     }
-#if !CONFIG_METALIO_READER
-    ESP_LOGI(TAG, "boot long -> dismiss + assistant (hold-through)");
-    RequestWake(true);
-#else
     RequestWake();
-#endif
     return true;
 }

@@ -1,43 +1,36 @@
 /**
  * @file metalio_e_ink4_plus_board.cc
- * @brief Metalio E-Ink4-Plus：DualNetworkBoard + 蓝牙芯片音频 + EPDiy
+ * @brief Metalio E-Ink4-Plus：纯 Wi-Fi 电子书固件 + EPDiy
  */
 
 #include <esp_log.h>
-#if !CONFIG_METALIO_READER
-#include "boards/common/audio/bluetooth/bt_audio_codec.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#else
-#include "boards/common/audio/bluetooth/simple_uart.hpp"
-#endif
-#include "boards/common/board/dual_network_board.h"
-#include "drivers/bus/shared_i2c_bus.h"
-#include "boards/common/camera/dvp/dvp_camera.h"
-#include "boards/common/camera/dvp/dvp_camera_adapter.h"
-#include "drivers/display/epdiy/panel/epd_board_adapter.h"
+#include "boards/common/board/wifi_board.h"
 #include "boards/common/display/frontlight.h"
+#include "boards/common/display/panel_calibration_storage.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/input/buttons/io_expander/expander_button_input.h"
-#include "drivers/touch/ft6336u/touch_input.h"
 #include "boards/common/input/touch/ft6336u/touch_firmware.h"
+#include "boards/common/io/simple_uart.hpp"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/cx25601n/charger_control.h"
+#include "boards/common/power/power_hw.h"
+#include "boards/common/rtc/pcf8563/rtc_service.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/wifi_config_storage.h"
-#include "boards/common/power/power_hw.h"
+#include "business/diagnostics/panel_vcom.h"
 #include "config.h"
+#include "drivers/bus/shared_i2c_bus.h"
+#include "drivers/display/epdiy/epd_panel.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/touch/ft6336u/touch_input.h"
 #include "infra/storage/settings.h"
 #include "infra/time/time_service.h"
-#include "ui/common/drawing/adapter/epdiy/display_setup.h"
-#include "drivers/display/epdiy/epd_panel.h"
-#include "business/diagnostics/panel_vcom.h"
-#include "boards/common/display/panel_calibration_storage.h"
-#include "ui/common/drawing/adapter/epd_refresh.h"
-#include "ui/common/drawing/rendering/panel_vcom_notice.h"
 #include "sysmgmt/power/policy/power_policy.h"
-#include "boards/common/rtc/pcf8563/rtc_service.h"
+#include "ui/common/drawing/adapter/epd_refresh.h"
+#include "ui/common/drawing/adapter/epdiy/display_setup.h"
+#include "ui/common/drawing/rendering/panel_vcom_notice.h"
 
 #define TAG "MetalioEInk4Plus"
 
@@ -69,9 +62,9 @@ static void ApplySavedFrontlight() {
     ESP_LOGI(TAG, "frontlight cct=%d brightness=%u", static_cast<int>(cct), fl.target_brightness());
 }
 
-class MetalioEInk4PlusBoard : public DualNetworkBoard {
+class MetalioEInk4PlusBoard : public WifiBoard {
 public:
-    MetalioEInk4PlusBoard() : DualNetworkBoard(NT26_TX_PIN, NT26_RX_PIN, NT26_MRDY_PIN, NT26_SRDY_PIN) {
+    MetalioEInk4PlusBoard() : WifiBoard() {
         epd_board_adapter_cfg_t epd_cfg = {
             .audio_sel_as_output =
 #if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
@@ -101,9 +94,7 @@ public:
         const power_i2c_t power_bus = {I2C_NUM_1, shared_i2c_bus_lock, shared_i2c_bus_unlock,
                                        shared_i2c_bus_device_locked};
         BatteryGauge::GetInstance().Begin(&power_bus);
-        InitializeNetwork(epd_board_adapter_ioexp_ok());
         ChargerControl_Init(&power_bus, "charger", "current_ma");
-        // 先恢复逻辑设置，首次物理输出等待音频 UART 初始化完成。
         auto& fl = Frontlight::GetInstance();
         fl.Init(FL_COOL_PIN, FL_WARM_PIN);
         fl.SetOutputDeferred(true);
@@ -114,7 +105,7 @@ public:
         if (touch_ready) {
             touch_input_init();
         }
-        display_ = DisplaySetup_Create(HasCellularHardware());
+        display_ = DisplaySetup_Create(false);
 
         if (epd_board_adapter_ioexp_ok()) {
             if (Vibration_Init({
@@ -142,28 +133,17 @@ public:
         if (display_ != nullptr) {
             DisplaySetup_SetSystemReady(display_);
         }
-#if !CONFIG_METALIO_READER
-        // 开机保留共享电源状态；先初始化 UART，再由后台配置模式。
-        BluetoothAudio_Init({UART_NUM_1, false, epd_board_adapter_pa_set, PanelCalibrationStorageOnUartData,
-                             "METALIO-E-INK4-PLUS"}, [] {
-            Frontlight::GetInstance().SetOutputDeferred(false);
-            ESP_LOGI(TAG, "frontlight startup output released after audio UART initialization");
-        });
-#elif CONFIG_METALIO_LINKUI
         epd_board_adapter_pa_set(false);
-        fl.SetOutputDeferred(false);
-#else
-        // UART1 also stores panel VCOM. Keep the calibration channel without
-        // starting the audio mode worker, even on machines with an old pairing.
-        epd_board_adapter_pa_set(false);
+#if !CONFIG_METALIO_LINKUI
+        // UART1 保留用于面板 VCOM 校准存储通道。
         auto& uart = SimpleUart::getInstance();
         if (uart.begin(BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN, 115200, UART_NUM_1)) {
             uart.registerObserver(PanelCalibrationStorageOnUartData);
         } else {
             ESP_LOGW(TAG, "Panel calibration UART unavailable");
         }
-        fl.SetOutputDeferred(false);
 #endif
+        fl.SetOutputDeferred(false);
 #if !CONFIG_METALIO_LINKUI
         PanelVcomInit({EpdSetVcomMv, EpdGetVcomMv, UiNotifyPanelVcom, EnableSavedBlackDepth});
 #endif
@@ -181,32 +161,6 @@ public:
         return display_;
     }
 
-    /** @brief 首次检测成功后返回 DVP 摄像头实例，检测结果保留至重启 */
-    Camera* GetCamera() override {
-        static Camera* camera = []() -> Camera* {
-            DvpCameraDetectInfo info;
-            const esp_err_t err = DvpCameraDetect(info, {});
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "Camera unavailable; MCP camera tool disabled: %s", esp_err_to_name(err));
-                return nullptr;
-            }
-            static DvpCamera detected_camera;
-            return &detected_camera;
-        }();
-        return camera;
-    }
-
-    /** @brief 返回板级音频实例，硬件资源在进入音频功能时按需申请 */
-    AudioCodec* GetAudioCodec() override {
-#if !CONFIG_METALIO_READER
-        static BTAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE, AUDIO_I2S_BCLK,
-                                              AUDIO_I2S_WS, AUDIO_I2S_DOUT, AUDIO_I2S_DIN);
-        return &audio_codec;
-#else
-        return nullptr;
-#endif
-    }
-
     bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
         return BatteryGauge::GetInstance().GetCachedBatteryLevel(level, charging, discharging);
     }
@@ -214,13 +168,6 @@ public:
     void SetVibration(bool on) override {
         Vibration_Set(on);
     }
-
-#if !CONFIG_METALIO_READER
-    /** @brief 切换本板的蜂窝通话与蓝牙音频通路。 */
-    esp_err_t SetCellularVoiceRoute(bool cellular) override {
-        return power_hw_cellular_voice_route_set(cellular);
-    }
-#endif
 
     esp_err_t TouchEnterSleep() override {
         return ESP_ERR_NOT_SUPPORTED;

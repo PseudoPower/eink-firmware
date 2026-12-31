@@ -26,9 +26,6 @@ public:
 
     /** @brief 返回当前联网状态与原始信号强度。 */
     NetworkStatus GetNetworkStatus() override;
-    virtual AudioCodec* GetAudioCodec() override {
-        return nullptr;
-    }
     virtual std::string GetDeviceStatusJson() override;
 };
 

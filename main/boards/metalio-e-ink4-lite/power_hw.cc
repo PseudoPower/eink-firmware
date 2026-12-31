@@ -1,10 +1,12 @@
 /**
- * @brief 397-Lite 板型的原厂蓝牙模式 4 / P10 / UART GPIO 过渡钩子；
+ * @brief 397-Lite 板型的协处理器休眠/唤醒、电量查询与 P10 / UART GPIO 过渡钩子；
  *        启动引脚准备、ADC 充电检测与 GPIO15 关机脉冲由 eink_bsp 提供。
  */
 #include <stdio.h>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstring>
 #include <mutex>
 #include <driver/gpio.h>
 #include <driver/uart.h>
@@ -13,19 +15,17 @@
 #include <esp_log.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <iot_button.h>
 #include <hal/gpio_ll.h>
 #include "bsp_input.h"
 #include "bsp_power.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#include "boards/common/audio/bluetooth/simple_uart.hpp"
-#include "boards/common/bluetooth/ble_page_turner.h"
+#include "bsp_profile.h"
 #include "boards/common/input/input.h"
-#include "drivers/touch/bsp_input_common.h"
-#include "drivers/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
+#include "boards/common/io/simple_uart.hpp"
 #include "boards/common/io/uart_gpio/uart_gpio.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/SdCardManager.hpp"
@@ -33,6 +33,8 @@
 #include "config.h"
 #include "drivers/bus/peripheral_i2c_bus.h"
 #include "drivers/power/bsp_power_common.h"
+#include "drivers/touch/bsp_input_common.h"
+#include "drivers/touch/cst816s/touch_input.h"
 #include "infra/storage/key_bindings.h"
 #include "lite_power.h"
 
@@ -53,22 +55,106 @@ static std::atomic<bool> s_mode4_ack{false};
 static std::atomic<bool> s_bt_chip_sleeping{false};
 static bool s_wake_sent = false;
 static bool s_wake_retried = false;
-static std::atomic<int> s_pa_level{-1};  // 模式切换后原电平失效
+
+static std::mutex s_battery_mutex;
+static char s_uart_line[128]{};
+static size_t s_uart_line_len = 0;
+static bool s_uart_line_overflow = false;
+static int64_t s_battery_valid_until_us = 0;
+static uint16_t s_battery_percent = 0;
+static uint16_t s_battery_mv = 0;
 
 static bool VolumeWakeEnabled() {
     return KeyBindingsNeedsWake(BindingKey::VolumeUp) || KeyBindingsNeedsWake(BindingKey::VolumeDown);
 }
 
+static void ParseBatteryReplyLocked(const char* reply, const char* end) {
+    uint16_t percent = 0;
+    uint16_t mv = 0;
+    const auto soc = std::from_chars(reply, end, percent);
+    if (soc.ec != std::errc{} || soc.ptr == end || *soc.ptr != ',' || percent > 100) {
+        return;
+    }
+    const auto voltage = std::from_chars(soc.ptr + 1, end, mv);
+    if (voltage.ec == std::errc{} && voltage.ptr == end && mv >= 2500 && mv <= 5000) {
+        s_battery_percent = percent;
+        s_battery_mv = mv;
+        s_battery_valid_until_us = esp_timer_get_time() + 2LL * 1000 * 1000;
+    }
+}
+
 void LitePowerOnUartData(const std::vector<uint8_t>& data) {
-    static constexpr char ack[] = "SET MODE 4";
+    static constexpr char kAck[] = "SET MODE 4";
     static size_t matched = 0;
+    std::lock_guard<std::mutex> lock(s_battery_mutex);
     for (uint8_t ch : data) {
-        matched = ch == ack[matched] ? matched + 1 : size_t(ch == ack[0]);
-        if (matched == sizeof(ack) - 1) {
+        matched = ch == kAck[matched] ? matched + 1 : size_t(ch == kAck[0]);
+        if (matched == sizeof(kAck) - 1) {
             s_mode4_ack.store(true);
             matched = 0;
         }
+        if (ch == '\r' || ch == '\n') {
+            s_uart_line[s_uart_line_len] = '\0';
+            if (!s_uart_line_overflow && !bsp_has_cap(BSP_CAP_BATTERY_GAUGE) && !s_bt_chip_sleeping.load()) {
+                const char* reply = s_uart_line;
+                while (*reply == ' ') {
+                    ++reply;
+                }
+                size_t reply_len = std::strlen(reply);
+                while (reply_len > 0 && reply[reply_len - 1] == ' ') {
+                    --reply_len;
+                }
+                static constexpr char kBatteryPrefix[] = "AT+GBAT=";
+                if (reply_len > sizeof(kBatteryPrefix) - 1 &&
+                    std::strncmp(reply, kBatteryPrefix, sizeof(kBatteryPrefix) - 1) == 0) {
+                    ParseBatteryReplyLocked(reply + sizeof(kBatteryPrefix) - 1, reply + reply_len);
+                }
+            }
+            s_uart_line_len = 0;
+            s_uart_line_overflow = false;
+        } else if (ch >= 32 && ch < 127) {
+            if (s_uart_line_len + 1 < sizeof(s_uart_line)) {
+                s_uart_line[s_uart_line_len++] = static_cast<char>(ch);
+            } else {
+                s_uart_line_overflow = true;
+            }
+        }
     }
+}
+
+int64_t LitePollBattery(uint16_t& percent, uint16_t& voltage_mv) {
+    if (bsp_has_cap(BSP_CAP_BATTERY_GAUGE)) {
+        percent = 0;
+        voltage_mv = 0;
+        return 0;
+    }
+    auto& uart = SimpleUart::getInstance();
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    {
+        std::unique_lock<std::recursive_timed_mutex> transaction(uart.commandMutex(), std::defer_lock);
+        if (transaction.try_lock_for(std::chrono::milliseconds(50)) && !s_bt_chip_sleeping.load() &&
+            uart.isInitialized()) {
+            result = uart.sendString("AT+GBAT=1\r\n") ? ESP_OK : ESP_FAIL;
+        }
+    }
+    int64_t valid_until = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_battery_mutex);
+        valid_until = s_battery_valid_until_us;
+        const bool valid = valid_until && esp_timer_get_time() <= valid_until;
+        percent = valid ? s_battery_percent : 0;
+        voltage_mv = valid ? s_battery_mv : 0;
+    }
+    static unsigned failures = 0;
+    if (result == ESP_FAIL || (result == ESP_OK && !voltage_mv)) {
+        if (++failures == 2 || failures % 60 == 0) {
+            ESP_LOGW(TAG, "operation=GBAT stage=%s failures=%u", result == ESP_FAIL ? "send" : "no_valid_reply",
+                     failures);
+        }
+    } else {
+        failures = 0;
+    }
+    return valid_until;
 }
 
 struct LitePeripheralPin {
@@ -107,13 +193,13 @@ static esp_err_t SetPeripheralPinsParked(bool park, LitePeripheralPin (&pins)[N]
 
 static esp_err_t SleepBtChipLocked() {
     if (VolumeWakeEnabled()) {
-        ESP_LOGI(TAG, "Bluetooth chip stays active for volume keys");
+        ESP_LOGI(TAG, "Co-processor stays active for volume keys");
         return ESP_OK;
     }
     auto& uart = SimpleUart::getInstance();
     std::unique_lock<std::recursive_timed_mutex> transaction(uart.commandMutex(), std::defer_lock);
     if (!transaction.try_lock_for(std::chrono::milliseconds(100))) {
-        ESP_LOGW(TAG, "Bluetooth chip sleep skipped: UART busy");
+        ESP_LOGW(TAG, "Co-processor sleep skipped: UART busy");
         return ESP_OK;
     }
     for (auto& [pin, saved] : s_comm_pins) {
@@ -121,7 +207,7 @@ static esp_err_t SleepBtChipLocked() {
     }
     s_mode4_ack.store(false);
     if (!uart.sendString("AT+MODE=4\r")) {
-        ESP_LOGW(TAG, "Bluetooth chip sleep command failed");
+        ESP_LOGW(TAG, "Co-processor sleep command failed");
         return ESP_OK;
     }
     for (int i = 0; i < 50 && !s_mode4_ack.load(); ++i) {
@@ -129,16 +215,15 @@ static esp_err_t SleepBtChipLocked() {
     }
     if (!s_mode4_ack.load()) {
         if (IOExpander::getInstance().setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, false) == ESP_OK) {
-            ESP_LOGW(TAG, "Bluetooth chip mode 4 unconfirmed, UART active");
+            ESP_LOGW(TAG, "Co-processor mode 4 unconfirmed, UART active");
             return ESP_OK;
         }
-        ESP_LOGW(TAG, "Bluetooth chip mode 4 reply lost, UART offline");
+        ESP_LOGW(TAG, "Co-processor mode 4 reply lost, UART offline");
     }
     UartGpioPause();
-    BluetoothAudio_OnPowerOff();
     s_bt_chip_sleeping.store(true);
-    ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(true, s_comm_pins), TAG, "park Bluetooth chip");
-    ESP_LOGI(TAG, "Bluetooth chip parked mode4_ack=%d", int(s_mode4_ack.load()));
+    ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(true, s_comm_pins), TAG, "park co-processor");
+    ESP_LOGI(TAG, "Co-processor parked mode4_ack=%d", int(s_mode4_ack.load()));
     return ESP_OK;
 }
 
@@ -147,18 +232,18 @@ esp_err_t LitePulseBtChipWake() {
     const int initial = gpio_get_level(BT_CHIP_WAKE_GPIO);
     for (int i = 0; i < 512; ++i) {
         if (gpio_get_level(BT_CHIP_WAKE_GPIO) != initial) {
-            ESP_LOGI(TAG, "Bluetooth BCLK active, skipping wake pulse");
+            ESP_LOGI(TAG, "Co-processor BCLK active, skipping wake pulse");
             return ESP_OK;
         }
     }
-    ESP_RETURN_ON_ERROR(gpio_set_level(BT_CHIP_WAKE_GPIO, 0), TAG, "preset Bluetooth chip wake");
-    ESP_RETURN_ON_ERROR(gpio_od_enable(BT_CHIP_WAKE_GPIO), TAG, "Bluetooth chip open drain");
-    ESP_RETURN_ON_ERROR(gpio_output_enable(BT_CHIP_WAKE_GPIO), TAG, "assert Bluetooth chip wake");
+    ESP_RETURN_ON_ERROR(gpio_set_level(BT_CHIP_WAKE_GPIO, 0), TAG, "preset co-processor wake");
+    ESP_RETURN_ON_ERROR(gpio_od_enable(BT_CHIP_WAKE_GPIO), TAG, "co-processor open drain");
+    ESP_RETURN_ON_ERROR(gpio_output_enable(BT_CHIP_WAKE_GPIO), TAG, "assert co-processor wake");
     vTaskDelay(pdMS_TO_TICKS(700) + 1);
     const int asserted = gpio_get_level(BT_CHIP_WAKE_GPIO);
-    ESP_RETURN_ON_ERROR(gpio_output_disable(BT_CHIP_WAKE_GPIO), TAG, "release Bluetooth chip wake");
+    ESP_RETURN_ON_ERROR(gpio_output_disable(BT_CHIP_WAKE_GPIO), TAG, "release co-processor wake");
     ESP_RETURN_ON_ERROR(gpio_od_disable(BT_CHIP_WAKE_GPIO), TAG, "restore BCLK input");
-    ESP_LOGI(TAG, "Bluetooth wake BCLK before=%d low=%d released=%d", initial, asserted,
+    ESP_LOGI(TAG, "Co-processor wake BCLK before=%d low=%d released=%d", initial, asserted,
              gpio_get_level(BT_CHIP_WAKE_GPIO));
     return ESP_OK;
 }
@@ -168,43 +253,34 @@ static esp_err_t WakeBtChip(std::unique_lock<std::mutex>& lock) {
         return ESP_OK;
     }
     if (!s_wake_sent) {
-        ESP_RETURN_ON_ERROR(LitePulseBtChipWake(), TAG, "wake Bluetooth chip");
-        ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(false, s_comm_pins), TAG, "restore Bluetooth chip");
+        ESP_RETURN_ON_ERROR(LitePulseBtChipWake(), TAG, "wake co-processor");
+        ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(false, s_comm_pins), TAG, "restore co-processor");
         ESP_RETURN_ON_ERROR(uart_set_pin(BT_AUDIO_UART_PORT, BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN,
-                                         UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE), TAG, "restore Bluetooth UART");
-        BluetoothAudio_OnPowerRestored();
+                                         UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE), TAG, "restore co-processor UART");
         s_wake_sent = true;
     }
     lock.unlock();
-    const bool ready = BluetoothAudio_WaitModeReady(7000);
+    vTaskDelay(pdMS_TO_TICKS(700));
     lock.lock();
     if (!s_bt_chip_sleeping.load()) {
         return ESP_OK;
     }
-    if (!ready) {
-        if (BluetoothAudio_GetState() == BluetoothAudioState::Initializing) {
-            ESP_LOGW(TAG, "Bluetooth mode still pending, deferring GPIO restore");
-            return ESP_ERR_TIMEOUT;
-        }
-    }
     const esp_err_t protocol = UartGpioResume();
     if (protocol != ESP_OK) {
-        if (!ready && protocol == ESP_ERR_TIMEOUT && !s_wake_retried) {
+        if (protocol == ESP_ERR_TIMEOUT && !s_wake_retried) {
             s_wake_retried = true;
-            ESP_LOGW(TAG, "Bluetooth wake timeout, retrying once RX=%d", gpio_get_level(BT_AUDIO_RX_PIN));
-            ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(true, s_comm_pins), TAG, "park Bluetooth chip for retry");
-            BluetoothAudio_OnPowerOff();
+            ESP_LOGW(TAG, "Co-processor wake timeout, retrying once RX=%d", gpio_get_level(BT_AUDIO_RX_PIN));
+            ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(true, s_comm_pins), TAG, "park co-processor for retry");
             s_wake_sent = false;
         }
         return protocol;
     }
-    s_pa_level.store(-1);
-    ESP_RETURN_ON_ERROR(power_hw_pa_set(false), TAG, "restore PA off");
+    ESP_RETURN_ON_ERROR(IOExpander::getInstance().setLevel(IOExpander::Pin::PA, false), TAG, "restore PA off");
     ESP_RETURN_ON_ERROR(IOExpander::getInstance().setLevel(IOExpander::Pin::CELL_RESET, false), TAG, "restore cellular reset");
     s_bt_chip_sleeping.store(false);
     s_wake_sent = false;
     s_wake_retried = false;
-    ESP_LOGI(TAG, "Bluetooth chip awake, GPIO restored audio=%d", int(ready));
+    ESP_LOGI(TAG, "Co-processor awake, GPIO restored");
     return ESP_OK;
 }
 
@@ -318,19 +394,6 @@ esp_err_t LiteWakeTouch() {
     return RestoreTouchLocked();
 }
 
-esp_err_t power_hw_pa_set(bool on) {
-    if (s_pa_level.load() == int(on)) {
-        return ESP_OK;
-    }
-
-    const esp_err_t err = IOExpander::getInstance().setLevel(IOExpander::Pin::PA, on);
-    if (err == ESP_OK) {
-        s_pa_level.store(int(on));
-        ESP_LOGI(TAG, "PA %s", on ? "on" : "off");
-    }
-    return err;
-}
-
 bool power_hw_main_rail_is_on(void) {
     return true;
 }
@@ -349,10 +412,7 @@ static bsp_err_t PreparePowerOffHook(void) {
     if (wake != ESP_OK) {
         return bsp_err_from_esp(wake);
     }
-    const esp_err_t pa = power_hw_pa_set(false);
-    if (pa != ESP_OK) {
-        return bsp_err_from_esp(pa);
-    }
+    (void)IOExpander::getInstance().setLevel(IOExpander::Pin::PA, false);
     return bsp_err_from_esp(RestorePanelLocked());
 }
 
@@ -419,9 +479,6 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
 #if defined(CONFIG_ESP_CONSOLE_UART_NUM) && (CONFIG_ESP_CONSOLE_UART_NUM >= 0)
     uart_wait_tx_idle_polling(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
 #endif
-    if (!BlePageTurnerPrepareSleep()) {
-        return BSP_ERR_INVALID_STATE;
-    }
     {
         auto& uart = SimpleUart::getInstance();
         std::unique_lock<std::recursive_timed_mutex> transaction(uart.commandMutex(), std::defer_lock);
@@ -454,10 +511,6 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
     ESP_LOGW(TAG, "light sleep skipped (CONFIG_PM_ENABLE off)");
     return BSP_ERR_NOT_SUPPORTED;
 #endif
-}
-
-esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
-    return cellular ? ESP_ERR_NOT_SUPPORTED : ESP_OK;
 }
 
 esp_err_t power_hw_sleep_init(void) {
@@ -503,10 +556,6 @@ esp_err_t power_hw_sd_restore(void) {
 }
 
 static bsp_err_t StandbyRailsParkHook(void) {
-    const esp_err_t err = power_hw_pa_set(false);
-    if (err != ESP_OK) {
-        return bsp_err_from_esp(err);
-    }
     if (!s_standby_rails_prepared) {
         power_hw_network_prepare_off();
         s_standby_rails_prepared = true;
@@ -598,11 +647,6 @@ void power_hw_register_topology_hooks(void) {
         .power_off = nullptr,  // 由 eink_bsp/boards/metalio_eink4_lite/board_power.cc 直接经 GPIO15 执行
     };
     bsp_power_register_board_hooks(&kHooks);
-}
-
-esp_err_t power_hw_bt_power_reset(void) {
-    ESP_LOGW(TAG, "BT hardware reset unsupported on this board");
-    return ESP_ERR_NOT_SUPPORTED;
 }
 
 uint32_t power_hw_take_key_wake_latch(void) {

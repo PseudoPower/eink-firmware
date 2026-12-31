@@ -25,12 +25,9 @@
 #include "drivers/power/bsp_power_common.h"
 #include "assets/lang_config.h"
 #include "boards/common/bus/flash_access.h"
-#include "boards/common/bluetooth/ble_page_turner.h"
 #include "boards/common/storage/sd_access.h"
 #include "boards/common/storage/sd_log_writer.h"
 #include "boards/common/storage/usb_virtual_disk.h"
-#include "business/audiobook/audiobook_prefs.h"
-#include "business/audiobook/audiobook_voices.h"
 #include "business/reader/book_reader_prefs.h"
 #include "business/reader/book_home_snapshot.h"
 #include "business/device_profile.h"
@@ -138,23 +135,10 @@ static const ConfigField kFields[] = {
     CFG_TEXT("reader", "tap_zones", "123123123", 9),
     CFG_INT("reader", "shelf_view", 0, 0, 1),
     CFG_INT("reader", "shelf_pct", 0, 0, 1),
-    CFG_BOOL("audiobook", "enabled", false),
-    CFG_INT("audiobook", "spd", kAudiobookSpeedDefault, kAudiobookSpeedMin, kAudiobookSpeedMax),
-    CFG_TEXT("audiobook", "per", kAudiobookDefaultPer, 64),
-    CFG_TEXT("audiobook", "name", kAudiobookDefaultVoiceName, 128),
-    CFG_INT("audiobook", "timer", 0, 0, kAudiobookTimerMaxMinutes),
-    CFG_BOOL("audiobook", "timer_custom", false),
-    CFG_INT("audiobook", "custom_timer", 30, 1, kAudiobookTimerMaxMinutes),
     CFG_INT("power", "cpu_mode", BOARD_CPU_MODE_DEFAULT, 0, 2),
     CFG_INT("power", "net_grace_s", BOARD_NET_GRACE_SECONDS, 0, INT32_MAX),
     CFG_INT("power", "standby_off_s", BOARD_STANDBY_OFF_SECONDS, 1, INT32_MAX),
     CFG_INT("wifi", "user_enabled", 1, 0, 1),
-    CFG_INT("network", "type", 1, 0, 1),
-    CFG_INT("network", "cell_enabled", 1, 0, 1),
-    CFG_INT("network", "sim_slot", 0, 0, 1),
-    CFG_INT("network", "hardware", -1, -1, 1),
-    CFG_INT("pager", "enabled", 0, 0, 1),
-    {"pager", "devices", ConfigKind::Bytes, ConfigScope::Shared, 0, 0, 1 + kBlePageTurnerMaxDevices * 10},
     CFG_TEXT("wallpaper", "shutdown", "", SD_FILE_NAME_MAX_BYTES),
     CFG_TEXT("wallpaper", "standby", "", SD_FILE_NAME_MAX_BYTES),
     CFG_TEXT("wallpaper", "reading", "", SD_FILE_NAME_MAX_BYTES),
@@ -340,14 +324,12 @@ static bool ValidValue(const ConfigField& field, const cJSON* value) {
         if (!cJSON_IsArray(value) || cJSON_GetArraySize(value) > field.maximum) {
             return false;
         }
-        std::vector<uint8_t> bytes;
         for (const cJSON* item = value->child; item; item = item->next) {
             if (!cJSON_IsNumber(item) || item->valuedouble != item->valueint || item->valueint < 0 || item->valueint > 255) {
                 return false;
             }
-            bytes.push_back(item->valueint);
         }
-        return BlePageTurnerProfilesValid(bytes.data(), bytes.size());
+        return true;
     }
     if (field.kind == ConfigKind::String) {
         if (!cJSON_IsString(value) || (field.maximum > 0 && std::strlen(value->valuestring) > static_cast<size_t>(field.maximum))) {
@@ -722,9 +704,7 @@ static bool ClearPrivateNvs() {
     ConfigNvsBatch batch(true);
     for (const char* ns : {
         "bq27220", // 固定 BQ27220 型号没有触发重新配置的型号字段。
-        #if CONFIG_METALIO_READER
         "weread",
-        #endif
         "nimble_bond", "weather", "telephony", "workbuddy",
         "websocket", "mqtt", "yx_websocket", "yx_mqtt", "factory_test"}) {
         if (!erase_bq27220 && std::strcmp(ns, "bq27220") == 0) {
@@ -1167,15 +1147,12 @@ static bool SyncFile(bool reading) {
 }
 
 static bool ClearPrivateFiles() {
-    // 不递归删除 telephony，保留用户上传的铃声。
     for (const char* path : {
-#if CONFIG_METALIO_READER
             SD_PATH_WEREAD,
 #if !CONFIG_METALIO_LINKUI
             SD_PATH_WEREAD_LEGACY,
 #endif
-#endif
-            SD_PATH_SMS, SD_PATH_CHAT_LOG, SD_PATH_A2UI_CACHE}) {
+        }) {
         struct stat info{};
         if (stat(path, &info) != 0) {
             if (errno == ENOENT) {
@@ -1196,9 +1173,6 @@ static bool ClearPrivateFiles() {
     }
     // 先移除各写入器的暂存和备份文件，避免启动时恢复旧配置。
     for (const char* path : {
-             SD_PATH_PHONE_CONTACTS ".tmp", SD_PATH_PHONE_CONTACTS ".backup", SD_PATH_PHONE_CONTACTS,
-             SD_PATH_CALL_LOG ".tmp", SD_PATH_CALL_LOG ".backup", SD_PATH_CALL_LOG,
-             SD_PATH_BT_AUDIO_DEVICES ".tmp", SD_PATH_BT_AUDIO_DEVICES ".backup", SD_PATH_BT_AUDIO_DEVICES,
              SD_PATH_KEY_BINDINGS ".tmp", SD_PATH_KEY_BINDINGS ".backup", SD_PATH_KEY_BINDINGS,
              SD_PATH_WIFI_CONFIG ".tmp", SD_PATH_WIFI_CONFIG ".bak", SD_PATH_WIFI_CONFIG}) {
         if (unlink(path) != 0 && errno != ENOENT) {

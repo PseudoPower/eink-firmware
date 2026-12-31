@@ -5,7 +5,6 @@
 #include <esp_timer.h>
 #include "wifi_station.h"
 #include "boards/common/board/board.h"
-#include "boards/common/board/dual_network_board.h"
 #include "business/network/network_settings.h"
 #include "infra/network/time/ntp_server.h"
 #include "infra/time/time_service.h"
@@ -33,9 +32,8 @@ static TimeSyncResult RunSync(bool force, uint64_t revision, bool connect) {
         if (!connect) {
             return TimeSyncResult::NetworkTimeout;
         }
-        const bool cellular = NetworkSettingsCurrentType() == NetworkType::CELLULAR;
-        if (cellular ? !NetworkCellularIsEnabled() : !WifiStation::GetInstance().IsUserEnabled()) {
-            return cellular ? TimeSyncResult::CellularOff : TimeSyncResult::WifiOff;
+        if (!WifiStation::GetInstance().IsUserEnabled()) {
+            return TimeSyncResult::WifiOff;
         }
         if (!board.EnsureNetworkReady()) {
             ESP_LOGW(TAG, "operation=sync stage=connect result=timeout");

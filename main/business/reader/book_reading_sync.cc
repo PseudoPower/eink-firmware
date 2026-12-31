@@ -10,7 +10,6 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <network_interface.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include "boards/common/board/board.h"
@@ -19,9 +18,10 @@
 #include "book_library.h"
 #include "book_reading_sync.h"
 #include "book_session.h"
-#include "infra/network/endpoints/cloudzao_endpoints.h"
+#include "infra/network/endpoints/api_endpoints.h"
 #include "infra/network/http/api_http.h"
 #include "infra/network/http/download_gate.h"
+#include "infra/network/http/network_interface.h"
 #include "infra/storage/sd_data_layout.h"
 #include "sysmgmt/power/policy/power_policy.h"
 
@@ -232,7 +232,7 @@ BookReadingSyncResult RunBookReadingSync(DownloadGate& gate) try {
         return BookReadingSyncResult::Cancelled;
     }
     int status = -1;
-    if (http->Open("POST", cloudzao_reading_sync_url) && !gate.IsCancelled()) {
+    if (http->Open("POST", kApiReadingSyncUrl) && !gate.IsCancelled()) {
         status = http->GetStatusCode();
     }
     if (gate.IsCancelled()) {

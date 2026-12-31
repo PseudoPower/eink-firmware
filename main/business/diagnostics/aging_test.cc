@@ -17,11 +17,6 @@
 #include <freertos/task.h>
 #include <sdkconfig.h>
 #include "aging_test.h"
-#if !CONFIG_METALIO_READER
-#include "assets/factory_test_assets.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#include "sysmgmt/audio/audio_runtime.h"
-#endif
 #include "assets/lang_config.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/storage/sd_access.h"
@@ -48,24 +43,15 @@ static uint32_t s_cycles = 0;
 static int s_preview_side = 0;
 static esp_timer_handle_t s_timer = nullptr;
 static bool s_timer_running = false;
-#if !CONFIG_METALIO_READER
-static bool s_audio_ready = false;
-#endif
 static bool s_cycle_pending = false;
 static bool s_save_pending = false;
 static bool s_save_failed = false;
 static bool s_reboot_requested = false;
 static int64_t s_cycle_at = 0;
-#if !CONFIG_METALIO_READER
-static int64_t s_audio_init_at = 0;
-#endif
 static int64_t s_vibe_at = 0;
 static int64_t s_save_at = 0;
 static int64_t s_restart_at = 0;
 static uint32_t s_vibe_pulse = 0;
-#if !CONFIG_METALIO_READER
-static std::optional<PowerNeedHold> s_test_hold;
-#endif
 static std::optional<PowerNeedHold> s_inhibit_hold;
 static std::atomic<uint32_t> s_sd_pending{0};
 static std::atomic<unsigned> s_reading{0};
@@ -267,44 +253,11 @@ static void ReadSdCycle(uint32_t generation, int side) try {
     FinishTestCycle(generation);
 }
 
-#if !CONFIG_METALIO_READER
-static void InitializeAudio(uint32_t generation) {
-    bool ready = false;
-    try {
-        if (BluetoothAudio_WaitModeReady(kBluetoothAudioInitWaitMs, [generation] { return Running(generation); })) {
-            ready = AudioRuntime::GetInstance().Acquire(AudioClient::AgingTest, [generation] { return Running(generation); });
-        }
-    } catch (const std::bad_alloc&) {
-        ESP_LOGE(TAG, "operation=audio_init result=no_memory");
-    }
-    std::lock_guard<std::mutex> lock(s_mutex);
-    if (s_generation.load() == generation && s_phase == AgingTestPhase::Running) {
-        s_audio_ready = ready;
-        s_cycle_pending = false;
-        s_audio_init_at = esp_timer_get_time() + 5000000;
-        s_cycle_at = esp_timer_get_time();
-    }
-}
-#endif
-
 static void RunTestCycle(uint32_t generation, int side) {
     if (!Running(generation)) {
         return;
     }
     try {
-#if !CONFIG_METALIO_READER
-        auto& audio = AudioRuntime::GetInstance().Service();
-        if (!audio.IsStarted()) {
-            std::lock_guard<std::mutex> lock(s_mutex);
-            if (s_generation.load() == generation) {
-                s_audio_ready = false;
-                s_cycle_pending = false;
-                s_audio_init_at = esp_timer_get_time() + 5000000;
-            }
-            return;
-        }
-        audio.PlaySound(FactoryTestAssets_OGG_FACTORY_TEST_AUDIO);
-#endif
         {
             std::lock_guard<std::mutex> lock(s_mutex);
             if (s_generation.load() != generation || s_phase != AgingTestPhase::Running) {
@@ -351,21 +304,11 @@ static void StopRuntimeLocked(bool retain_inhibit) {
     s_generation.fetch_add(1);
     Vibration_CancelPulse(s_vibe_pulse);
     s_vibe_pulse = 0;
-#if !CONFIG_METALIO_READER
-    s_audio_ready = false;
-#endif
     s_cycle_pending = false;
     s_preview.reset();
-#if !CONFIG_METALIO_READER
-    s_test_hold.reset();
-#endif
     if (!retain_inhibit) {
         s_inhibit_hold.reset();
     }
-    // 音频释放入口保留队列拥塞时的清理责任，不在调用线程等待codec。
-#if !CONFIG_METALIO_READER
-    AudioRuntime::GetInstance().RequestRelease(AudioClient::AgingTest);
-#endif
 }
 
 void AgingTestPoll() {
@@ -401,24 +344,10 @@ void AgingTestPoll() {
             s_vibe_pulse = Vibration_PulseFor(500);
             s_vibe_at = now + kVibeCycleUs;
         }
-#if !CONFIG_METALIO_READER
-        if (!s_cycle_pending && !s_audio_ready && now >= s_audio_init_at) {
-            s_cycle_pending = true;
-            s_audio_init_at = now + 5000000;
-            if (!TaskExecutor::Schedule([generation] { InitializeAudio(generation); }, TaskDomain::Audio)) {
-                s_cycle_pending = false;
-            }
-        } else if (!s_cycle_pending && s_audio_ready && now >= s_cycle_at) {
-#else
         if (!s_cycle_pending && now >= s_cycle_at) {
-#endif
             s_cycle_pending = true;
             const int side = s_preview_side;
-#if !CONFIG_METALIO_READER
-            if (!TaskExecutor::Schedule([generation, side] { RunTestCycle(generation, side); }, TaskDomain::Audio)) {
-#else
             if (!TaskExecutor::Schedule([generation, side] { RunTestCycle(generation, side); }, TaskDomain::Image)) {
-#endif
                 s_cycle_pending = false;
                 s_cycle_at = now + 5000000;
             }
@@ -482,17 +411,9 @@ bool AgingTestStart(int preview_side) {
         s_cycles = 0;
         s_preview_side = preview_side;
         s_preview.reset();
-#if !CONFIG_METALIO_READER
-        s_save_at = s_cycle_at = s_audio_init_at = s_vibe_at = 0;
-        s_cycle_pending = s_audio_ready = s_reboot_requested = false;
-#else
         s_save_at = s_cycle_at = s_vibe_at = 0;
         s_cycle_pending = s_reboot_requested = false;
-#endif
         s_restart_at = esp_timer_get_time() + kRestartIntervalUs;
-#if !CONFIG_METALIO_READER
-        s_test_hold.emplace(PowerNeed::AudioTesting);
-#endif
         s_inhibit_hold.emplace(PowerNeed::StandbyInhibit);
     }
     AgingTestPoll();

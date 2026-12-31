@@ -9,7 +9,7 @@
 #else
 #include "boards/common/storage/linkui_storage.h"
 #endif
-#include "business/conversation/activation_polling.h"
+#include "infra/network/background_polling.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/sd_access.h"
 #include "business/reader/list_thumbnail_cache.h"
@@ -24,8 +24,8 @@ extern "C" void app_main(void) {
     esp_log_level_set("pm", ESP_LOG_WARN);
     SdAccessConfigureCacheRelease(ClearListThumbnailCache);
     PowerLifecycleInit();
-    HttpDownloadConfigureActivity([] { ActivationPolling::GetInstance().Pause(); },
-                                  [] { ActivationPolling::GetInstance().Resume(); });
+    HttpDownloadConfigureActivity([] { BackgroundPolling::GetInstance().Pause(); },
+                                  [] { BackgroundPolling::GetInstance().Resume(); });
     power_hw_boot_prepare();
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());

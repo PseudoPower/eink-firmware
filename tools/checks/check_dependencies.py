@@ -297,8 +297,7 @@ def check(root, databases=()):
     for path in files:
         source = path.relative_to(main)
         text = strip_c_comments(path.read_text(encoding="utf-8-sig"))
-        # ELF networking reports actual allocation failures instead of applying firmware debug headroom.
-        if source.as_posix() not in {"infra/tasks/task_create.cc", "business/app_store/app_network.cc"}:
+        if source.as_posix() != "infra/tasks/task_create.cc":
             for match in re.finditer(r'\bxTaskCreate(?:PinnedToCoreWithCaps|PinnedToCore|WithCaps)?\s*\(', text):
                 line = text.count("\n", 0, match.start()) + 1
                 errors.append(f"main/{source.as_posix()}:{line}: dynamic tasks must use FirmwareCreateTask")

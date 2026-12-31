@@ -2,7 +2,6 @@
 #include "ui/home/home_hero_priv.h"
 #include "assets/lang_config.h"
 #include "ui/common/drawing/font/ui_fonts.h"
-#include "ui/common/drawing/rendering/home_icon_source.h"
 #include "ui/common/drawing/ui_theme.h"
 
 void HomeHero_OnSlashGapDraw(lv_event_t* e) {
@@ -68,14 +67,9 @@ void HomeHero_BuildClassicUi(lv_obj_t* parent, lv_coord_t y_offset) {
     lv_obj_set_style_text_align(HomeHero_State().time_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_clear_flag(HomeHero_State().time_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-    const auto widgets = WeatherView_CreateDateRow(box, HomeHero_WeatherFont(), LangString_HOME_DATE_PLACEHOLDER);
+    const auto widgets = DateRow_Create(box, HomeHero_DateFont(), LangString_HOME_DATE_PLACEHOLDER);
     HomeHero_State().date_lbl = widgets.date_lbl;
-    HomeHero_State().lunar_lbl = widgets.lunar_lbl;
-    HomeHero_State().meta_split = widgets.meta_split;
-    HomeHero_State().weather_row = widgets.weather_row;
-    HomeHero_State().weather_icon = widgets.weather_icon;
-    HomeHero_State().weather_text = widgets.weather_text;
-    HomeHero_State().weather_temp = widgets.weather_temp;
+    HomeHero_State().weekday_lbl = widgets.weekday_lbl;
 }
 
 void HomeHero_BuildSlashUi(lv_obj_t* parent, lv_coord_t y_offset) {
@@ -133,60 +127,7 @@ void HomeHero_BuildSlashUi(lv_obj_t* parent, lv_coord_t y_offset) {
     lv_obj_clear_flag(date_col, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(date_col, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
-    // 公历/星期常规；农历 30@4 半粗
     const lv_font_t* date_font = UiFont(UiFontRole::Large);
-    const lv_font_t* lunar_font = UiFont(UiFontRole::LargeEmphasis);
-    if (lunar_font == nullptr) {
-        lunar_font = date_font;
-    }
-
-    // 天气在日期横线上方
-    HomeHero_State().weather_row = lv_obj_create(date_col);
-    lv_obj_remove_style_all(HomeHero_State().weather_row);
-    lv_obj_set_size(HomeHero_State().weather_row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_opa(HomeHero_State().weather_row, LV_OPA_TRANSP, 0);
-    lv_obj_set_flex_flow(HomeHero_State().weather_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(HomeHero_State().weather_row, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(HomeHero_State().weather_row, kSlashWeatherGap, 0);
-    lv_obj_clear_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-    lv_obj_add_flag(HomeHero_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-
-    HomeHero_State().weather_icon = lv_image_create(HomeHero_State().weather_row);
-    lv_obj_set_size(HomeHero_State().weather_icon, kSlashWeatherIcon, kSlashWeatherIcon);
-    // 资源 70×70：按控件等比完整装入，避免默认居中裁切导致缺边
-    lv_image_set_inner_align(HomeHero_State().weather_icon, LV_IMAGE_ALIGN_CONTAIN);
-    lv_obj_clear_flag(HomeHero_State().weather_icon, LV_OBJ_FLAG_CLICKABLE);
-
-    lv_obj_t* weather_meta = lv_obj_create(HomeHero_State().weather_row);
-    lv_obj_remove_style_all(weather_meta);
-    lv_obj_set_size(weather_meta, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_opa(weather_meta, LV_OPA_TRANSP, 0);
-    lv_obj_set_flex_flow(weather_meta, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(weather_meta, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
-    lv_obj_set_style_pad_row(weather_meta, 2, 0);
-    lv_obj_clear_flag(weather_meta, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(weather_meta, LV_OBJ_FLAG_CLICKABLE);
-
-    HomeHero_State().weather_text = lv_label_create(weather_meta);
-    lv_label_set_text(HomeHero_State().weather_text, "");
-    // 天气描述半粗；温度保持常规
-    const lv_font_t* weather_text_font = UiFont(UiFontRole::LargeEmphasis);
-    if (weather_text_font == nullptr) {
-        weather_text_font = date_font;
-    }
-    lv_obj_set_style_text_font(HomeHero_State().weather_text, weather_text_font, 0);
-    lv_obj_set_style_text_color(HomeHero_State().weather_text, UiColorForeground(), 0);
-    lv_obj_set_style_text_align(HomeHero_State().weather_text, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_clear_flag(HomeHero_State().weather_text, LV_OBJ_FLAG_CLICKABLE);
-
-    HomeHero_State().weather_temp = lv_label_create(weather_meta);
-    lv_label_set_text(HomeHero_State().weather_temp, "");
-    lv_obj_set_style_text_font(HomeHero_State().weather_temp, date_font, 0);
-    lv_obj_set_style_text_color(HomeHero_State().weather_temp, UiColorForeground(), 0);
-    lv_obj_set_style_text_align(HomeHero_State().weather_temp, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_clear_flag(HomeHero_State().weather_temp, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t* rule = lv_obj_create(date_col);
     lv_obj_remove_style_all(rule);
@@ -201,14 +142,6 @@ void HomeHero_BuildSlashUi(lv_obj_t* parent, lv_coord_t y_offset) {
     lv_obj_set_style_text_color(HomeHero_State().date_lbl, UiColorForeground(), 0);
     lv_obj_set_style_text_align(HomeHero_State().date_lbl, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_clear_flag(HomeHero_State().date_lbl, LV_OBJ_FLAG_CLICKABLE);
-
-    HomeHero_State().lunar_lbl = lv_label_create(date_col);
-    lv_label_set_text(HomeHero_State().lunar_lbl, "");
-    lv_obj_add_flag(HomeHero_State().lunar_lbl, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_font(HomeHero_State().lunar_lbl, lunar_font, 0);
-    lv_obj_set_style_text_color(HomeHero_State().lunar_lbl, UiColorForeground(), 0);
-    lv_obj_set_style_text_align(HomeHero_State().lunar_lbl, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_clear_flag(HomeHero_State().lunar_lbl, LV_OBJ_FLAG_CLICKABLE);
 
     HomeHero_State().weekday_lbl = lv_label_create(date_col);
     lv_label_set_text(HomeHero_State().weekday_lbl, "");

@@ -6,29 +6,27 @@
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "assets/lang_config.h"
 #include "ui/apps/standby/standby_classic_priv.h"
-#include "ui/apps/standby/standby_classic_todos.h"
 #include "ui/apps/standby/standby_classic_ui.h"
-#include "ui/common/widgets/weather_view.h"
+#include "ui/common/widgets/date_row.h"
 #include "ui/common/runtime/haptic_feedback.h"
-#include "ui/common/drawing/rendering/home_icon_source.h"
+#include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/drawing/ui_layout.h"
 #include "ui/common/drawing/ui_theme.h"
 
 bool StandbyClassic_alive = false;
 bool StandbyClassic_as_overlay = false;
-std::vector<TodoItem> StandbyClassic_todos;
 
 StandbyClassicUiState& StandbyClassic_State() {
     static StandbyClassicUiState s;
     return s;
 }
 
-const lv_font_t* StandbyClassic_WeatherFont() {
+const lv_font_t* StandbyClassic_DateFont() {
     return UiFont(UiFontRole::Large);
 }
 
-const lv_font_t* StandbyClassic_TodoFont() {
-    return UiFont();
+static void StandbyClassic_OnHomeBtnClicked(lv_event_t* /*e*/) {
+    ScreenRequestHome();
 }
 
 void StandbyClassic_RefreshDateOnce() {
@@ -39,62 +37,16 @@ void StandbyClassic_RefreshDateOnce() {
     struct tm tm_info = {};
     if (localtime_r(&now, &tm_info) == nullptr || tm_info.tm_year < (2020 - 1900)) {
         lv_label_set_text(StandbyClassic_State().date_lbl, LangString_STANDBY_DATE_PLACEHOLDER);
+        if (StandbyClassic_State().weekday_lbl != nullptr) {
+            lv_label_set_text(StandbyClassic_State().weekday_lbl, "");
+        }
         return;
     }
     char date_str[48];
     std::snprintf(date_str, sizeof(date_str), LangString_STANDBY_DATE_FMT, tm_info.tm_mon + 1, tm_info.tm_mday);
     lv_label_set_text(StandbyClassic_State().date_lbl, date_str);
-}
-
-void StandbyClassic_ApplyWeatherUi() {
-    if (!StandbyClassic_alive || StandbyClassic_State().weather_row == nullptr) {
-        return;
-    }
-    const WeatherSnap snap = WeatherCacheSnapshot();
-    if (!snap.valid) {
-        lv_obj_add_flag(StandbyClassic_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-        if (StandbyClassic_State().meta_split != nullptr) {
-            lv_obj_add_flag(StandbyClassic_State().meta_split, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (StandbyClassic_State().lunar_lbl != nullptr) {
-            lv_label_set_text(StandbyClassic_State().lunar_lbl, "");
-        }
-        return;
-    }
-
-    if (StandbyClassic_State().lunar_lbl != nullptr) {
-        char sub[24];
-        WeatherView_FormatLunarOrWeekday(sub, sizeof(sub), snap.lunar);
-        lv_label_set_text(StandbyClassic_State().lunar_lbl, sub);
-    }
-    if (StandbyClassic_State().weather_text != nullptr) {
-        lv_label_set_text(StandbyClassic_State().weather_text, WeatherView_LocalizedPhenomText(snap));
-    }
-    if (StandbyClassic_State().weather_temp != nullptr) {
-        if (snap.has_temp) {
-            char buf[16];
-            std::snprintf(buf, sizeof(buf), "%d℃", snap.temp);
-            lv_label_set_text(StandbyClassic_State().weather_temp, buf);
-        } else {
-            lv_label_set_text(StandbyClassic_State().weather_temp, "");
-        }
-    }
-    if (StandbyClassic_State().weather_icon != nullptr) {
-        if (snap.icon_code[0] != '\0') {
-            char path[48];
-            std::snprintf(path, sizeof(path), "A:ic_s_weather_%s.spng", snap.icon_code);
-            if (HomeIconSetFullSource(StandbyClassic_State().weather_icon, path)) {
-                lv_obj_remove_flag(StandbyClassic_State().weather_icon, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(StandbyClassic_State().weather_icon, LV_OBJ_FLAG_HIDDEN);
-            }
-        } else {
-            lv_obj_add_flag(StandbyClassic_State().weather_icon, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    lv_obj_remove_flag(StandbyClassic_State().weather_row, LV_OBJ_FLAG_HIDDEN);
-    if (StandbyClassic_State().meta_split != nullptr) {
-        lv_obj_remove_flag(StandbyClassic_State().meta_split, LV_OBJ_FLAG_HIDDEN);
+    if (StandbyClassic_State().weekday_lbl != nullptr) {
+        lv_label_set_text(StandbyClassic_State().weekday_lbl, DateRow_WeekdayShortName(tm_info.tm_wday));
     }
 }
 
@@ -104,8 +56,6 @@ void StandbyClassic_BuildUi(lv_obj_t* root) {
     lv_obj_set_style_pad_all(root, 0, 0);
     lv_obj_set_style_border_width(root, 0, 0);
     lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
-
-    StandbyClassic_todos.clear();
 
     const lv_coord_t content_w = LV_HOR_RES - 2 * kSidePad;
     const lv_coord_t content_h = LV_VER_RES - kTopPad;
@@ -131,30 +81,10 @@ void StandbyClassic_BuildUi(lv_obj_t* root) {
     lv_obj_clear_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(spacer, LV_OBJ_FLAG_SCROLLABLE);
 
-    const auto widgets = WeatherView_CreateDateRow(center, StandbyClassic_WeatherFont(), LangString_STANDBY_DATE_PLACEHOLDER);
-    lv_obj_set_width(widgets.row, lv_pct(100));
-    lv_obj_set_flex_align(widgets.row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    const auto widgets = DateRow_Create(center, StandbyClassic_DateFont(), LangString_STANDBY_DATE_PLACEHOLDER);
     lv_obj_set_style_margin_bottom(widgets.row, kSectionGap, 0);
     StandbyClassic_State().date_lbl = widgets.date_lbl;
-    StandbyClassic_State().lunar_lbl = widgets.lunar_lbl;
-    StandbyClassic_State().meta_split = widgets.meta_split;
-    StandbyClassic_State().weather_row = widgets.weather_row;
-    StandbyClassic_State().weather_icon = widgets.weather_icon;
-    StandbyClassic_State().weather_text = widgets.weather_text;
-    StandbyClassic_State().weather_temp = widgets.weather_temp;
-
-    StandbyClassic_State().todo_host = lv_obj_create(center);
-    lv_obj_remove_style_all(StandbyClassic_State().todo_host);
-    lv_obj_set_width(StandbyClassic_State().todo_host, lv_pct(100));
-    lv_obj_set_height(StandbyClassic_State().todo_host, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_opa(StandbyClassic_State().todo_host, LV_OPA_TRANSP, 0);
-    lv_obj_set_flex_flow(StandbyClassic_State().todo_host, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(StandbyClassic_State().todo_host, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(StandbyClassic_State().todo_host, kTodoGap, 0);
-    lv_obj_set_style_margin_bottom(StandbyClassic_State().todo_host, kSectionGap, 0);
-    lv_obj_clear_flag(StandbyClassic_State().todo_host, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(StandbyClassic_State().todo_host, LV_OBJ_FLAG_CLICKABLE);
+    StandbyClassic_State().weekday_lbl = widgets.weekday_lbl;
 
     StandbyClassic_State().home_btn = lv_obj_create(center);
     lv_obj_remove_style_all(StandbyClassic_State().home_btn);
@@ -209,11 +139,7 @@ void StandbyClassic_BuildUi(lv_obj_t* root) {
 }
 
 void StandbyClassic_StartOverlayRuntime() {
-    WeatherView_AddListener(StandbyClassic_ApplyWeatherUi);
     StandbyClassic_RefreshDateOnce();
-    StandbyClassic_ApplyWeatherUi();
-    StandbyClassic_ApplyTodosFromCache();
-    WeatherView_RequestEnsure();
 }
 
 void StandbyClassic_Build(lv_obj_t* root, bool as_overlay) {
@@ -233,14 +159,11 @@ void StandbyClassic_StartRuntime() {
     StandbyClassic_StartOverlayRuntime();
 }
 
-void StandbyClassic_StopRuntime() {
-    WeatherView_RemoveListener(StandbyClassic_ApplyWeatherUi);
-}
+void StandbyClassic_StopRuntime() {}
 
 void StandbyClassic_Teardown() {
     StandbyClassic_StopRuntime();
     StandbyClassic_alive = false;
     StandbyClassic_as_overlay = false;
-    StandbyClassic_todos.clear();
     StandbyClassic_State() = StandbyClassicUiState{};
 }

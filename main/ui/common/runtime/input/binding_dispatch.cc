@@ -1,14 +1,9 @@
 #include <algorithm>
 #include <cstring>
-#include <string>
 #include <esp_log.h>
 #include "assets/lang_config.h"
-#include "boards/common/audio/audio_codec.h"
 #include "boards/common/board/board.h"
 #include "boards/common/display/frontlight.h"
-#include "business/conversation/conversation_controller.h"
-#include "business/conversation/conversation_presentation.h"
-#include "business/telephony/phone_call.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/power/standby_presentation.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
@@ -21,27 +16,10 @@
 #include "ui/common/runtime/modal.h"
 #include "ui/common/runtime/screen_common_nav.h"
 
-#if !CONFIG_METALIO_READER
-struct BindingPendingCallAction {
-    BindingMask mask = 0; // 仅保留最新一次功能意图，不重放按下和松开事件
-    BindingKey key = BindingKey::Count; // 原始绑定来源
-    bool long_press = false; // 原始功能触发方式
-    uint32_t call_id = 0; // 防止上次来电的意图作用于下一次来电
-    lv_obj_t* origin = nullptr; // 仅比较页面身份，不解引用
-};
-
-static BindingPendingCallAction s_pending_call;
-#endif
 static uint32_t s_held = 0;
-#if !CONFIG_METALIO_READER
-static uint32_t s_ptt = 0;
-#endif
 static uint32_t s_long = 0;
 static uint32_t s_cancelled = 0;
 static uint32_t s_down_dispatched = 0;  // 已在 PressDown 立即响应的纯翻页实体键，松手 Click 不重复执行
-#if !CONFIG_METALIO_READER
-static int s_unmuted_volume = 50;
-#endif
 static BindingKey s_repeat_key = BindingKey::Count;
 
 static bool Has(BindingMask mask, BindingAction action) {
@@ -55,34 +33,9 @@ static UiModalInput ModalInputFor(BindingMask mask) {
     return mask == BindingBit(BindingAction::Home) ? UiModalInput::Home : UiModalInput::Other;
 }
 
-#if !CONFIG_METALIO_READER
-static bool IsAiPage() {
-    return ConversationPresentation::IsActive() || std::strcmp(VkKey_ActiveScreen(), "WorkBuddyScreen") == 0;
-}
-
-static void BeginBootGesture(BindingKey key) {
-    const uint32_t bit = uint32_t{1} << static_cast<unsigned>(key);
-    if ((s_ptt & bit) != 0) {
-        return;
-    }
-    if (s_ptt == 0) {
-        BootKey_OnPressDown();
-    }
-    s_ptt |= bit;
-}
-#endif
-
 static void Release(BindingKey key) {
     const uint32_t bit = uint32_t{1} << static_cast<unsigned>(key);
     s_held &= ~bit;
-#if !CONFIG_METALIO_READER
-    if (s_ptt & bit) {
-        s_ptt &= ~bit;
-        if (s_ptt == 0) {
-            BootKey_OnPressUp();
-        }
-    }
-#endif
     if (s_repeat_key == key) {
         VkPageRepeatStop();
         s_repeat_key = BindingKey::Count;
@@ -95,43 +48,12 @@ static void Execute(BindingKey key, BindingMask mask, bool long_press) {
             return;
         }
     }
-#if !CONFIG_METALIO_READER
-    if (Has(mask, BindingAction::Record) && IsAiPage()) {
-        if ((s_held & (uint32_t{1} << static_cast<unsigned>(key))) == 0) {
-            return;
-        }
-        BeginBootGesture(key);
-        BootKey_OnLongPress();
-        return;
-    }
-    if (Has(mask, BindingAction::OpenAi) && !IsAiPage()) {
-        const char *screen = VkKey_ActiveScreen();
-        if (ScreenIsHome() || std::strncmp(screen, "book", 4) == 0) {
-            const uint32_t bit = uint32_t{1} << static_cast<unsigned>(key);
-            if (Has(mask, BindingAction::Record) && (s_held & bit)) {
-                BeginBootGesture(key);
-                BootKey_OnLongPress();
-            } else if (auto open = VkKey_GetBootLongPress(screen)) {
-                open();
-            }
-            return;
-        }
-    }
-#endif
     if (Has(mask, BindingAction::ReaderSettings) && (std::strcmp(VkKey_ActiveScreen(), "book_read") == 0)) {
         if (auto click = VkKey_GetBootClick(VkKey_ActiveScreen())) {
             click();
         }
         return;
     }
-#if !CONFIG_METALIO_READER
-    if (Has(mask, BindingAction::Interrupt) && IsAiPage()) {
-        if (ConversationPresentation::IsActive()) {
-            ConversationController::GetInstance().AbortSpeakingToIdle();
-        }
-        return;
-    }
-#endif
     if (Has(mask, BindingAction::Back) && Has(mask, BindingAction::Previous)) {
         if (long_press && VkKey_OnLongPress("vk_prev")) {
             s_repeat_key = key;
@@ -183,47 +105,6 @@ static void Execute(BindingKey key, BindingMask mask, bool long_press) {
         light.SavePreferences();
         return;
     }
-#if !CONFIG_METALIO_READER
-    auto *codec = Board::GetInstance().GetAudioCodec();
-    const BindingMask volume_actions = BindingBit(BindingAction::VolumeUp) | BindingBit(BindingAction::VolumeDown) |
-                                       BindingBit(BindingAction::VolumeMax) | BindingBit(BindingAction::VolumeMin) |
-                                       BindingBit(BindingAction::Mute);
-    if ((mask & volume_actions) == 0) {
-        return;
-    }
-    if (!codec) {
-        ESP_LOGE("BindingDispatch", "operation=volume result=codec_unavailable");
-        return;
-    }
-    int volume = codec->output_volume();
-    if (Has(mask, BindingAction::VolumeMax)) {
-        volume = 100;
-    }
-    if (Has(mask, BindingAction::VolumeMin)) {
-        volume = 0;
-    }
-    if (Has(mask, BindingAction::VolumeUp)) {
-        volume = std::min(100, volume + 10);
-    }
-    if (Has(mask, BindingAction::VolumeDown)) {
-        volume = std::max(0, volume - 10);
-    }
-    if (Has(mask, BindingAction::Mute)) {
-        if (volume > 0) {
-            s_unmuted_volume = volume;
-            volume = 0;
-        } else {
-            volume = s_unmuted_volume;
-        }
-    }
-    codec->SetOutputVolume(volume);
-    if (Has(mask, BindingAction::Mute)) {
-        return;
-    }
-    if (auto *display = Board::GetInstance().GetDisplay()) {
-        display->ShowNotification(std::string(LangString_VOLUME) + std::to_string(volume));
-    }
-#endif
 }
 
 void BindingDispatch(BindingKey key, InputAction action) {
@@ -293,45 +174,9 @@ void BindingDispatch(BindingKey key, InputAction action) {
         }
     }
     BindingMask mask = KeyBindingsGet(key, long_press);
-#if !CONFIG_METALIO_READER
-    const bool reader_volume_key = VkKey_VolumeKeysTurnPages() &&
-        ((key == BindingKey::VolumeUp &&
-          mask == BindingBit(long_press ? BindingAction::VolumeMax : BindingAction::VolumeUp)) ||
-         (key == BindingKey::VolumeDown &&
-          mask == BindingBit(long_press ? BindingAction::VolumeMin : BindingAction::VolumeDown)));
-    if (reader_volume_key) {
-        mask = BindingBit(key == BindingKey::VolumeUp ? BindingAction::Previous : BindingAction::Next);
-    }
-    const auto call = PhoneCallGetSnapshot();
-    if (call.incoming && call.phase != PhoneCallPhase::Idle &&
-        call.phase != PhoneCallPhase::Active && call.phase != PhoneCallPhase::Answering) {
-        if (call.phase == PhoneCallPhase::Incoming && Has(mask, BindingAction::RejectCall)) {
-            if (KeyBindingsRejectKeepsAwake()) {
-                s_pending_call = {};
-            } else {
-                s_pending_call = {BindingBit(BindingAction::Standby), key, false, call.call_id, lv_screen_active()};
-            }
-            PhoneCallReject();
-            return;
-        }
-        const BindingMask navigation = BindingBit(BindingAction::Back) | BindingBit(BindingAction::Home) |
-            BindingBit(BindingAction::Standby) | BindingBit(BindingAction::Shutdown);
-        const bool opens_ai = Has(mask, BindingAction::OpenAi) &&
-            (ScreenIsHome() || std::strncmp(VkKey_ActiveScreen(), "book", 4) == 0);
-        const bool opens_reader_settings = Has(mask, BindingAction::ReaderSettings) &&
-            std::strcmp(VkKey_ActiveScreen(), "book_read") == 0;
-        const bool starts_recording = Has(mask, BindingAction::Record) && IsAiPage();
-        if ((mask & navigation) || opens_ai || opens_reader_settings || starts_recording) {
-            s_pending_call = {mask, key, long_press, call.call_id, lv_screen_active()};
-            PhoneCallReject();
-            return;
-        }
-    }
-#else
     const bool reader_volume_key = VkKey_VolumeKeysTurnPages() &&
         ((key == BindingKey::VolumeUp && mask == BindingBit(BindingAction::Previous)) ||
          (key == BindingKey::VolumeDown && mask == BindingBit(BindingAction::Next)));
-#endif
     int direction = 0;
     if (Has(mask, BindingAction::Previous)) {
         direction = -1;
@@ -353,48 +198,13 @@ void BindingDispatch(BindingKey key, InputAction action) {
     }
 }
 
-void BindingDispatchPoll() {
-#if !CONFIG_METALIO_READER
-    if (s_pending_call.mask == 0) {
-        return;
-    }
-    const auto call = PhoneCallGetSnapshot();
-    if (call.call_id != s_pending_call.call_id || UiInputNavigationBlocked() ||
-        call.phase == PhoneCallPhase::Active || call.phase == PhoneCallPhase::Answering) {
-        s_pending_call = {};
-        return;
-    }
-    if (call.phase != PhoneCallPhase::Idle) {
-        return;
-    }
-    auto pending = s_pending_call;
-    s_pending_call = {};
-    // 电话页已自动返回时，不再重复执行一次返回。
-    if (pending.origin != lv_screen_active() && Has(pending.mask, BindingAction::Back)) {
-        pending.mask &= ~(BindingBit(BindingAction::Back) | BindingBit(BindingAction::Previous));
-    }
-    if (pending.mask == 0 || UiModal::HandleInput(ModalInputFor(pending.mask))) {
-        return;
-    }
-    PowerCpuWorkHold cpu_work;
-    Execute(pending.key, pending.mask, pending.long_press);
-#endif
-}
+void BindingDispatchPoll() {}
 
 void BindingDispatchCancelAll() {
-#if !CONFIG_METALIO_READER
-    s_pending_call = {};
-#endif
     s_held = 0;
     s_long = 0;
     s_cancelled = UINT32_MAX;
     s_down_dispatched = 0;
     s_repeat_key = BindingKey::Count;
-#if !CONFIG_METALIO_READER
-    if (s_ptt) {
-        BootKey_OnPressUp();
-    }
-    s_ptt = 0;
-#endif
     VkPageRepeatStop();
 }

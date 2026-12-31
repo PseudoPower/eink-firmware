@@ -6,7 +6,6 @@
 #include <esp_ota_ops.h>
 #include <esp_random.h>
 #include "board.h"
-#include "boards/common/audio/audio_codec.h"
 #include "assets/lang_config.h"
 #include "infra/storage/settings.h"
 #include "infra/platform/system_info.h"
@@ -76,10 +75,6 @@ Display* Board::GetDisplay() {
     return &display;
 }
 
-Camera* Board::GetCamera() {
-    return nullptr;
-}
-
 bool Board::GetBatteryLevel(int& level, bool& charging, bool& discharging) {
     return false;
 }
@@ -95,13 +90,6 @@ std::string Board::EncodeDeviceStatusJson(const char* network_type, const char* 
     if (!root) {
         return failed();
     }
-#if !CONFIG_METALIO_READER
-    auto* speaker = cJSON_AddObjectToObject(root.get(), "audio_speaker");
-    auto* codec = board.GetAudioCodec();
-    if (!speaker || (codec && !cJSON_AddNumberToObject(speaker, "volume", codec->output_volume()))) {
-        return failed();
-    }
-#endif
     auto* screen = cJSON_AddObjectToObject(root.get(), "screen");
     auto* backlight = board.GetBacklight();
     if (!screen || (backlight && !cJSON_AddNumberToObject(screen, "brightness", backlight->brightness()))) {

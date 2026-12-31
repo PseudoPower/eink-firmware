@@ -1,12 +1,11 @@
 #include <atomic>
 #include "assets/factory_test_icons.h"
-#include "ui/common/drawing/rendering/home_icon_source.h"
-#include "ui/apps/settings/settings_test/settings_test_common.h"
-#include "boards/common/board/board.h"
-#include "ui/common/drawing/font/ui_fonts.h"
-#include "ui/common/runtime/haptic_feedback.h"
 #include "ui/apps/settings/settings_common.h"
+#include "ui/apps/settings/settings_test/settings_test_common.h"
+#include "ui/common/drawing/font/ui_fonts.h"
+#include "ui/common/drawing/rendering/home_icon_source.h"
 #include "ui/common/drawing/ui_theme.h"
+#include "ui/common/runtime/haptic_feedback.h"
 
 static SettingsTestUi s_ui;
 static std::atomic<uint32_t> s_generation{0};
@@ -105,15 +104,4 @@ SettingsTestRow SettingsTest_CreateRow(lv_obj_t* parent, const char* title, lv_e
     lv_obj_add_flag(out.icon, LV_OBJ_FLAG_HIDDEN);
 
     return out;
-}
-
-DualNetworkBoard* SettingsTest_GetDualBoard() {
-    return dynamic_cast<DualNetworkBoard*>(&Board::GetInstance());
-}
-
-bool SettingsTest_IsCellNetwork() {
-    if (auto* dual = SettingsTest_GetDualBoard()) {
-        return dual->GetNetworkType() == NetworkType::CELLULAR;
-    }
-    return DualNetworkBoard::LoadNetworkTypeFromSettings(1) == NetworkType::CELLULAR;
 }

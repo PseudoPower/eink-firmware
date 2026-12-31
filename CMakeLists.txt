@@ -20,19 +20,17 @@ if(NOT IDF_TARGET AND NOT DEFINED ENV{IDF_TARGET} AND NOT EXISTS "${_board_sdkco
         set(SDKCONFIG_DEFAULTS "${_bsp_boards_dir}/metalio_eink4_plus/sdkconfig.defaults")
     endif()
 endif()
-# Component discovery precedes Kconfig. Only the reader build requires the submodule.
-if(METALIO_WEREAD)
-    foreach(_ext_comp IN ITEMS
-        "${CMAKE_CURRENT_LIST_DIR}/external/inkbook"
-        "${CMAKE_CURRENT_LIST_DIR}/external/ibreader"
-        "${CMAKE_CURRENT_LIST_DIR}/external/libweread/libweread"
-        "${CMAKE_CURRENT_LIST_DIR}/external/weread-app")
-        if(NOT EXISTS "${_ext_comp}/CMakeLists.txt")
-            message(FATAL_ERROR "Missing submodule ${_ext_comp}; initialize with git submodule update --init --recursive")
-        endif()
-        list(APPEND EXTRA_COMPONENT_DIRS "${_ext_comp}")
-    endforeach()
-endif()
+# Component discovery precedes Kconfig. All builds are pure Wi-Fi E-Ink reader firmware.
+foreach(_ext_comp IN ITEMS
+    "${CMAKE_CURRENT_LIST_DIR}/external/inkbook"
+    "${CMAKE_CURRENT_LIST_DIR}/external/ibreader"
+    "${CMAKE_CURRENT_LIST_DIR}/external/libweread/libweread"
+    "${CMAKE_CURRENT_LIST_DIR}/external/weread-app")
+    if(NOT EXISTS "${_ext_comp}/CMakeLists.txt")
+        message(FATAL_ERROR "Missing submodule ${_ext_comp}; initialize with git submodule update --init --recursive")
+    endif()
+    list(APPEND EXTRA_COMPONENT_DIRS "${_ext_comp}")
+endforeach()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
 set(_profile_defaults)
@@ -104,15 +102,11 @@ execute_process(COMMAND "${PYTHON}" "${_board_sync}" record
 
 # 各板共用 main、FreeType、LVGL 与 PNG 的跨文件优化，其他库保持原编译策略。
 idf_component_get_property(_main_lib main COMPONENT_LIB)
-if(METALIO_WEREAD AND CONFIG_METALIO_READER)
-    foreach(_wr_ext_comp IN ITEMS inkbook ibreader libweread weread-app)
-        idf_component_get_property(_wr_ext_lib ${_wr_ext_comp} COMPONENT_LIB)
-        target_compile_options(${_wr_ext_lib} PRIVATE -Wno-error=maybe-uninitialized)
-    endforeach()
-    target_link_libraries(${_main_lib} PRIVATE idf::inkbook idf::ibreader idf::libweread idf::weread-app)
-elseif(METALIO_WEREAD OR CONFIG_METALIO_READER)
-    message(FATAL_ERROR "Use tools/firmware/build_board.py with a matching stock or -reader profile")
-endif()
+foreach(_wr_ext_comp IN ITEMS inkbook ibreader libweread weread-app)
+    idf_component_get_property(_wr_ext_lib ${_wr_ext_comp} COMPONENT_LIB)
+    target_compile_options(${_wr_ext_lib} PRIVATE -Wno-error=maybe-uninitialized)
+endforeach()
+target_link_libraries(${_main_lib} PRIVATE idf::inkbook idf::ibreader idf::libweread idf::weread-app)
 set_property(TARGET ${_main_lib} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 set_property(TARGET freetype PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 idf_component_get_property(_lvgl_lto_lib lvgl__lvgl COMPONENT_LIB)
@@ -188,12 +182,6 @@ else()
 endif()
 
 if(CONFIG_DISPLAY_BACKEND_SSD1677)
-    if(TARGET idf::espressif__usb_host_uvc)
-        set(_uvc_fix "${PROJECT_SOURCE_DIR}/patches/usb_host_uvc")
-        idf_component_get_property(_uvc_dir espressif__usb_host_uvc COMPONENT_DIR)
-        configure_file("${_uvc_fix}/uvc_descriptor_parsing.c" "${_uvc_dir}/uvc_descriptor_parsing.c" COPYONLY)
-        configure_file("${_uvc_fix}/uvc_idf_version_priv.h" "${_uvc_dir}/private_include/uvc_idf_version_priv.h" COPYONLY)
-    endif()
     get_filename_component(_asset_name "${XINGZHI_BOARD_ASSET_DIR}" NAME)
     add_custom_target(attach_ota_resources ALL
         COMMAND ${PYTHON} "${PROJECT_SOURCE_DIR}/tools/assets/attach_upgrade_resources.py"

@@ -11,7 +11,7 @@
 #include "infra/tasks/task_create.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
-#include "business/conversation/activation_polling.h"
+#include "infra/network/background_polling.h"
 #include "business/network/wifi_setup.h"
 #include "sysmgmt/power/policy/power_policy.h"
 
@@ -44,9 +44,9 @@ static void SetSessionHolds(TransferSessionMode mode) {
     if (activation != s_activation_paused) {
         s_activation_paused = activation;
         if (activation) {
-            ActivationPolling::GetInstance().Pause();
+            BackgroundPolling::GetInstance().Pause();
         } else {
-            ActivationPolling::GetInstance().Resume();
+            BackgroundPolling::GetInstance().Resume();
         }
     }
 }

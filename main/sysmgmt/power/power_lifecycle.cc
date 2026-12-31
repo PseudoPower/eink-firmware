@@ -6,31 +6,23 @@
 #include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <wifi_station.h>
-#include "business/app_store/app_network.h"
-#include "business/app_store/app_files.h"
-#include "infra/tasks/task_create.h"
-#include "ui/common/drawing/adapter/epd_refresh.h"
-#include "business/network/network_settings.h"
-#include "business/network/wifi_setup.h"
-#include "business/app_store/app_camera_preview.h"
-#include "sysmgmt/system_state.h"
-#include "sysmgmt/audio/audio_runtime.h"
-#include "power_lifecycle.h"
-#include "sysmgmt/power/standby_presentation.h"
-#include "infra/network/wifi_radio.h"
-#include "boards/common/bluetooth/ble_page_turner.h"
 #include "boards/common/board/board.h"
-#include "boards/common/board/dual_network_board.h"
-#include "boards/common/board/nt26_board.h"
 #include "boards/common/input/input.h"
-#include "bsp_power.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/power_hw.h"
-#include "drivers/power/bsp_power_common.h"
 #include "boards/common/storage/sd_access.h"
 #include "boards/common/storage/sd_log_writer.h"
+#include "bsp_power.h"
+#include "business/network/wifi_setup.h"
 #include "config.h"
+#include "drivers/power/bsp_power_common.h"
+#include "infra/network/wifi_radio.h"
+#include "infra/tasks/task_create.h"
+#include "power_lifecycle.h"
 #include "sysmgmt/power/policy/power_policy.h"
+#include "sysmgmt/power/standby_presentation.h"
+#include "sysmgmt/system_state.h"
+#include "ui/common/drawing/adapter/epd_refresh.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/display.h"
 #include "ui/common/drawing/font/ttf_convert.h"
@@ -46,36 +38,8 @@ static std::atomic<bool> s_resuming{false};
 static std::atomic<uint32_t> s_resume_sequence{0};
 static std::atomic<uint32_t> s_resume_errors{0};
 
-#if !CONFIG_METALIO_READER
-static Nt26Board* CellularBoard() {
-    auto* dual = dynamic_cast<DualNetworkBoard*>(&Board::GetInstance());
-    return dual && dual->GetNetworkType() == NetworkType::CELLULAR ? dynamic_cast<Nt26Board*>(&dual->GetCurrentBoard())
-                                                                   : nullptr;
-}
-
-static void PrepareNetworkPowerOff() {
-    if (auto* cell = CellularBoard()) {
-        cell->PreparePowerOff();
-    }
-}
-
-static void NetworkPowerRestored(bool recover) {
-    if (auto* cell = CellularBoard()) {
-        cell->OnPowerRestored();
-        if (recover) {
-            PowerLifecycleResumeCellular();
-        }
-    }
-}
-#endif
-
 static bool SleepCancelled() {
-#if !CONFIG_METALIO_READER
-    return SystemState::GetInstance().IsStartupBusy() || AudioRuntime::GetInstance().HasWork() ||
-           StandbyPresentation::HasWakeRequest();
-#else
     return SystemState::GetInstance().IsStartupBusy() || StandbyPresentation::HasWakeRequest();
-#endif
 }
 
 static void NotifyNetworkChanged() {
@@ -89,15 +53,13 @@ static void PowerOffTask(void*) {
     TtfConvertCancel();
     const int64_t prepare_deadline = esp_timer_get_time() + 30000000;
     const auto pending = [] {
-        return TtfConvertBusy() || AppCameraPreviewBusy() || AppNetworkBusy() || AppFilesBusy() ||
-               BatteryGauge::GetInstance().IsInitializing();
+        return TtfConvertBusy() || BatteryGauge::GetInstance().IsInitializing();
     };
     while (pending() && esp_timer_get_time() < prepare_deadline) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     esp_err_t result = pending() ? ESP_ERR_TIMEOUT : power_hw_prepare_power_off();
     if (result == ESP_OK) {
-        power_hw_pa_set(false);
         const auto sd = power_hw_sd_restore();
         if (sd != ESP_OK) {
             ESP_LOGW(TAG, "operation=power_off stage=sd_restore code=%d; default wallpaper", static_cast<int>(sd));
@@ -177,41 +139,16 @@ static void BatteryShutdownTask(void* arg) {
 }
 
 void PowerLifecycleInit() {
-#if !CONFIG_METALIO_READER
-    const PowerHardwareCallbacks callbacks{PrepareNetworkPowerOff, NetworkPowerRestored, PowerLifecycleResumeCellular,
-                                           SleepCancelled};
-#else
     const PowerHardwareCallbacks callbacks{nullptr, nullptr, nullptr, SleepCancelled};
-#endif
     power_hw_configure(&callbacks);
     bsp_power_register_battery_shutdown_cb(PowerLifecycleBeginBatteryShutdown);
 }
-
-#if !CONFIG_METALIO_READER
-void PowerLifecycleResumeCellular() {
-    if (auto* cell = CellularBoard()) {
-        // 手动切卡由切卡流程统一重连，避免先启动旧卡注册占用模组。
-        const auto request = NetworkSettingsCurrent();
-        if (request && request->operation == NetworkSettingsOperation::SwitchSim) {
-            return;
-        }
-        cell->RecoverAfterPowerOnAsync();
-    }
-}
-#endif
 
 esp_err_t PowerLifecyclePauseNetwork() {
     if (!WifiSetupIsClosed()) {
         WifiSetupCloseCurrent(false);
         return ESP_ERR_INVALID_STATE;
     }
-#if !CONFIG_METALIO_READER
-    if (auto* cell = CellularBoard()) {
-        const auto result = cell->PauseNetwork();
-        NotifyNetworkChanged();
-        return result;
-    }
-#endif
     const auto result = WifiRadio::GetInstance().PauseForSleep(PowerLifecycleIsStandby());
     NotifyNetworkChanged();
     return result;
@@ -221,12 +158,6 @@ esp_err_t PowerLifecycleResumeNetwork() {
     if (!WifiSetupIsClosed()) {
         return ESP_ERR_INVALID_STATE;
     }
-#if !CONFIG_METALIO_READER
-    if (CellularBoard()) {
-        PowerLifecycleResumeCellular();
-        return ESP_OK;
-    }
-#endif
     const auto result = WifiRadio::GetInstance().ResumeFromSleep();
     NotifyNetworkChanged();
     return result;
@@ -272,9 +203,6 @@ void PowerLifecyclePrepareStandbyOverlay() {
 
 void PowerLifecyclePauseStandbyActivities() {
     UiPauseWallpaperDecode(true);
-#if !CONFIG_METALIO_READER
-    BlePageTurnerSetStandby(true);
-#endif
     UiPauseStandbyApplications();
     // Stop the log producer before closing admission. Existing file handles and
     // the explicitly permitted standby decoder finish before SD is removed.
@@ -292,9 +220,6 @@ void PowerLifecycleResumeStandbyStorage() {
 void PowerLifecycleResumeStandbyActivities() {
     UiResumeStandbyCalibration();
     PowerPolicy::GetInstance().OnStandbyOverlayDismissed();
-#if !CONFIG_METALIO_READER
-    BlePageTurnerSetStandby(false);
-#endif
     UiResumeStandbyApplications();
 
     BatteryGauge::GetInstance().ResumeFromStandby();
@@ -344,26 +269,13 @@ const char* PowerLifecyclePendingStandbyWork() {
     if (BatteryGauge::GetInstance().IsInitializing()) {
         return "battery_gauge";
     }
-    if (AppFilesBusy()) {
-        return "app_files";
-    }
-    if (AppNetworkBusy()) {
-        return "app_network";
-    }
-    if (AppCameraPreviewBusy()) {
-        return "camera_drain";
-    }
     if (!SdAccessIsIdle()) {
         return "sd_drain";
     }
     if (SystemState::GetInstance().IsStartupBusy()) {
         return "boot_work";
     }
-#if !CONFIG_METALIO_READER
-    if (AudioRuntime::GetInstance().HasWork() || PowerPolicy::GetInstance().HasForegroundNetworkWork() ||
-#else
     if (PowerPolicy::GetInstance().HasForegroundNetworkWork() ||
-#endif
         PowerPolicy::GetInstance().HasPendingHardwareWork()) {
         return "business_drain";
     }

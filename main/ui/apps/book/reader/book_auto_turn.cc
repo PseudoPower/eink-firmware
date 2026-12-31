@@ -7,18 +7,9 @@
 #include "ui/apps/book/book_nav.h"
 #include "ui/apps/book/book_screen_priv.h"
 #include "business/reader/book_reader_prefs.h"
-#include "business/audiobook/audiobook_prefs.h"
 #include "ui/common/widgets/screen_frontlight.h"
 #include "ui/apps/standby/standby_screen.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
-
-static bool ListeningToBook() {
-#if CONFIG_METALIO_READER
-    return false;
-#else
-    return AudiobookPrefsEnabled();
-#endif
-}
 
 static std::atomic<bool> s_auto_turn_enabled{false};
 static std::atomic<bool> s_auto_turn_pending{false};
@@ -45,7 +36,7 @@ void PollReaderAutoTurn() {
         return;
     }
     // 菜单、触摸和前台翻页完成后重新计时，后台编排不推迟当前可读页。
-    if (ListeningToBook() || !AutoTurnReadingVisible() || TouchUiFingerIsDown() || TouchUiHasPendingEdges() ||
+    if (!AutoTurnReadingVisible() || TouchUiFingerIsDown() || TouchUiHasPendingEdges() ||
         s_auto_turn_pending.load() || ReaderPageWorkPending() ||
         s_reader_paint.seq.load() != s_reader_paint.done.load() || !st.reader.session->HasNextPage()) {
         s_auto_turn_ready = false;
@@ -113,7 +104,7 @@ static void ExecuteReaderAutoTurn(void*) {
     if (!s_auto_turn_pending.exchange(false)) {
         return;
     }
-    if (!s_auto_turn_enabled.load() || ListeningToBook() || !AutoTurnReadingVisible() ||
+    if (!s_auto_turn_enabled.load() || !AutoTurnReadingVisible() ||
         ReaderPageWorkPending() || TouchUiFingerIsDown() || TouchUiHasPendingEdges()) {
         ResetReaderAutoTurnDeadline();
         return;

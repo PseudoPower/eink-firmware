@@ -6,7 +6,6 @@
 #include "system_control.h"
 #include "system_state.h"
 #include "sysmgmt/power/policy/power_policy.h"
-#include "sysmgmt/audio/audio_runtime.h"
 #include "sysmgmt/tasks/task_executor.h"
 
 static constexpr const char* TAG = "SystemControl";
@@ -43,9 +42,6 @@ void SystemControlPoll() {
                     }
                 } retry;
                 s_prepare_restart();
-#if !CONFIG_METALIO_READER
-                AudioRuntime::GetInstance().StopIfRunning(true);
-#endif
                 ESP_LOGI(TAG, "reboot prepared");
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 esp_restart();

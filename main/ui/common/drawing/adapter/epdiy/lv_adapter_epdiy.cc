@@ -27,8 +27,6 @@
 #include <font_awesome.h>
 #include "ui/common/runtime/haptic_feedback.h"
 #include "infra/tasks/task_create.h"
-#include "business/conversation/conversation_presentation.h"
-#include "business/conversation/activation_polling.h"
 #include "sysmgmt/system_state.h"
 #include "boards/common/input/input.h"
 #include "ui/common/runtime/input/input_dispatch.h"
@@ -38,7 +36,6 @@
 #include "lv_adapter_epdiy.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
-#include "boards/common/audio/audio_codec.h"
 #include "boards/common/board/board.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/input/buttons/io_expander/expander_button_input.h"
@@ -65,7 +62,6 @@
 #include "infra/image/image_geometry.h"
 #include "infra/image/image_decode.h"
 #include "business/wallpaper/wallpaper_active.h"
-#include "ui/common/runtime/input/pager_key_handler.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/drawing/ui_theme.h"
 #include "ui/common/runtime/screen_common_nav.h"
@@ -839,9 +835,6 @@ void LvAdapterEpdiy::Tick() {
         const int64_t round_start = esp_timer_get_time();
         if (!powering_off_) {
             VkKey_DrainTouch();
-#if !CONFIG_METALIO_READER
-            PagerKey_Drain();
-#endif
             UiInputPoll();
             if (touch_input_has_pending_edges()) {
                 for (auto* input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {
@@ -950,15 +943,6 @@ bool LvAdapterEpdiy::TryGetResource(const char* name, const uint8_t** mem, size_
 }
 
 void LvAdapterEpdiy::SetStatus(const char* status) {
-    // 百问页：屏蔽聆听/说话文案（PTT 波形占顶栏）；Idle 须放行时钟（ApplyIdleStatusBar）
-#if !CONFIG_METALIO_READER
-    if (ConversationPresentation::IsActive()) {
-        const DeviceState state = SystemState::GetInstance().Device();
-        if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
-            return;
-        }
-    }
-#endif
     DisplayLockGuard lock(this);
     if (!lock) {
         return;
@@ -1010,31 +994,11 @@ bool LvAdapterEpdiy::ShowLowBatteryShutdownNotice(bool low_voltage) {
                          3000);
 }
 
-void LvAdapterEpdiy::SetChatMessage(const char* role, const char* content) {
-#if !CONFIG_METALIO_READER
-    if (!ConversationPresentation::IsActive()) {
-        return;
-    }
-    ConversationPresentation::AddMessage(role, content);
-#endif
-}
+void LvAdapterEpdiy::SetChatMessage(const char* /*role*/, const char* /*content*/) {}
 
-void LvAdapterEpdiy::SetEmotion(const char* emotion) {
-#if !CONFIG_METALIO_READER
-    if (!ConversationPresentation::IsActive()) {
-        return;
-    }
-    DisplayLockGuard lock(this);
-    if (!lock) {
-        return;
-    }
-    ConversationPresentation::SetEmotion(emotion);
-#endif
-}
+void LvAdapterEpdiy::SetEmotion(const char* /*emotion*/) {}
 
 void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
-    // Background boot/network callbacks must not lazily initialize I2S while
-    // standby owns and may power down the peripherals.
     if (StandbyPresentation::IsActive()) {
         return;
     }
@@ -1043,20 +1007,9 @@ void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
     char time_str[16] = {};
     bool set_time = false;
     const char* wifi_busy = UiNetworkBusyText(board.GetNetworkStatus());
-#if !CONFIG_METALIO_READER
-    const bool assistant_page = ConversationPresentation::IsActive();
-#else
-    constexpr bool assistant_page = false;
-#endif
     const auto device_state = SystemState::GetInstance().Device();
-    // 百问联网/启动中：顶栏保留「连接中…」等，勿用时钟盖住
-    const bool assistant_net_hint =
-        assistant_page && (device_state == kDeviceStateConnecting || device_state == kDeviceStateStarting ||
-                           device_state == kDeviceStateWifiConfiguring || device_state == kDeviceStateActivating);
     const bool want_clock =
-        wifi_busy == nullptr && AllowsIdleStatusClock() && !assistant_net_hint &&
-        (assistant_page || (!ActivationPolling::GetInstance().HasCode() &&
-                            !SystemState::GetInstance().IsVoiceActive() && device_state == kDeviceStateIdle));
+        wifi_busy == nullptr && AllowsIdleStatusClock() && device_state == kDeviceStateIdle;
     if (want_clock &&
         (update_all || last_status_update_time_ + std::chrono::seconds(10) < std::chrono::system_clock::now())) {
         time_t now = time(nullptr);
@@ -1064,8 +1017,7 @@ void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
         if (localtime_r(&now, &tm_info) != nullptr && tm_info.tm_year >= (2025 - 1900)) {
             strftime(time_str, sizeof(time_str), "%H:%M", &tm_info);
             set_time = true;
-        } else if (update_all || assistant_page) {
-            // 无可信 RTC 时仍清掉「连接中…」，显示占位
+        } else if (update_all) {
             std::snprintf(time_str, sizeof(time_str), "%s", "--:--");
             set_time = true;
         }
@@ -1157,16 +1109,6 @@ void LvAdapterEpdiy::UpdateStatusBar(bool update_all) {
             lv_label_set_text(battery_pct_label_, "");
         }
     }
-#if !CONFIG_METALIO_READER
-    if (mute_label_ != nullptr) {
-        auto* codec = board.GetAudioCodec();
-        const bool muted = (codec != nullptr && codec->output_volume() == 0);
-        if (muted != muted_) {
-            muted_ = muted;
-            lv_label_set_text(mute_label_, muted_ ? FONT_AWESOME_VOLUME_XMARK : "");
-        }
-    }
-#endif
 }
 
 void LvAdapterEpdiy::BindStatusBar(lv_obj_t* status_label, lv_obj_t* notification_label, lv_obj_t* network_label,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a board in an isolated build/configuration directory."""
+"""Build a pure Wi-Fi E-Ink reader firmware in an isolated build/configuration directory."""
 
 import argparse
 import os
@@ -12,7 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 BSP_BOARDS_DIR = ROOT / "components/eink_bsp/boards"
 ALIASES = {
     "470": "metalio_eink4_plus",
+    "470-reader": "metalio_eink4_plus",
+    "470-reader-single": "metalio_eink4_plus",
+    "470-reader-linkui": "metalio_eink4_plus",
     "397": "metalio_eink4",
+    "397-reader": "metalio_eink4",
     "397-lite": "metalio_eink4_lite",
     "metalio-e-ink4-plus": "metalio_eink4_plus",
     "metalio-e-ink-4": "metalio_eink4",
@@ -63,10 +67,8 @@ def main():
     international = args.board.endswith("-global")
     linkui = args.board == "470-reader-linkui"
     single = args.board == "470-reader-single"
-    reader_397 = args.board == "397-reader"
-    reader = linkui or single or args.board == "470-reader" or reader_397
-    name = "397" if reader_397 else ("470" if reader else (args.board[:-7] if international else args.board))
-    bsp_board = ALIASES.get(name, name)
+    base_name = args.board[:-7] if international else args.board
+    bsp_board = ALIASES.get(base_name, base_name)
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", bsp_board):
         parser.error("Invalid board directory name")
     board_dir = discovered.get(bsp_board)
@@ -75,8 +77,6 @@ def main():
         parser.error(f"Unknown board '{bsp_board}' (discovered under components/eink_bsp/boards/: {available})")
     legacy_selection = LEGACY_BOARD_TYPE.get(bsp_board)
     if legacy_selection is None:
-        # Non-Metalio BSP boards default to clean Wi-Fi reader mode with zero legacy BOARD_TYPE_* choices.
-        reader = True
         international = False
     try:
         target = board_target(board_dir / "sdkconfig.defaults")
@@ -133,10 +133,8 @@ def main():
         )
     selected_text += ("CONFIG_PRODUCT_GLOBAL=y\n# CONFIG_PRODUCT_DOMESTIC is not set\n" if international
                       else "CONFIG_PRODUCT_DOMESTIC=y\n# CONFIG_PRODUCT_GLOBAL is not set\n")
-    if reader:
-        selected_text += "CONFIG_METALIO_READER=y\nCONFIG_WR_WITH_IKB=y\n# CONFIG_BT_ENABLED is not set\n"
-    else:
-        selected_text += "# CONFIG_METALIO_READER is not set\n"
+    # All profiles build unified pure Wi-Fi E-Ink reader firmware.
+    selected_text += "CONFIG_METALIO_READER=y\nCONFIG_WR_WITH_IKB=y\n# CONFIG_BT_ENABLED is not set\n"
     if linkui:
         selected_text += (
             "CONFIG_METALIO_LINKUI=y\n"
@@ -164,7 +162,6 @@ def main():
         sys.executable, str(Path(idf) / "tools/idf.py"), "-B", str(build),
         "-D", "IDF_TARGET=" + target,
         "-D", "BSP_BOARD=" + bsp_board,
-        "-D", "METALIO_WEREAD=" + ("ON" if reader else "OFF"),
         "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
         "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults),
         args.action,
@@ -183,17 +180,17 @@ def main():
             print("LinkUI offline build complete. Run tools/firmware/verify_linkui.py before any device work.")
     else:
         result = subprocess.call(command, cwd=ROOT)
-    if result == 0 and args.action == "build" and (
-            args.board in ("470", "470-reader", "470-reader-single", "470-reader-linkui", "397-reader")
-            or legacy_selection is None):
+    if result == 0 and args.action == "build":
         # menuconfig and previously cached sdkconfig can override defaults.
         active = set(config.read_text().splitlines())
+        expected_product = "CONFIG_PRODUCT_GLOBAL=y" if international else "CONFIG_PRODUCT_DOMESTIC=y"
         if ((bsp_selection + "=y") not in active or
                 ("CONFIG_METALIO_LINKUI=y" in active) != linkui or
                 ("CONFIG_METALIO_SINGLE_SLOT=y" in active) != single or
-                ("CONFIG_METALIO_READER=y" in active) != reader or
-                ("CONFIG_WR_WITH_IKB=y" in active) != reader or
-                ("CONFIG_BT_ENABLED=y" in active) == reader or "CONFIG_PRODUCT_DOMESTIC=y" not in active):
+                "CONFIG_METALIO_READER=y" not in active or
+                "CONFIG_WR_WITH_IKB=y" not in active or
+                "CONFIG_BT_ENABLED=y" in active or
+                expected_product not in active):
             parser.error("Unexpected firmware configuration. Check sdkconfig or use a fresh --build-dir.")
         if legacy_selection is None and any(
                 line.startswith("CONFIG_BOARD_TYPE_") and line.endswith("=y") for line in active):

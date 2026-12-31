@@ -34,7 +34,6 @@
 #include "assets/lang_screen.h"
 #include "boards/common/board/board.h"
 #include "config.h"
-#include "boards/common/board/dual_network_board.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "infra/storage/sd_paths.h"
 #include "business/reader/book_library.h"
@@ -1414,10 +1413,6 @@ bool ApTransferNeedsStorageRestart() {
 }
 
 static const char* TransferWifiUnavailableReason() {
-    auto* dual = dynamic_cast<DualNetworkBoard*>(&Board::GetInstance());
-    if (dual != nullptr && dual->GetNetworkType() == NetworkType::CELLULAR) {
-        return LangString_CLOUD_CELLULAR_NEED_WIFI;
-    }
     return WifiStation::GetInstance().IsUserEnabled() ? nullptr : LangString_WIFI_DISABLED_RETRY;
 }
 

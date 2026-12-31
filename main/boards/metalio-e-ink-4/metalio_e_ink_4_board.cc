@@ -5,34 +5,31 @@
 #include <esp_lcd_touch.h>
 #include <esp_log.h>
 #include "assets/lang_config.h"
-#include "boards/common/audio/bluetooth/bt_audio_codec.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#include "boards/common/board/dual_network_board.h"
-#include "drivers/bus/peripheral_i2c_bus.h"
-#include "boards/common/camera/uvc/uvc_still_camera.h"
+#include "boards/common/board/wifi_board.h"
 #include "boards/common/haptics/vibration.h"
-#include "bsp_input.h"
 #include "boards/common/input/buttons/gpio/gpio_button_input.h"
-#include "drivers/touch/bsp_input_common.h"
-#include "drivers/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
-#include "drivers/io_expander/tca95xx/tca95xx_driver.h"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/cx25601n/charger_control.h"
 #include "boards/common/power/power_hw.h"
-#include "drivers/rtc/pcf8563/pcf8563.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/usb_virtual_disk.h"
+#include "bsp_input.h"
 #include "config.h"
-#include "ui/common/drawing/adapter/ssd1677/display_setup.h"
+#include "drivers/bus/peripheral_i2c_bus.h"
 #include "drivers/display/ssd1677/epd_panel.h"
-#include "sysmgmt/power/policy/power_policy.h"
+#include "drivers/io_expander/tca95xx/tca95xx_driver.h"
+#include "drivers/rtc/pcf8563/pcf8563.h"
+#include "drivers/touch/bsp_input_common.h"
+#include "drivers/touch/cst816s/touch_input.h"
 #include "infra/ota/resources_upgrade.h"
 #include "infra/storage/sd_paths.h"
 #include "infra/time/time_service.h"
+#include "sysmgmt/power/policy/power_policy.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
+#include "ui/common/drawing/adapter/ssd1677/display_setup.h"
 
 #define TAG "MetalioEInk4Board"
 
@@ -64,7 +61,7 @@ static bool InitBoardIoExpander(i2c_master_bus_handle_t* bus) {
     ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::PWR_KEY_PULSE, true));
     ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::USB_MUX_SEL, true));
     ESP_ERROR_CHECK(touch_input_hw_reset_power_on(SetTouchResetLevel));
-    ESP_LOGI(TAG, "MAIN_PWR + SCREEN_SOCKET_PWR on; PA off (policy); USB_MUX=flash; TP_RST L->H; PWR_KEY=H");
+    ESP_LOGI(TAG, "MAIN_PWR + SCREEN_SOCKET_PWR on; PA off; USB_MUX=flash; TP_RST L->H; PWR_KEY=H");
 
     const esp_err_t int_err = Tca95xx_ConfigureIntGpio(IO_EXPANDER_INT_GPIO);
     if (int_err != ESP_OK) {
@@ -101,14 +98,13 @@ static void InitializeBoardStorage() {
 }
 
 // 关机：POWER 长按满 kPowerLongPressMs / 策略超时 → PowerPolicy::RequestPowerOff()
-class MetalioEInk4Board : public DualNetworkBoard {
+class MetalioEInk4Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;     // I2C 总线
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;  // 墨水屏 panel IO
     esp_lcd_panel_handle_t panel_ = nullptr;        // 墨水屏 panel
     esp_lcd_touch_handle_t touch_ = nullptr;        // 触摸句柄（可空）
     Display* display_ = nullptr;                    // LVAdapterDisplay
-    UvcStillCamera* camera_ = nullptr;              // UVC 拍照
 
     Button boot_button_;                          // BOOT
     Button power_button_;                         // 电源键
@@ -118,7 +114,7 @@ private:
 
 public:
     MetalioEInk4Board()
-        : DualNetworkBoard(NT26_TX_PIN, NT26_RX_PIN, NT26_MRDY_PIN, NT26_SRDY_PIN),
+        : WifiBoard(),
           boot_button_(BOOT_BUTTON_GPIO, false, kBootLongPressMs),
           power_button_(POWER_BUTTON_GPIO, false, kPowerLongPressMs) {
         PeripheralI2cBus_Create(&i2c_bus_, I2C_SDA_PIN, I2C_SCL_PIN);
@@ -138,7 +134,6 @@ public:
         InitializeBoardStorage();
         LoadPreferences();
         BatteryGauge::GetInstance().Begin(PeripheralI2cBus_PowerBus());
-        InitializeNetwork(io_ok);
         if (mapping != ESP_OK) {
             ESP_LOGE(TAG, "operation=init stage=io_mapping code=%d", static_cast<int>(mapping));
         }
@@ -157,11 +152,6 @@ public:
         Accelerometer_Init(PeripheralI2cBus_PowerBus(), nullptr);
         InitializeBoardRtc(PeripheralI2cBus_PowerBus());
         ChargerControl_Init(PeripheralI2cBus_PowerBus(), "charge", "ichg_ma");
-#if !CONFIG_METALIO_READER
-        BluetoothAudio_Init({UART_NUM_2, false, power_hw_pa_set, nullptr, "METALIO-E-INK4"}, nullptr);
-#else
-        power_hw_pa_set(false);
-#endif
         EpdPanel_Init(&panel_io_, &panel_);
         static const bsp_input_board_hooks_t kInputHooks = {
             .is_key_pressed   = nullptr,
@@ -175,7 +165,7 @@ public:
         const bool touch_ok = (touch_input_init(i2c_bus_, &touch_) == ESP_OK);
         // 显示创建和资源映射前，安装固件附带的资源镜像。
         ResourcesUpgradeApply();
-        display_ = DisplaySetup_Create(panel_, panel_io_, touch_, HasCellularHardware());
+        display_ = DisplaySetup_Create(panel_, panel_io_, touch_, false);
         if (!touch_ok) {
             ESP_LOGW(TAG, "Touch missing; TouchMissingScreen should be showing");
         }
@@ -186,7 +176,6 @@ public:
             }
         }
         GpioButtonInput_Init(boot_button_, power_button_, volume_up_button_, volume_down_button_, power_key_);
-        camera_ = new UvcStillCamera();
         SystemMonitor_Start();
         PowerPolicy::GetInstance().Init(this);
         if (auto* display = LVAdapterDisplay::Instance()) {
@@ -194,40 +183,20 @@ public:
         }
     }
 
-    virtual Camera* GetCamera() override {
-        return camera_;
-    }
-
-    virtual AudioCodec* GetAudioCodec() override {
-#if !CONFIG_METALIO_READER
-        static BTAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-                                              AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_SPK_GPIO_DOUT,
-                                              AUDIO_I2S_MIC_GPIO_DIN);
-        return &audio_codec;
-#else
-        return nullptr;
-#endif
-    }
-
-    virtual Display* GetDisplay() override {
+    Display* GetDisplay() override {
         return display_;
     }
 
     // 转发到 BatteryGauge；通知栏 UpdateStatusBar 会按 level/充电态刷新电池图标。
-    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+    bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
         return BatteryGauge::GetInstance().GetCachedBatteryLevel(level, charging, discharging);
     }
 
-    virtual void SetVibration(bool on) override {
+    void SetVibration(bool on) override {
         Vibration_Set(on);
     }
 
-    /** @brief 切换本板的蜂窝通话与蓝牙音频通路。 */
-    esp_err_t SetCellularVoiceRoute(bool cellular) override {
-        return power_hw_cellular_voice_route_set(cellular);
-    }
-
-    virtual esp_err_t TouchEnterSleep() override {
+    esp_err_t TouchEnterSleep() override {
         if (touch_ == nullptr) {
             return ESP_ERR_INVALID_STATE;
         }
@@ -238,7 +207,7 @@ public:
         return touch_input_enter_sleep(touch_);
     }
 
-    virtual esp_err_t TouchWakeByReset() override {
+    esp_err_t TouchWakeByReset() override {
         auto& io = IOExpander::getInstance();
         if (!io.isInitialized() || io.handle() == nullptr) {
             return ESP_ERR_INVALID_STATE;
@@ -251,7 +220,7 @@ public:
     }
 
     // 联网且 OTA 写入 server_time 后：系统时间 → RTC → 再读回系统，以芯片为准。
-    virtual void OnNetworkTimeSynced() override {
+    void OnNetworkTimeSynced() override {
         auto& rtc = Pcf8563::GetInstance();
         if (!rtc.IsReady()) {
             ESP_LOGW(TAG, "OnNetworkTimeSynced: PCF8563 not ready");

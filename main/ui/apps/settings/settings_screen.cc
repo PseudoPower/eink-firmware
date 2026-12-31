@@ -4,92 +4,71 @@
 #include <string>
 #include <esp_log.h>
 #include "wifi_station.h"
-#include "ui/common/drawing/ui_scale.h"
-#include "business/telephony/ringtone_preferences.h"
-#include "ui/common/runtime/page_lifecycle.h"
-#include "ui/common/drawing/font/font_awesome.h"
-#include "ui/common/drawing/adapter/epd_refresh.h"
-#include "boards/common/display/frontlight.h"
-#include "boards/common/board/board.h"
-#include "boards/common/bluetooth/ble_page_turner.h"
-#include "boards/common/storage/sd_log_writer.h"
-#include "business/bluetooth/bluetooth_control.h"
-#include "business/network/network_settings.h"
-#include "infra/storage/sd_paths.h"
-#include "assets/lang_screen.h"
-#include "assets/lang_bluetooth.h"
-#include "assets/lang_cellular.h"
-#include "ui/apps/settings/settings_font_tab.h"
-#include "ui/apps/settings/settings_datetime_tab.h"
-#include "ui/apps/settings/settings_incoming_tab.h"
-#include "ui/apps/settings/settings_test/settings_test_tab.h"
-#include "ui/apps/settings/settings_device_binding.h"
-#include "ui/apps/settings/settings_onboarding.h"
-#include "ui/apps/settings/settings_screen.h"
-#include "ui/apps/settings/settings_keys.h"
 #include "assets/lang_charging.h"
 #include "assets/lang_config.h"
-#include "ui/apps/settings/settings_tabs.h"
+#include "assets/lang_screen.h"
+#include "boards/common/board/board.h"
+#include "boards/common/display/frontlight.h"
+#include "boards/common/storage/sd_log_writer.h"
+#include "business/network/network_settings.h"
+#include "infra/storage/sd_paths.h"
+#include "ui/apps/settings/network/network_screen.h"
 #include "ui/apps/settings/settings_common.h"
-#include "ui/apps/settings/settings_conversation_tab.h"
+#include "ui/apps/settings/settings_datetime_tab.h"
+#include "ui/apps/settings/settings_font_tab.h"
 #include "ui/apps/settings/settings_frontlight_tab.h"
+#include "ui/apps/settings/settings_keys.h"
 #include "ui/apps/settings/settings_log_upload.h"
 #include "ui/apps/settings/settings_network_tab.h"
-#include "ui/apps/settings/network/network_screen.h"
+#include "ui/apps/settings/settings_onboarding.h"
+#include "ui/apps/settings/settings_screen.h"
+#include "ui/apps/settings/settings_tabs.h"
+#include "ui/apps/settings/settings_test/settings_test_tab.h"
+#include "ui/common/drawing/adapter/epd_refresh.h"
+#include "ui/common/drawing/font/font_awesome.h"
 #include "ui/common/drawing/font/rom_font.h"
 #include "ui/common/drawing/font/ui_fonts.h"
+#include "ui/common/drawing/ui_scale.h"
+#include "ui/common/drawing/ui_theme.h"
 #include "ui/common/runtime/haptic_feedback.h"
-#include "ui/apps/settings/bluetooth/bluetooth_screen.h"
+#include "ui/common/runtime/input/vk_key_handler.h"
+#include "ui/common/runtime/page_lifecycle.h"
+#include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/widgets/screen_common.h"
 #include "ui/common/widgets/screen_layout.h"
-#include "ui/common/runtime/input/vk_key_handler.h"
-#include "ui/common/drawing/ui_theme.h"
-#include "ui/common/runtime/screen_common_nav.h"
 
 #define TAG "SettingsScreen"
 LV_FONT_DECLARE(font_awesome_30_1);
 
 static constexpr const char* kScreenId = "settings";
-static constexpr int kGestureIconHeight = 32; // 手势图标绘制高度，单位：px
+static constexpr int kGestureIconHeight = 32;  // 手势图标绘制高度，单位：px
 
 enum class SettingsTab : int {
     kHome = -1,  // 分组首页
     kWifi = 16,  // Wi-Fi 开关及网络列表
     kFont = 14,
     kScreen = 15,
-    kCellular = 0,
     kTheme = 1,
     kLanguage = 2,
     kHaptic = 3,
-    kIncomingCall = 17,  // 来电与短信通知
     kPower = 4,
     kFrontlight = 5,
-    kConversation = 6,
-    kBluetooth = 7,
-    kPager = 12,  // BLE 翻页器
-    kKeys = 13,   // 按键与手势
+    kKeys = 13,      // 按键与手势
     kDateTime = 11,  // 日期与时间
     kTest = 8,
     kLog = 9,
     kAbout = 10,
-    kBinding = 18,
 };
 
 struct SettingsTabEntry {
     SettingsTab id;
-    const char* const* name; // 指向语言资源槽，切换语言后按需读取
+    const char* const* name;  // 指向语言资源槽，切换语言后按需读取
     void (*build)(lv_obj_t*); // 在当前设置内容区构建控件
-    void (*reset)(); // 清理本Tab资源，空表示无需独立清理
+    void (*reset)();          // 清理本Tab资源，空表示无需独立清理
 };
 
 static void BuildWifiPage(lv_obj_t* page);
 static void BuildAboutPage(lv_obj_t* page);
-#if !CONFIG_METALIO_READER
-static void BuildBindingPage(lv_obj_t* page);
-#endif
-#if !CONFIG_METALIO_READER
-static lv_obj_t* CreateCellularSettings();
-#endif
 
 static const char* s_keys_tab_name = nullptr;
 static const char* s_font_tab_name = nullptr;
@@ -98,51 +77,35 @@ static constexpr SettingsTabEntry kTabs[] = {
     {SettingsTab::kWifi, &LangString_COMMON_WIFI, BuildWifiPage, SettingsNetworkTab_Reset},
     {SettingsTab::kFont, &s_font_tab_name, SettingsFontTab_Build, SettingsFontTab_Reset},
     {SettingsTab::kScreen, &s_screen_tab_name, SettingsDisplayTab_Build, SettingsFrontlightTab_Reset},
-#if !CONFIG_METALIO_READER
-    {SettingsTab::kCellular, &LangString_CELLULAR_NETWORK, SettingsNetworkTab_BuildCellular, SettingsNetworkTab_Reset},
-#endif
     {SettingsTab::kTheme, &LangString_SETTINGS_TAB_THEME, SettingsThemeTab_Build, SettingsThemeTab_Reset},
     {SettingsTab::kLanguage, &LangString_SETTINGS_TAB_LANGUAGE, SettingsLanguageTab_Build, nullptr},
     {SettingsTab::kHaptic, &LangString_SETTINGS_TAB_HAPTIC, SettingsHapticTab_Build, SettingsHapticTab_Reset},
-#if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-    {SettingsTab::kIncomingCall, &LangString_SETTINGS_TAB_INCOMING, SettingsIncomingTab_Build, SettingsIncomingTab_Reset},
-#endif
     {SettingsTab::kPower, &LangString_SETTINGS_TAB_POWER, SettingsPowerTab_Build, SettingsPowerTab_Reset},
     {SettingsTab::kFrontlight, &LangString_SETTINGS_TAB_FRONTLIGHT, SettingsFrontlightTab_Build, SettingsFrontlightTab_Reset},
-#if !CONFIG_METALIO_READER
-    {SettingsTab::kConversation, &LangString_SETTINGS_TAB_CONVERSATION, SettingsConversationTab_Build, SettingsConversationTab_Reset},
-    {SettingsTab::kBluetooth, &LangString_SETTINGS_TAB_BLUETOOTH, BluetoothScreen::BuildInto, BluetoothScreen::ResetUi},
-    {SettingsTab::kPager, &LangString_SETTINGS_PAGER, SettingsPagerTab_Build, SettingsPagerTab_Reset},
-#endif
     {SettingsTab::kKeys, &s_keys_tab_name, SettingsKeysBuild, nullptr},
     {SettingsTab::kDateTime, &LangString_SETTINGS_TAB_DATETIME, SettingsDateTimeTab_Build, SettingsDateTimeTab_Reset},
     {SettingsTab::kTest, &LangString_SETTINGS_TAB_TEST, SettingsTestTab_Build, nullptr},
     {SettingsTab::kLog, &LangString_SETTINGS_TAB_LOG, SettingsLogTab_Build, SettingsLogTab_Reset},
     {SettingsTab::kAbout, &LangString_SETTINGS_DEVICE_INFORMATION, BuildAboutPage, SettingsAboutTab_Reset},
-#if !CONFIG_METALIO_READER
-    {SettingsTab::kBinding, &LangString_BINDING_TITLE, BuildBindingPage, nullptr},
-#endif
 };
 static constexpr int kTabCount = sizeof(kTabs) / sizeof(kTabs[0]);
 
 enum class NetworkOrigin {
     Settings,
-    Binding,
     Guide,
 };
 
 struct SettingsShellUi {
     lv_obj_t* wifi_controls = nullptr;  // 仅在 Wi-Fi 列表显示的开关与连接方式
-    lv_obj_t* wifi_hint = nullptr;  // 无线网络不可用时的说明
-    NetworkOrigin network_origin = NetworkOrigin::Settings; // 网络设置的返回目标
-    bool direct_binding = false; // 从功能提示进入，返回原页面
-    bool wifi_shown = false;  // Wi-Fi 扫描面板是否已接入
-    lv_obj_t* title = nullptr;  // 当前页面的居中标题
-    lv_obj_t* back = nullptr;  // 子页返回按钮
-    lv_coord_t home_offset = 0;  // 返回设置首页时恢复的位置
-    lv_obj_t* content_page = nullptr;  // 首页和独立功能页共用的内容容器
-    int active_tab = -1;  // -1 为设置首页，其余为功能表索引
-    bool content_built = false;  // 当前功能已构建，离开时须清理
+    lv_obj_t* wifi_hint = nullptr;      // 无线网络不可用时的说明
+    NetworkOrigin network_origin = NetworkOrigin::Settings;
+    bool wifi_shown = false;            // Wi-Fi 扫描面板是否已接入
+    lv_obj_t* title = nullptr;          // 当前页面的居中标题
+    lv_obj_t* back = nullptr;           // 子页返回按钮
+    lv_coord_t home_offset = 0;         // 返回设置首页时恢复的位置
+    lv_obj_t* content_page = nullptr;   // 首页和独立功能页共用的内容容器
+    int active_tab = -1;                // -1 为设置首页，其余为功能表索引
+    bool content_built = false;         // 当前功能已构建，离开时须清理
 };
 
 static SettingsShellUi s_ui;
@@ -153,8 +116,7 @@ static void RefreshWifiPanel() {
     if (s_ui.active_tab < 0 || kTabs[s_ui.active_tab].id != SettingsTab::kWifi || !s_ui.wifi_hint) {
         return;
     }
-    const bool wifi = !SettingsNetworkTab_IsCellular();
-    const bool enabled = wifi && WifiStation::GetInstance().IsUserEnabled();
+    const bool enabled = WifiStation::GetInstance().IsUserEnabled();
     if (enabled && s_ui.wifi_shown) {
         return;
     }
@@ -167,10 +129,6 @@ static void RefreshWifiPanel() {
         SettingsScreen::SetWifiDetail(nullptr);
         NetworkScreen::CloseSettings();
         s_ui.wifi_shown = false;
-    }
-    if (!wifi) {
-        lv_obj_add_flag(s_ui.wifi_hint, LV_OBJ_FLAG_HIDDEN);
-        return;
     }
     const char* hint = enabled ? (LangString_SETTINGS_PREPARING_NETWORK)
                                : (LangString_SETTINGS_WI_FI_IS_OFF);
@@ -204,38 +162,16 @@ static int TabIndexOf(SettingsTab id) {
     return 0;
 }
 
-static SettingsTab CurrentNetworkTab() {
-    return SettingsNetworkTab_IsCellular() ? SettingsTab::kCellular : SettingsTab::kWifi;
-}
-
 static ScreenFactory FactoryForTab(SettingsTab id) {
-#if !CONFIG_METALIO_READER
-    if (id == SettingsTab::kBinding && s_ui.direct_binding) {
-        return SettingsScreen::CreateBinding;
-    }
-#endif
-    if (s_ui.network_origin == NetworkOrigin::Guide && (id == SettingsTab::kWifi || id == SettingsTab::kCellular)) {
+    if (s_ui.network_origin == NetworkOrigin::Guide && id == SettingsTab::kWifi) {
         return SettingsScreen::CreateGuideNetwork;
     }
-#if !CONFIG_METALIO_READER
-    if (id == SettingsTab::kCellular) {
-        return CreateCellularSettings;
-    }
-#endif
     if (id == SettingsTab::kWifi) {
         return SettingsScreen::CreateNetwork;
     }
     if (id == SettingsTab::kKeys) {
         return SettingsScreen::CreateKeys;
     }
-#if !CONFIG_METALIO_READER
-    if (id == SettingsTab::kPager) {
-        return SettingsScreen::CreatePager;
-    }
-    if (id == SettingsTab::kBluetooth) {
-        return SettingsScreen::CreateBluetooth;
-    }
-#endif
     if (id == SettingsTab::kTest) {
         return SettingsScreen::CreateTest;
     }
@@ -283,11 +219,6 @@ static void TearDownActiveTab() {
         return;
     }
     const SettingsTab id = kTabs[s_ui.active_tab].id;
-#if !CONFIG_METALIO_READER
-    if (id == SettingsTab::kBluetooth) {
-        BluetoothScreen::OnDeactivated();
-    }
-#endif
     ResetTab(id);
     lv_obj_clean(s_ui.content_page);
     s_ui.content_built = false;
@@ -311,50 +242,22 @@ static void ShowTab(int index) {
 
     const SettingsTab id = kTabs[index].id;
     BuildTab(id);
-#if !CONFIG_METALIO_READER
-    if (id == SettingsTab::kConversation) {
-        SettingsConversationTab_OnActivated();
-    }
-    if (id == SettingsTab::kBluetooth) {
-        BluetoothScreen::OnActivated();
-    }
-#endif
     VkKey_SetScreenFactory(kScreenId, FactoryForTab(id));
 }
 
 static void BuildAboutPage(lv_obj_t* page) {
-#if !CONFIG_METALIO_READER
-    SettingsAboutTab_Build(page, [](lv_event_t*) {
-        ShowTab(TabIndexOf(SettingsTab::kBinding));
-    });
-#else
     SettingsAboutTab_Build(page, nullptr);
-#endif
 }
-
-#if !CONFIG_METALIO_READER
-static void BuildBindingPage(lv_obj_t* page) {
-    DeviceBindingBuild(page, [](lv_event_t*) {
-        s_ui.network_origin = NetworkOrigin::Binding;
-        ShowTab(TabIndexOf(CurrentNetworkTab()));
-    });
-}
-#endif
 
 static const char* TabIcon(SettingsTab id) {
     switch (id) {
         case SettingsTab::kWifi: return FONT_AWESOME_WIFI;
-        case SettingsTab::kBluetooth: return FONT_AWESOME_BLUETOOTH;
-        case SettingsTab::kCellular: return FONT_AWESOME_SIGNAL;
-        case SettingsTab::kPager: return FONT_AWESOME_GAMEPAD;
         case SettingsTab::kTheme: return FONT_AWESOME_IMAGE;
         case SettingsTab::kFont: return "T";
         case SettingsTab::kFrontlight: return FONT_AWESOME_BRIGHTNESS;
         case SettingsTab::kScreen: return FONT_AWESOME_ARROWS_ROTATE;
         case SettingsTab::kHaptic: return FONT_AWESOME_BELL;
-        case SettingsTab::kIncomingCall: return FONT_AWESOME_PHONE;
         case SettingsTab::kKeys: return "";
-        case SettingsTab::kConversation: return FONT_AWESOME_COMMENT;
         case SettingsTab::kPower: return FONT_AWESOME_POWER_OFF;
         case SettingsTab::kLanguage: return FONT_AWESOME_GLOBE;
         case SettingsTab::kDateTime: return FONT_AWESOME_CLOCK;
@@ -415,9 +318,6 @@ static void OnOnboardingClicked(lv_event_t*) {
 }
 
 static void CreateHomeRow(lv_obj_t* parent, SettingsTab id) {
-    if (id == SettingsTab::kCellular && !NetworkSettingsSupportsCellular()) {
-        return;
-    }
     if (id == SettingsTab::kFrontlight && !BOARD_HAS_FRONTLIGHT) {
         return;
     }
@@ -426,26 +326,8 @@ static void CreateHomeRow(lv_obj_t* parent, SettingsTab id) {
     char summary[SD_FILE_NAME_CAPACITY] = {};
     switch (id) {
         case SettingsTab::kWifi:
-        case SettingsTab::kCellular:
-            std::snprintf(summary, sizeof(summary), "%s", SettingsNetworkTab_Status(id == SettingsTab::kCellular).c_str());
+            std::snprintf(summary, sizeof(summary), "%s", SettingsNetworkTab_Status(false).c_str());
             break;
-#if !CONFIG_METALIO_READER
-        case SettingsTab::kBluetooth: {
-            const auto mode = BluetoothCurrentMode();
-            const char* text = mode == BtMode::kMode1 ? LangString_BT_MODE1 :
-                               mode == BtMode::kMode2 ? LangString_BT_MODE2 :
-                               mode == BtMode::kMode3 ? LangString_BT_MODE3 :
-                               mode == BtMode::kMode5 ? LangString_BT_MODE5 : LangString_COMMON_UNKNOWN;
-            std::snprintf(summary, sizeof(summary), "%s", text);
-            break;
-        }
-        case SettingsTab::kPager: {
-            const auto pager = BlePageTurnerGetSnapshot();
-            std::snprintf(summary, sizeof(summary), "%s", pager.state == BlePageTurnerState::kConnected
-                ? BlePageTurnerModelName(pager.target_model) : LangString_SETTINGS_NOT_CONNECTED);
-            break;
-        }
-#endif
         case SettingsTab::kTheme:
             std::snprintf(summary, sizeof(summary), "%s", SettingsThemeTab_CurrentName());
             break;
@@ -474,15 +356,6 @@ static void CreateHomeRow(lv_obj_t* parent, SettingsTab id) {
         case SettingsTab::kHaptic:
             std::snprintf(summary, sizeof(summary), "%s", HapticIsEnabled() ? LangString_SETTINGS_LOG_ON : LangString_SETTINGS_LOG_OFF);
             break;
-#if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-        case SettingsTab::kIncomingCall: {
-            const std::string selected = RingtoneEffectiveSelected();
-            std::snprintf(summary, sizeof(summary), "%s",
-                          selected.empty() ? LangString_SETTINGS_INCOMING_NONE
-                                           : RingtoneDisplayName(selected).c_str());
-            break;
-        }
-#endif
         case SettingsTab::kLog:
             std::snprintf(summary, sizeof(summary), "%s", SdLogWriter_IsEnabled() ? LangString_SETTINGS_LOG_ON : LangString_SETTINGS_LOG_OFF);
             break;
@@ -513,22 +386,12 @@ static void ShowHome() {
     SettingsScreen::SetTitle(LangString_HOME_APP_SETTINGS);
     lv_obj_add_flag(s_ui.back, LV_OBJ_FLAG_HIDDEN);
     auto* device = SettingsCreateListGroup(s_ui.content_page);
-#if !CONFIG_METALIO_READER
-    auto* row = DeviceBindingCreateRow(device, BOARD_NAME, OnHomeRowClicked, TabIndexOf(SettingsTab::kAbout));
-#else
-    auto* row = SettingsCreateListRow(device, BOARD_NAME, "470-reader", OnHomeRowClicked, TabIndexOf(SettingsTab::kAbout));
-#endif
+    auto* row = SettingsCreateListRow(device, BOARD_NAME, "", OnHomeRowClicked, TabIndexOf(SettingsTab::kAbout));
     lv_obj_set_style_pad_ver(row, UiSy(14), 0);
     SettingsCreateDeviceProfile(row, lv_obj_get_child(row, 0), UiSx(56), false);
     SettingsCreateSectionTitle(s_ui.content_page, LangString_SETTINGS_CONNECTIONS);
     auto* connections = SettingsCreateListGroup(s_ui.content_page);
-#if !CONFIG_METALIO_READER
-    for (auto id : {SettingsTab::kWifi, SettingsTab::kBluetooth, SettingsTab::kCellular, SettingsTab::kPager}) {
-        CreateHomeRow(connections, id);
-    }
-#else
     CreateHomeRow(connections, SettingsTab::kWifi);
-#endif
     SettingsCreateSectionTitle(s_ui.content_page, LangString_SETTINGS_DISPLAY);
     auto* display = SettingsCreateListGroup(s_ui.content_page);
     for (auto id : {SettingsTab::kTheme, SettingsTab::kFont, SettingsTab::kFrontlight, SettingsTab::kScreen}) {
@@ -536,27 +399,18 @@ static void ShowHome() {
     }
     SettingsCreateSectionTitle(s_ui.content_page, LangString_SETTINGS_PREFERENCES);
     auto* preferences = SettingsCreateListGroup(s_ui.content_page);
-    for (auto id : {
-             SettingsTab::kHaptic,
-#if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-             SettingsTab::kIncomingCall,
-#endif
-#if !CONFIG_METALIO_READER
-             SettingsTab::kKeys, SettingsTab::kConversation, SettingsTab::kPower, SettingsTab::kLanguage}) {
-#else
-             SettingsTab::kKeys, SettingsTab::kPower, SettingsTab::kLanguage}) {
-#endif
+    for (auto id : {SettingsTab::kHaptic, SettingsTab::kKeys, SettingsTab::kPower, SettingsTab::kLanguage}) {
         CreateHomeRow(preferences, id);
     }
     SettingsCreateSectionTitle(s_ui.content_page, LangString_SETTINGS_SYSTEM);
     auto* system = SettingsCreateListGroup(s_ui.content_page);
     CreateHomeRow(system, SettingsTab::kDateTime);
     {
-        auto* row = SettingsCreateListRow(system, LangString_SETTINGS_ONBOARDING,
-                                          OnboardingIsDone() ? LangString_COMMON_COMPLETED
-                                                             : LangString_COMMON_PENDING,
-                                          OnOnboardingClicked);
-        auto* icon = lv_label_create(row);
+        auto* guide_row = SettingsCreateListRow(system, LangString_SETTINGS_ONBOARDING,
+                                                OnboardingIsDone() ? LangString_COMMON_COMPLETED
+                                                                   : LangString_COMMON_PENDING,
+                                                OnOnboardingClicked);
+        auto* icon = lv_label_create(guide_row);
         lv_label_set_text(icon, FONT_AWESOME_COMPASS);
         lv_obj_set_style_text_font(icon, &font_awesome_30_1, 0);
         lv_obj_set_width(icon, UiSx(24));
@@ -587,50 +441,21 @@ static void OnScreenDeleted(lv_event_t* e) {
 
 static bool HandleSettingsBack() {
     ScreenCommon_CancelPendingNavigation();
-#if !CONFIG_METALIO_READER
-    if (BluetoothScreen::DismissOverlay()) {
-        return true;
-    }
-#endif
     if (s_ui.active_tab >= 0) {
         const auto tab = kTabs[s_ui.active_tab].id;
         if (tab == SettingsTab::kWifi && NetworkScreen::OnVkKey("vk_home")) {
             return true;
         }
-        if (tab == SettingsTab::kWifi || tab == SettingsTab::kCellular) {
-            if (s_ui.network_origin == NetworkOrigin::Guide) {
-                ScreenNavigateBack();
-                return true;
-            }
-#if !CONFIG_METALIO_READER
-            if (s_ui.network_origin == NetworkOrigin::Binding) {
-                s_ui.network_origin = NetworkOrigin::Settings;
-                ShowTab(TabIndexOf(SettingsTab::kBinding));
-                return true;
-            }
-#endif
-        }
-#if !CONFIG_METALIO_READER
-        if (tab == SettingsTab::kBinding) {
-            if (s_ui.direct_binding) {
-                ScreenNavigateBack();
-                return true;
-            }
-            ShowTab(TabIndexOf(SettingsTab::kAbout));
+        if (tab == SettingsTab::kWifi && s_ui.network_origin == NetworkOrigin::Guide) {
+            ScreenNavigateBack();
             return true;
         }
-#endif
         if (SettingsFontTab_Back()) {
             return true;
         }
         if (SettingsDateTimeTab_Back()) {
             return true;
         }
-#if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-        if (SettingsIncomingTab_Back()) {
-            return true;
-        }
-#endif
         ShowHome();
         return true;
     }
@@ -679,23 +504,12 @@ static bool OnSettingsPageKey(const char* key, bool long_press) {
     return true;
 }
 
-static bool OnSettingsLongKey(const char* key) {
-#if !CONFIG_METALIO_READER
-    if (key && strcmp(key, "vk_home") == 0 && BluetoothScreen::DismissOverlay()) {
-        return true;
-    }
-#endif
-    return false;
-}
-
-static lv_obj_t* CreateInternal(SettingsTab open_tab, NetworkOrigin origin = NetworkOrigin::Settings,
-                                bool direct_binding = false) {
+static lv_obj_t* CreateInternal(SettingsTab open_tab, NetworkOrigin origin = NetworkOrigin::Settings) {
     s_keys_tab_name = LangString_SETTINGS_KEYS_GESTURES;
     s_font_tab_name = LangString_SETTINGS_FONT_SYSTEM_FONT;
     s_screen_tab_name = LangString_SETTINGS_SCREEN;
     s_ui = {};
     s_ui.network_origin = origin;
-    s_ui.direct_binding = direct_binding;
 
     lv_obj_t* scr = lv_obj_create(nullptr);
     s_settings_scr = scr;
@@ -733,7 +547,6 @@ static lv_obj_t* CreateInternal(SettingsTab open_tab, NetworkOrigin origin = Net
     VkKeyScreenDesc keys{FactoryForTab(open_tab)};
     keys.on_key = OnSettingsKey;
     keys.on_page_key = OnSettingsPageKey;
-    keys.on_key_long_press = OnSettingsLongKey;
     VkKey_AttachScreen(scr, kScreenId, keys);
     if (open_tab == SettingsTab::kHome) {
         ShowHome();
@@ -754,39 +567,17 @@ static lv_obj_t* CreateInternal(SettingsTab open_tab, NetworkOrigin origin = Net
     return scr;
 }
 
-#if !CONFIG_METALIO_READER
-static lv_obj_t* CreateCellularSettings() {
-    return CreateInternal(SettingsTab::kCellular);
-}
-#endif
-
 lv_obj_t* SettingsScreen::Create() {
     return CreateInternal(SettingsTab::kHome);
 }
 
-#if !CONFIG_METALIO_READER
-lv_obj_t* SettingsScreen::CreateBinding() {
-    return CreateInternal(SettingsTab::kBinding, NetworkOrigin::Settings, true);
-}
-#endif
-
 lv_obj_t* SettingsScreen::CreateGuideNetwork() {
-    return CreateInternal(CurrentNetworkTab(), NetworkOrigin::Guide);
+    return CreateInternal(SettingsTab::kWifi, NetworkOrigin::Guide);
 }
 
 lv_obj_t* SettingsScreen::CreateNetwork() {
     return CreateInternal(SettingsTab::kWifi);
 }
-
-#if !CONFIG_METALIO_READER
-lv_obj_t* SettingsScreen::CreatePager() {
-    return CreateInternal(SettingsTab::kPager);
-}
-
-lv_obj_t* SettingsScreen::CreateBluetooth() {
-    return CreateInternal(SettingsTab::kBluetooth);
-}
-#endif
 
 lv_obj_t* SettingsScreen::CreateTest() {
     return CreateInternal(SettingsTab::kTest);
@@ -801,7 +592,7 @@ lv_obj_t* SettingsScreen::CreateCurrent() {
     const auto offset = lv_obj_get_scroll_y(s_ui.content_page);
     const auto tab = s_ui.active_tab < 0 ? SettingsTab::kHome : kTabs[s_ui.active_tab].id;
     TearDownActiveTab();
-    auto* screen = CreateInternal(tab, s_ui.network_origin, s_ui.direct_binding);
+    auto* screen = CreateInternal(tab, s_ui.network_origin);
     s_ui.home_offset = home_offset;
     lv_obj_update_layout(s_ui.content_page);
     lv_obj_scroll_to_y(s_ui.content_page, offset, LV_ANIM_OFF);

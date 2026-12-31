@@ -1,6 +1,6 @@
 /**
  * @file settings_test_screens.cc
- * @brief 测试子页：自动测试与蜂窝测试。触摸、电池、老化见独立文件。
+ * @brief 测试子页：自动测试。触摸、电池、老化见独立文件。
  */
 
 #include <algorithm>
@@ -11,41 +11,36 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_vfs_fat.h>
-#include "ui/apps/settings/settings_test/settings_test_screens.h"
-#include "assets/lang_cellular.h"
-#include "business/network/network_settings.h"
 #include "assets/lang_config.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/board/board.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
+#include "boards/common/storage/SdCardManager.hpp"
+#include "bsp_profile.h"
+#include "business/diagnostics/panel_vcom.h"
+#include "business/network/network_settings.h"
+#include "config.h"
 #include "drivers/power/bsp_power_common.h"
 #include "drivers/rtc/pcf8563/pcf8563.h"
 #include "drivers/sensor/sc7a20h/sc7a20h.h"
-#include "boards/common/storage/SdCardManager.hpp"
-#include "business/diagnostics/panel_vcom.h"
-#include "bsp_profile.h"
-#include "config.h"
 #include "infra/storage/sd_paths.h"
-#include "ui/apps/settings/settings_test/settings_test_audio.h"
-#include "ui/apps/settings/settings_test/settings_test_camera.h"
-#include "ui/apps/settings/settings_test/settings_test_cell.h"
-#include "ui/apps/settings/settings_test/settings_test_common.h"
-#include "ui/apps/settings/settings_test/settings_test_margin_screen.h"
-#include "ui/apps/settings/settings_test/settings_test_wifi.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/tasks/task_executor.h"
-#include "ui/common/drawing/font/ui_fonts.h"
-#include "ui/common/runtime/haptic_feedback.h"
-#include "ui/common/widgets/screen_common.h"
-#include "ui/common/widgets/screen_options.h"
 #include "ui/apps/settings/settings_common.h"
 #include "ui/apps/settings/settings_network_signal.h"
-#include "ui/common/runtime/input/vk_key_handler.h"
+#include "ui/apps/settings/settings_test/settings_test_common.h"
+#include "ui/apps/settings/settings_test/settings_test_margin_screen.h"
+#include "ui/apps/settings/settings_test/settings_test_screens.h"
+#include "ui/apps/settings/settings_test/settings_test_wifi.h"
+#include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/drawing/ui_scale.h"
 #include "ui/common/drawing/ui_theme.h"
-#include "ui/common/runtime/screen_common_nav.h"
+#include "ui/common/runtime/haptic_feedback.h"
+#include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
+#include "ui/common/runtime/screen_common_nav.h"
+#include "ui/common/widgets/screen_common.h"
+#include "ui/common/widgets/screen_options.h"
 
 #define TAG "SettingsTest"
 
@@ -114,7 +109,6 @@ static void UpdateAutoTestRowHeight(lv_obj_t* row) {
     const int border_height = ((sides & LV_BORDER_SIDE_TOP) ? border : 0) +
                               ((sides & LV_BORDER_SIDE_BOTTOM) ? border : 0);
     const int height = std::max<int>(UiSy(44), content_height + padding + border_height);
-    // 显式行高使 flex 的交叉方向居中生效，长文本仍按实际高度扩展。
     if (lv_obj_get_style_height(row, LV_PART_MAIN) != height) {
         lv_obj_set_height(row, height);
     }
@@ -185,16 +179,7 @@ static uint8_t s_saved_warmth = 50;
 static lv_timer_t* s_auto_info_timer = nullptr;
 static lv_obj_t* s_vcom_value = nullptr;
 static lv_obj_t* s_vcom_query = nullptr;
-#if !CONFIG_METALIO_READER
-static lv_obj_t* s_bt_version = nullptr;
-#endif
 static lv_obj_t* s_sd_capacity = nullptr;
-#if !CONFIG_METALIO_READER
-static bool s_bt_query_sent = false;
-static bool s_bt_query_done = false;
-static int64_t s_bt_wait_deadline = 0;
-static int64_t s_bt_reply_deadline = 0;
-#endif
 
 struct SettingsTestCapacityResult {
     uint32_t generation;  // 所属自动测试会话
@@ -250,46 +235,6 @@ static void QuerySdCapacity() {
     }
 }
 
-#if !CONFIG_METALIO_READER
-static void RefreshBluetoothVersion() {
-    if (s_bt_query_done || s_bt_version == nullptr) {
-        return;
-    }
-    char version[64];
-    if (s_bt_query_sent && BluetoothAudio_GetVersion(version, sizeof(version))) {
-        lv_label_set_text(s_bt_version, version);
-        s_bt_query_done = true;
-        return;
-    }
-    const int64_t now = esp_timer_get_time();
-    if (s_bt_query_sent && now >= s_bt_reply_deadline) {
-        ESP_LOGW(TAG, "Bluetooth version query timed out");
-        lv_label_set_text(s_bt_version, LangString_COMMON_UNKNOWN);
-        s_bt_query_done = true;
-        return;
-    }
-    if (!s_bt_query_sent && now >= s_bt_wait_deadline) {
-        ESP_LOGW(TAG, "Bluetooth version query timed out before UART became available");
-        lv_label_set_text(s_bt_version, LangString_COMMON_UNKNOWN);
-        s_bt_query_done = true;
-        return;
-    }
-    // 版本查询只依赖 UART 供电与初始化；模式确认失败不阻止读取版本。
-    if (!s_bt_query_sent) {
-        const esp_err_t err = BluetoothAudio_QueryVersion();
-        if (err == ESP_OK) {
-            s_bt_query_sent = true;
-            s_bt_reply_deadline = now + 5000000;
-        } else if (err != ESP_ERR_TIMEOUT && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "Bluetooth version query failed err=%d", static_cast<int>(err));
-            lv_label_set_text(s_bt_version, LangString_COMMON_UNKNOWN);
-            s_bt_query_done = true;
-        }
-        return;
-    }
-}
-#endif
-
 static void RefreshAutoInfo(lv_timer_t*) {
 #if BOARD_HAS_VCOM
     if (s_vcom_value != nullptr && s_vcom_query != nullptr) {
@@ -309,9 +254,6 @@ static void RefreshAutoInfo(lv_timer_t*) {
             lv_obj_clear_state(s_vcom_query, LV_STATE_DISABLED);
         }
     }
-#endif
-#if !CONFIG_METALIO_READER
-    RefreshBluetoothVersion();
 #endif
 }
 
@@ -359,19 +301,10 @@ static void OnAutoDeleted(lv_event_t* e) {
     s_auto_info_timer = nullptr;
     s_vcom_value = nullptr;
     s_vcom_query = nullptr;
-#if !CONFIG_METALIO_READER
-    s_bt_version = nullptr;
-#endif
     s_sd_capacity = nullptr;
     PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
     SettingsTest_BeginShutdown();
-    SettingsTestCamera_Teardown();
     SettingsTestWifi_Teardown();
-#if !CONFIG_METALIO_READER
-    SettingsTestCell_StopStartTimer();
-    SettingsTestCell_StopRetryTimer();
-    SettingsTestAudio_Teardown();
-#endif
     if (s_light_changed) {
         auto& light = Frontlight::GetInstance();
         light.SetBrightness(s_saved_brightness);
@@ -458,13 +391,6 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
             RefreshAutoInfo(nullptr);
         });
 #endif
-#if !CONFIG_METALIO_READER
-    s_bt_version = AddStatusRow(body, LangString_SETTINGS_TEST_BT_VERSION, LangString_SETTINGS_TEST_SIGNAL_READING);
-    s_bt_query_sent = false;
-    s_bt_query_done = false;
-    s_bt_wait_deadline = esp_timer_get_time() + 20000000;
-    s_bt_reply_deadline = 0;
-#endif
     RefreshAutoInfo(nullptr);
     s_auto_info_timer = lv_timer_create(RefreshAutoInfo, 250, nullptr);
 
@@ -498,37 +424,18 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
     HapticAttachClick(light_row);
     lv_obj_add_event_cb(light_row, OnLightTestClicked, LV_EVENT_CLICKED, light_value);
 #endif
-#if !CONFIG_METALIO_READER
-    SettingsTestAudio_BuildRow(body, scr);
-#endif
 
     auto& test_ui = SettingsTest_Ui();
     SettingsTest_BeginSession();
     if (SdCardManager::GetInstance().IsMounted()) {
         QuerySdCapacity();
     }
-    test_ui.cell_busy = false;
     test_ui.root_scr = scr;
-#if !CONFIG_METALIO_READER
-    test_ui.cell_state = SettingsTestCellState::Idle;
-    if (NetworkSettingsSupportsCellular()) {
-        test_ui.sim_int = SettingsTest_CreateRow(body, LangString_SETTINGS_TEST_CELL_INT, nullptr);
-#if BOARD_CELLULAR_HAS_EXTERNAL_SIM
-        test_ui.sim_ext = SettingsTest_CreateRow(body, LangString_SETTINGS_TEST_CELL_EXT, nullptr);
-#endif
-        SettingsTestCell_StartAutoSequence();
-    }
-#endif
     SettingsTestWifi_BuildRow(body);
-    SettingsTestCamera_BuildRow(body);
     LayoutAutoTestRows(body);
     lv_obj_add_flag(container, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(container, LV_DIR_VER);
 
     VkKey_AttachScreen(scr, kAutoScreenId, VkKeyScreenDesc{SettingsTestAutoScreen::Create});
-#if !CONFIG_METALIO_READER
-    SettingsTestAudio_OnLoad();
-#endif
-    SettingsTestCamera_OnLoad();
     return scr;
 }

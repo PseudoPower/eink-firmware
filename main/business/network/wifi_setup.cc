@@ -22,7 +22,6 @@
 #include "assets/lang_config.h"
 #include "assets/lang_network.h"
 #include "assets/lang_screen.h"
-#include "boards/common/board/dual_network_board.h"
 #include "infra/network/wifi_radio.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/power/power_lifecycle.h"

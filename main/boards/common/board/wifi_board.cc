@@ -3,7 +3,6 @@
 #include <new>
 #include <inttypes.h>
 #include <esp_log.h>
-#include <esp_network.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
@@ -14,10 +13,10 @@
 #include <cJSON.h>
 #include <font_awesome.h>
 #include "wifi_board.h"
-#include "boards/common/audio/audio_codec.h"
 #include "assets/lang_config.h"
 #include "assets/lang_network.h"
 #include "boards/common/power/power_hw.h"
+#include "infra/network/http/esp_network.h"
 #include "infra/storage/settings.h"
 #include "infra/network/wifi_radio.h"
 #include "sysmgmt/power/policy/power_policy.h"

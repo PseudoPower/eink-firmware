@@ -36,26 +36,11 @@ struct KeyBindingConfig {
 static constexpr BindingMask Bit(BindingAction action) {
     return BindingBit(action);
 }
-#if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-static constexpr BindingMask kDefaultRejectCall = Bit(BindingAction::RejectCall);
-#else
-static constexpr BindingMask kDefaultRejectCall = 0;
-#endif
 static constexpr KeyBindingConfig kDefaults{
-#if !CONFIG_METALIO_READER
-    {{Bit(BindingAction::ReaderSettings) | Bit(BindingAction::Interrupt),
-      Bit(BindingAction::OpenAi) | Bit(BindingAction::Record)},
-#else
     {{Bit(BindingAction::ReaderSettings), 0},
-#endif
-     {Bit(BindingAction::Standby) | Bit(BindingAction::Wake) | kDefaultRejectCall, Bit(BindingAction::Shutdown)},
-#if !CONFIG_METALIO_READER
-     {Bit(BindingAction::VolumeUp), Bit(BindingAction::VolumeMax)},
-     {Bit(BindingAction::VolumeDown), Bit(BindingAction::VolumeMin)},
-#else
+     {Bit(BindingAction::Standby) | Bit(BindingAction::Wake), Bit(BindingAction::Shutdown)},
      {Bit(BindingAction::Previous), 0},
      {Bit(BindingAction::Next), 0},
-#endif
      {Bit(BindingAction::Back) | Bit(BindingAction::Previous), 0},
      {Bit(BindingAction::Next), 0},
      {Bit(BindingAction::Back), Bit(BindingAction::Home)}}};
@@ -460,8 +445,7 @@ bool KeyBindingsPollStorage() {
             }
         }
     }
-#if CONFIG_METALIO_READER
-    // Import stock bindings without letting an unsupported action invalidate
+    // Import legacy bindings without letting an unsupported action invalidate
     // unrelated gestures or the reader-settings part of the BOOT binding.
     BindingMask supported = 0;
     for (unsigned a = 1; a < kActionCount; ++a) {
@@ -481,7 +465,6 @@ bool KeyBindingsPollStorage() {
             }
         }
     }
-#endif
     if (valid && !reject_call && KeyBindingsActionSupported(BindingAction::RejectCall)) {
         // 旧配置新增默认局部动作，不替换已选的局部功能或全局功能。
         for (auto& press : config.values) {
@@ -516,7 +499,6 @@ bool KeyBindingsNeedsWake(BindingKey key) {
 }
 
 bool KeyBindingsActionSupported(BindingAction action) {
-#if CONFIG_METALIO_READER
     switch (action) {
         case BindingAction::VolumeUp:
         case BindingAction::VolumeDown:
@@ -530,14 +512,6 @@ bool KeyBindingsActionSupported(BindingAction action) {
             return false;
         default:
             break;
-    }
-#endif
-    if (action == BindingAction::RejectCall) {
-        #if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
-        return true;
-        #else
-        return false;
-        #endif
     }
     if (action == BindingAction::Light || action == BindingAction::LightUp || action == BindingAction::LightDown) {
         return BOARD_HAS_FRONTLIGHT;

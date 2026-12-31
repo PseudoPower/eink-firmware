@@ -213,8 +213,8 @@ static bool IsTrustedAvatarUrl(std::string_view url) {
     if (host.ends_with(port)) {
         host.remove_suffix(port.size());
     }
-    return !host.empty() && host.size() == std::strlen(cloudzao_resource_host) &&
-           strncasecmp(host.data(), cloudzao_resource_host, host.size()) == 0;
+    return !host.empty() && host.size() == std::strlen(kApiResourceHost) &&
+           strncasecmp(host.data(), kApiResourceHost, host.size()) == 0;
 }
 
 static bool DownloadAvatar(const cJSON* avatar, const std::string& path, int size, RasterImage& image) {

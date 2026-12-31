@@ -1,7 +1,7 @@
 #include <cerrno>
 #include <climits>
-#include <utility>
 #include <new>
+#include <utility>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <esp_app_desc.h>
@@ -15,23 +15,19 @@
 #include "boards/common/board/board.h"
 #include "boards/common/input/input.h"
 #include "boards/common/storage/SdCardManager.hpp"
-#include "business/conversation/activation_polling.h"
-#include "business/app_store/app_network.h"
-#include "business/app_store/app_files.h"
-#include "sysmgmt/audio/audio_runtime.h"
+#include "infra/network/background_polling.h"
 #include "infra/network/endpoints/api_endpoints.h"
-#include "infra/ota/firmware_image.h"
-#include "infra/network/device_config_client.h"
 #include "infra/ota/firmware_ignore.h"
+#include "infra/ota/firmware_image.h"
 #include "infra/storage/sd_paths.h"
+#include "sysmgmt/power/policy/power_policy.h"
+#include "sysmgmt/power/standby_presentation.h"
 #include "sysmgmt/system_control.h"
+#include "sysmgmt/system_notice.h"
 #include "sysmgmt/system_state.h"
 #include "sysmgmt/tasks/task_executor.h"
-#include "sysmgmt/power/policy/power_policy.h"
-#include "ui/common/drawing/display.h"
 #include "sysmgmt/update/update_presentation.h"
-#include "sysmgmt/power/standby_presentation.h"
-#include "sysmgmt/system_notice.h"
+#include "ui/common/drawing/display.h"
 
 static constexpr const char* TAG = "FirmwareUpdate";
 
@@ -41,64 +37,6 @@ struct FirmwareCheckOccupancy {
         checking.store(false, std::memory_order_release);
     }
 };
-
-static bool ReadVersionSegment(const std::string& version, size_t& position, unsigned& value) {
-    const size_t begin = position;
-    value = 0;
-    while (position < version.size() && version[position] >= '0' && version[position] <= '9') {
-        const unsigned digit = unsigned(version[position++] - '0');
-        if (value > (unsigned(INT_MAX) - digit) / 10) {
-            return false;
-        }
-        value = value * 10 + digit;
-    }
-    if (position == begin || (position < version.size() && version[position] != '.')) {
-        return false;
-    }
-    if (position < version.size()) {
-        ++position;
-        if (position == version.size()) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool IsValidFirmwareVersion(const std::string& version) {
-    size_t position = 0;
-    unsigned value = 0;
-    if (version.empty()) {
-        return false;
-    }
-    while (position < version.size()) {
-        if (!ReadVersionSegment(version, position, value)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool FirmwareVersionIsNewer(const std::string& current, const std::string& next, bool& newer) {
-    newer = false;
-    if (!IsValidFirmwareVersion(current) || !IsValidFirmwareVersion(next)) {
-        return false;
-    }
-    size_t current_position = 0;
-    size_t next_position = 0;
-    while (current_position < current.size() && next_position < next.size()) {
-        unsigned current_value = 0;
-        unsigned next_value = 0;
-        ReadVersionSegment(current, current_position, current_value);
-        ReadVersionSegment(next, next_position, next_value);
-        if (current_value != next_value) {
-            newer = next_value > current_value;
-            return true;
-        }
-    }
-    // 保持已有规则：公共段相等时，段数更多的版本较新。
-    newer = next_position < next.size();
-    return true;
-}
 
 FirmwareUpdate& FirmwareUpdate::GetInstance() {
     static FirmwareUpdate instance;
@@ -120,44 +58,14 @@ FirmwareCheckResult FirmwareUpdate::QueryVersion(const std::function<bool()>& st
     auto cancelled = [&] {
         return busy_.load(std::memory_order_acquire) || StandbyPresentation::IsActive() ||
                SystemState::GetInstance().Phase() == SystemPhase::Restarting ||
-               ActivationPolling::GetInstance().IsPaused() || (still_needed && !still_needed());
+               BackgroundPolling::GetInstance().IsPaused() || (still_needed && !still_needed());
     };
     if (cancelled()) {
         result.status = FirmwareCheckStatus::Deferred;
         return result;
     }
-    if (!ApiHasDefaultOtaUrl()) {
-        result.status = FirmwareCheckStatus::Current;
-        return result;
-    }
-    ActivationPollGuard poll_guard;
-    if (!poll_guard) {
-        result.status = FirmwareCheckStatus::Deferred;
-        return result;
-    }
-    PowerNeedHold network(PowerNeed::OtaDownload);
-    DeviceConfigClient client(cancelled);
-    const esp_err_t err = client.QueryFirmware();
-    if (cancelled()) {
-        result.status = FirmwareCheckStatus::Deferred;
-        return result;
-    }
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "operation=query_firmware code=%d", int(err));
-        return result;
-    }
-    result.version = client.GetFirmwareVersion();
-    result.url = client.GetFirmwareUrl();
-    if (result.version.empty() && result.url.empty()) {
-        result.status = FirmwareCheckStatus::Current;
-        return result;
-    }
-    bool newer = false;
-    if (!FirmwareVersionIsNewer(result.current, result.version, newer) || result.url.empty()) {
-        ESP_LOGE(TAG, "operation=query_firmware result=invalid_metadata");
-        return result;
-    }
-    result.status = newer ? FirmwareCheckStatus::Available : FirmwareCheckStatus::Current;
+    // 开源纯 Wi-Fi 电子书固件无厂商云端 OTA 查询接口；支持 SD 卡固件包与显式 URL 升级。
+    result.status = FirmwareCheckStatus::Current;
     return result;
 } catch (const std::bad_alloc&) {
     ESP_LOGE(TAG, "operation=query_firmware result=no_memory");
@@ -305,18 +213,12 @@ bool FirmwareUpdate::TrySdCard() try {
     }
 
     InputSamplingPause touch_pause;
-    // 进度页不传最新版本（空串隐藏「最新版本」行）
     if (!OtaUpgradeScreen::Show(current_version.c_str(), "")) {
         ESP_LOGW(TAG, "SD OTA upgrade UI show incomplete; continuing with keys locked");
     }
     OtaUpgradeScreen::SetProgress(0);
     UiShowSystemAlert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
     vTaskDelay(pdMS_TO_TICKS(800));
-
-#if !CONFIG_METALIO_READER
-    AudioRuntime::GetInstance().StopIfRunning();
-    vTaskDelay(pdMS_TO_TICKS(500));
-#endif
 
     FirmwareImage image;
     const bool ok = image.StartUpgradeFromFile(
@@ -364,27 +266,19 @@ bool FirmwareUpdate::UpgradeFromUrl(const std::string& url, const std::string& c
     std::string cur = current_version.empty() ? "—" : current_version;
     std::string next = new_version.empty() ? "—" : new_version;
 
-    // Close audio channel if it's open
     PowerNeedHold download(PowerNeed::OtaDownload);
     if (!PrepareExecution()) {
         return false;
     }
 
     InputSamplingPause touch_pause;
-    // 全屏升级页：锁键 + 版本/进度；须在非 LVGL 线程调用
     if (!OtaUpgradeScreen::Show(cur.c_str(), next.c_str())) {
         ESP_LOGW(TAG, "OTA upgrade UI show incomplete; continuing with keys locked");
     }
     OtaUpgradeScreen::SetProgress(0);
 
-    // 顶栏文案 + 提示音；进度改由全屏页展示（墨水屏 SetChatMessage 在非百问页无效）
     UiShowSystemAlert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
-    vTaskDelay(pdMS_TO_TICKS(800));  // 给墨水首帧局刷时间
-
-#if !CONFIG_METALIO_READER
-    AudioRuntime::GetInstance().StopIfRunning();
-    vTaskDelay(pdMS_TO_TICKS(500));
-#endif
+    vTaskDelay(pdMS_TO_TICKS(800));
 
     if (!Board::GetInstance().EnsureNetworkReady()) {
         ESP_LOGE(TAG, "Firmware upgrade aborted: network not ready");
@@ -410,8 +304,7 @@ bool FirmwareUpdate::UpgradeFromUrl(const std::string& url, const std::string& c
     ESP_LOGI(TAG, "Firmware upgrade successful, rebooting...");
     OtaUpgradeScreen::SetProgress(100);
     OtaUpgradeScreen::SetHint(LangString_OTA_SUCCESS_REBOOT);
-    vTaskDelay(pdMS_TO_TICKS(1200));  // 让 100% 有机会上屏
-    // 成功路径直接重启，无需 Dismiss（复位后自然清空）
+    vTaskDelay(pdMS_TO_TICKS(1200));
     restore_conversation_ = false;
     SystemRequestReboot();
     return true;
@@ -427,33 +320,9 @@ void FirmwareUpdate::PrepareBoot() {
 
 bool FirmwareUpdate::PrepareExecution() {
     restore_conversation_ = prepare_update_();
-#if !CONFIG_METALIO_READER
-    auto& audio = AudioRuntime::GetInstance();
-    audio.StopIfRunning();
-    const auto deadline = esp_timer_get_time() + 30000000;
-    while (audio.HasWork()) {
-        if (esp_timer_get_time() >= deadline) {
-            ESP_LOGW(TAG, "operation=prepare_upgrade stage=audio result=busy");
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-#endif
     if (!SystemState::GetInstance().BeginUpdate()) {
         ESP_LOGW(TAG, "operation=prepare_upgrade result=lifecycle_changed");
         return false;
-    }
-    // 先关闭 ELF 文件和网络准入，再等待前台取消及后台事务收尾。
-    if (AppNetworkBusy() || AppFilesBusy()) {
-        ESP_LOGI(TAG, "operation=prepare_upgrade stage=app_io result=draining");
-    }
-    const auto app_deadline = esp_timer_get_time() + 65000000;
-    while (AppNetworkBusy() || AppFilesBusy()) {
-        if (esp_timer_get_time() >= app_deadline) {
-            ESP_LOGW(TAG, "operation=prepare_upgrade stage=app_io result=busy");
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
     }
     return true;
 }

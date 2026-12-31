@@ -11,7 +11,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include "business/conversation/activation_polling.h"
+#include "infra/network/background_polling.h"
 #include "log_upload.h"
 #include "boards/common/board/board.h"
 #include "boards/common/storage/sd_log_writer.h"
@@ -188,13 +188,13 @@ static LogUploadResult SendSnapshot(LogUploadSession& session, const SdLogSnapsh
     return ok ? LogUploadResult::Ok : UploadFailure(session, "response_code");
 }
 
-struct ActivationHold {
-    ActivationHold() {
-        ActivationPolling::GetInstance().Pause();
+struct PollingHold {
+    PollingHold() {
+        BackgroundPolling::GetInstance().Pause();
     }
 
-    ~ActivationHold() {
-        ActivationPolling::GetInstance().Resume();
+    ~PollingHold() {
+        BackgroundPolling::GetInstance().Resume();
     }
 };
 
@@ -203,9 +203,9 @@ static LogUploadResult RunUpload(LogUploadSession& session) {
         return LogUploadResult::Cancelled;
     }
     PowerNeedHold power(PowerNeed::OtaDownload);
-    ActivationHold activation;
+    PollingHold polling;
     int64_t wait_deadline = esp_timer_get_time() + 30LL * 1000000;
-    while (ActivationPolling::GetInstance().IsBusy()) {
+    while (BackgroundPolling::GetInstance().IsBusy()) {
         if (Abandoned(session, wait_deadline)) {
             return LogUploadResult::NetFailed;
         }

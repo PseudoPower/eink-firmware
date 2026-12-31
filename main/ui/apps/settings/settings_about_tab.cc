@@ -30,7 +30,6 @@
 #include "boards/common/board/board.h"
 #include "ui/apps/settings/settings_common.h"
 #include "ui/apps/settings/settings_network_tab.h"
-#include "ui/apps/settings/settings_device_binding.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/display.h"
 #include "ui/common/drawing/font/ui_fonts.h"
@@ -394,7 +393,7 @@ static void BuildHardwareInfo(lv_obj_t* page, const esp_app_desc_t* app) {
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_BUILD, value);
 }
 
-void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t open_binding) {
+void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t /*open_binding*/) {
     s_check_gen.fetch_add(1);
     s_check_busy.store(false, std::memory_order_release);
     s_tab_alive.store(true, std::memory_order_release);
@@ -414,9 +413,6 @@ void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t open_binding) {
 
     auto* list = SettingsCreateListGroup(page);
     lv_obj_add_event_cb(list, [](lv_event_t*) { SettingsAboutTab_Reset(); }, LV_EVENT_DELETE, nullptr);
-#if !CONFIG_METALIO_READER
-    DeviceBindingCreateRow(list, LangString_DEVICE_BIND_TITLE, open_binding);
-#endif
     const auto* app = esp_app_get_description();
     char version[48];
     std::snprintf(version, sizeof(version), LangString_SETTINGS_ABOUT_FW_VER_FMT, app->version);

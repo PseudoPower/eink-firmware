@@ -37,7 +37,6 @@
 #include "ui/apps/book/reader/book_reader_overlay.h"
 #include "business/reader/book_reader_prefs.h"
 #include "ui/apps/book/reader/book_toc_footer.h"
-#include "ui/apps/book/settings/book_audiobook_ctrl.h"
 #include "ui/apps/book/settings/book_font_multi.h"
 #include "ui/apps/book/shelf/book_bookshelf.h"
 #include "ui/apps/settings/settings_common.h"
@@ -61,9 +60,6 @@ static void FinishReaderFirstPaintGate() {
     if (st.reader.read_scr != nullptr && lv_obj_is_valid(st.reader.read_scr)) {
         lv_obj_invalidate(st.reader.read_scr);
     }
-#if !CONFIG_METALIO_READER
-    BookAudiobookMaybeResume();
-#endif
 }
 
 void OnReaderUnderlineDraw(lv_event_t* e) {

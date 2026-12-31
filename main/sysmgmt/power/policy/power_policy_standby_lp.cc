@@ -7,7 +7,6 @@
 #include "infra/storage/key_bindings.h"
 #include "infra/tasks/task_create.h"
 #include "sysmgmt/system_state.h"
-#include "sysmgmt/audio/audio_runtime.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/sd_access.h"
@@ -376,9 +375,6 @@ static void StandbyLpTask(void* /*arg*/) {
         if (wake_exit && !shutting_down) {
             // Also covers wake during draining, before light_sleep_once was called.
             power_hw_sd_restore();
-#if !CONFIG_METALIO_READER
-            PowerLifecycleResumeCellular();
-#endif
             InputTakePowerClick();
             InputTakeShutdownRequest();
             // Do not depend on MainEventLoop, which may still be waiting for a

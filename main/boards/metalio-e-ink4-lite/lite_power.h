@@ -3,11 +3,14 @@
 #include <vector>
 #include <esp_lcd_panel_ops.h>
 
-/** @brief 通过复用的 BCLK 引脚发送蓝牙芯片唤醒脉冲。 */
+/** @brief 通过复用的 BCLK 引脚发送协处理器唤醒脉冲。 */
 esp_err_t LitePulseBtChipWake();
 
-/** @brief 接收共享串口的蓝牙休眠应答。 */
+/** @brief 接收共享串口的休眠应答与电量查询应答。 */
 void LitePowerOnUartData(const std::vector<uint8_t>& data);
+
+/** @brief 通过共享串口异步查询 397-Lite 协处理器电池电压，供 BatteryGauge 使用。 */
+int64_t LitePollBattery(uint16_t& percent, uint16_t& voltage_mv);
 
 /** @brief 绑定屏幕句柄和触摸唤醒通知，供 P10 恢复后使用。 */
 void LitePowerBindPanel(esp_lcd_panel_handle_t panel, void (*after_touch_wake)());

@@ -37,9 +37,7 @@ static TaskWorkers& Workers() {
         {"app_network_io", 16384, 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, 2},
         {"app_image", 16384, 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, 2},
         {"app_transfer", 8192, 4},
-#if CONFIG_METALIO_READER
         {"app_weread", 16384, 4, 0, 2},
-#endif
     }};
     return workers;
 }

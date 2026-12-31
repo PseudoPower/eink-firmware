@@ -2,18 +2,12 @@
 
 #include <cstdint>
 #include "lvgl.h"
-#include "boards/common/board/dual_network_board.h"
-#include "config.h"
 #include "ui/common/drawing/ui_scale.h"
 
 // 设置 → 测试 Tab 内部共享类型与状态（仅 settings_test/ 内使用）。
 
 constexpr lv_coord_t kSettingsTestRowH = UiSy(40);
 constexpr lv_coord_t kSettingsTestIconSz = 28;
-constexpr int kSettingsTestSimExternal = 0;
-constexpr int kSettingsTestSimInternal = BOARD_CELLULAR_INTERNAL_SIM_SLOT;
-constexpr uint32_t kSettingsTestCellWaitPollMs = 500;
-constexpr uint32_t kSettingsTestCellWaitMaxMs = 30000;
 
 struct SettingsTestRow {
     lv_obj_t* row = nullptr;
@@ -21,26 +15,10 @@ struct SettingsTestRow {
     lv_obj_t* value = nullptr;
 };
 
-enum class SettingsTestCellState {
-    Idle,
-    TestingInternal,
-    TestingExternal,
-};
-
 struct SettingsTestUi {
     lv_obj_t* root_scr = nullptr;
     SettingsTestRow wifi;
-    SettingsTestRow camera;
-    SettingsTestRow sim_int;
-    SettingsTestRow sim_ext;
-
-    lv_timer_t* cell_start_timer = nullptr;
-    lv_timer_t* cell_retry_timer = nullptr;
-
     bool wifi_scan_busy = false;
-
-    SettingsTestCellState cell_state = SettingsTestCellState::Idle;
-    bool cell_busy = false;
 };
 
 /** @brief 获取自动测试页共享状态，仅由该测试功能域使用。 */
@@ -66,9 +44,3 @@ void SettingsTest_SetRowValue(SettingsTestRow& row, const char* text);
 
 /** @brief 创建含标题、结果图标和值标签的测试行，并绑定点击回调。 */
 SettingsTestRow SettingsTest_CreateRow(lv_obj_t* parent, const char* title, lv_event_cb_t row_click_cb);
-
-/** @brief 获取当前双网络板实例，类型不匹配时返回空指针。 */
-DualNetworkBoard* SettingsTest_GetDualBoard();
-
-/** @brief 查询当前板级配置是否使用蜂窝网络。 */
-bool SettingsTest_IsCellNetwork();

@@ -47,11 +47,8 @@
 #include "ui/apps/book/settings/book_sheet_icons.h"
 #include "ui/apps/book/settings/book_tap_ui.h"
 #include "business/reader/book_tap_zones.h"
-#include "ui/apps/book/settings/book_audiobook_ctrl.h"
 #include "ui/apps/book/settings/book_ttf_actions.h"
 #include "ui/apps/book/settings/book_ttf_panel.h"
-#include "business/audiobook/audiobook_prefs.h"
-#include "business/audiobook/audiobook_voices.h"
 #include "ui/common/widgets/screen_layout.h"
 #include "ui/common/widgets/screen_text.h"
 #include "ui/common/widgets/screen_options.h"
@@ -67,16 +64,11 @@ static void OnSheetFooterLayout(lv_event_t* event);
 static void ApplyInformationGeometry(const lv_area_t& previous_area);
 static void SetLiveSheetButton(lv_obj_t* button, bool active);
 
-static constexpr int kTabAudiobook = 2;
 static constexpr int kTabBookmark = 3;
 static constexpr int kTabSettings = 4;
 static constexpr int kDurationTab = 5;
 // Keep the original tab IDs for shortcuts, scroll state and the duration overlay.
-#if CONFIG_METALIO_READER
 static constexpr int kNavTabs[] = {0, 1, kTabBookmark, kTabSettings};
-#else
-static constexpr int kNavTabs[] = {0, 1, kTabAudiobook, kTabBookmark, kTabSettings};
-#endif
 static constexpr int kNavTabCount = sizeof(kNavTabs) / sizeof(kNavTabs[0]);
 
 static int NavIndex(int tab) {
@@ -112,20 +104,6 @@ static lv_obj_t *s_bookmark_button = nullptr, *s_bookmark_icon = nullptr, *s_dur
 static int s_live_tab = -1, s_live_width = 0, s_live_height = 0;
 static int s_live_settings_page = -1;
 static uint32_t s_live_font_revision = 0; // 现有字体控件对应的目录内容代次
-#if !CONFIG_METALIO_READER
-static lv_obj_t* s_voice_list = nullptr;  // 音色选择分页列表（对齐电话记录整页翻）
-static lv_obj_t* s_voice_page_label = nullptr;  // 底部分页「1 / N 页」
-static bool s_voice_scroll_to_selected = false;  // 再次进入列表时滚到已保存音色
-static std::shared_ptr<const AudiobookVoiceCatalog> s_voice_catalog; // 当前列表对应的不可变快照
-static int s_voice_row_h = 0;
-static int s_voice_visible_rows = 0;
-static int s_voice_total_rows = 0;
-static lv_obj_t* s_audiobook_custom_timer_btn = nullptr;
-static lv_obj_t* s_audiobook_custom_timer_value = nullptr;
-static void RequestAudiobookVoices(bool force = false);
-static void UpdateVoicePageLabel();
-static std::string FormatAudiobookCustomTimerText(int minutes);
-#endif
 
 static lv_coord_t SheetNavHeight() {
     const int height = LV_HOR_RES > LV_VER_RES
@@ -135,11 +113,7 @@ static lv_coord_t SheetNavHeight() {
                            : UiSy(74);
     const int content_height =
         std::max<int>(UiFont(UiFontRole::TitleEmphasis)->line_height, Book_ItemFont()->line_height) +
-#if !CONFIG_METALIO_READER
-        std::max({SheetFontIcon()->header.h, SheetTocIcon()->header.h, SheetAudiobookIcon()->header.h,
-#else
         std::max({SheetFontIcon()->header.h, SheetTocIcon()->header.h,
-#endif
                   SheetBookmarkNavIcon()->header.h, SheetSettingsIcon()->header.h}) +
         UiSy(32);
     return std::min<int>(std::max(height, content_height), LV_VER_RES / 6);
@@ -466,9 +440,6 @@ enum BookSettingsSheetSettingsPage {
 static constexpr int kAdjustFont = 100;
 static constexpr int kAdjustAutoTurn = 101;
 static constexpr int kAdjustShake = 102;
-static constexpr int kAdjustAudiobookSpeed = 103;
-static constexpr int kAdjustAudiobookTimerHours = 104;
-static constexpr int kAdjustAudiobookTimerMinutes = 105;
 static BookTextOption s_margin_option = BookTextOption::MarginTop;  // 当前选中的阅读边距
 
 static uint32_t s_custom_footer_draft = 0; // 仅应用后提交阅读偏好
@@ -621,46 +592,6 @@ static void CommitNumeric(BookSettingsSheetNumericRow& row) {
     } else if (row.option == kAdjustAutoTurn) {
         BookReaderPrefsSetAutoTurnSeconds(row.value);
         ResetReaderAutoTurnDeadline();
-#if !CONFIG_METALIO_READER
-    } else if (row.option == kAdjustAudiobookSpeed) {
-        // 合并连续设置变更，取消旧音频后从当前句重合成。
-        if (AudiobookPrefsSetSpeed(row.value)) {
-            BookAudiobookOnSettingsChanged();
-        } else {
-            ScreenShowToast(LangString_COMMON_SAVE_FAILED);
-            RequestSettingsSheetPaint();
-        }
-    } else if (row.option == kAdjustAudiobookTimerHours || row.option == kAdjustAudiobookTimerMinutes) {
-        int hours = 0;
-        int minutes = 0;
-        for (const auto& item : s_numeric_rows) {
-            if (item.option == kAdjustAudiobookTimerHours) {
-                hours = item.value;
-            } else if (item.option == kAdjustAudiobookTimerMinutes) {
-                minutes = item.value;
-            }
-        }
-        const int total = std::clamp(hours * 60 + minutes, 1, kAudiobookTimerMaxMinutes);
-        if (!AudiobookPrefsSetCustomTimerMinutes(total)) {
-            ScreenShowToast(LangString_COMMON_SAVE_FAILED);
-            RequestSettingsSheetPaint();
-            return;
-        }
-        BookAudiobookOnTimerChanged();
-        const int synced_h = total / 60;
-        const int synced_m = total % 60;
-        for (auto& item : s_numeric_rows) {
-            if (item.option == kAdjustAudiobookTimerHours && item.value != synced_h) {
-                item.value = synced_h;
-                UpdateNumericValue(item);
-                UpdateNumericBounds(item);
-            } else if (item.option == kAdjustAudiobookTimerMinutes && item.value != synced_m) {
-                item.value = synced_m;
-                UpdateNumericValue(item);
-                UpdateNumericBounds(item);
-            }
-        }
-#endif
     } else {
         BookReaderPrefsSetTextValue(static_cast<BookTextOption>(row.option), row.value);
         if (row.option == static_cast<int>(BookTextOption::UnderlineOffset)) {
@@ -738,8 +669,7 @@ static void AddNumericRow(lv_obj_t* parent, const char* title, int option, int v
     lv_obj_set_pos(inc, start + button_width + value_width + 2 * gap, (height - button_height) / 2);
     auto* label = lv_obj_get_child(val, 0);
     const char* unit_text = "px";
-    if (option == kAdjustShake || option == kAdjustAudiobookSpeed || option == kAdjustAudiobookTimerHours ||
-        option == kAdjustAudiobookTimerMinutes) {
+    if (option == kAdjustShake) {
         unit_text = "";
     } else if (option == kAdjustAutoTurn) {
         unit_text = "s";
@@ -780,16 +710,6 @@ static void SettingsNavigate(lv_event_t* event) {
 static void SettingsBack(lv_event_t* event) {
     lv_event_stop_bubbling(event);
     auto& st = Book_State();
-#if !CONFIG_METALIO_READER
-    if (st.settings.reader_tab == kTabAudiobook && st.settings.audiobook_voice_picker) {
-        BookAudiobookCloseVoicePicker();
-        return;
-    }
-    if (st.settings.reader_tab == kTabAudiobook && st.settings.audiobook_custom_timer_picker) {
-        BookAudiobookCloseCustomTimerPicker();
-        return;
-    }
-#endif
     if (st.settings.reader_tab == kTabSettings && st.settings.reader_settings_page != kSettingsHome) {
         if (st.settings.reader_settings_page == kSettingsTapZones && TapZonePickOpen()) {
             st.tap.tap_zone_pick_cell = -1;
@@ -812,19 +732,6 @@ static void SettingsReset(lv_event_t* event) {
         if (PrepareBookFont(kBookReaderDefaultFontFile, 0)) {
             ScheduleLayoutApply(true);
         }
-#if !CONFIG_METALIO_READER
-    } else if (Book_State().settings.reader_tab == kTabAudiobook) {
-        if (!AudiobookPrefsRestoreDefaults()) {
-            ScreenShowToast(LangString_COMMON_SAVE_FAILED);
-            return;
-        }
-        BookAudiobookApplyEnabled(false);
-        Book_State().settings.audiobook_voice_picker = false;
-        Book_State().settings.audiobook_custom_timer_picker = false;
-        s_voice_list = nullptr;
-        BookAudiobookOnVoicePickerClosed();
-        RebuildSettingsSheet();
-#endif
     } else {
         BookTapZonesResetDefaults();
         BookReaderPrefsResetReading();
@@ -860,70 +767,6 @@ static void SheetShakeTurnToggle(lv_event_t* e) {
     RequestSettingsSheetPaint();
 }
 
-#if !CONFIG_METALIO_READER
-static void SheetAudiobookToggle(lv_event_t* e) {
-    lv_event_stop_bubbling(e);
-    BookAudiobookApplyEnabled(!AudiobookPrefsEnabled());
-    RequestSettingsSheetPaint();
-}
-
-static void SheetAudiobookOpenCustomTimer(lv_event_t* e) {
-    lv_event_stop_bubbling(e);
-    auto& st = Book_State();
-    st.settings.audiobook_voice_picker = false;
-    s_voice_list = nullptr;
-    if (!AudiobookPrefsTimerCustom()) {
-        if (!AudiobookPrefsSetCustomTimerMinutes(AudiobookPrefsCustomTimerMinutes())) {
-            ScreenShowToast(LangString_COMMON_SAVE_FAILED);
-            return;
-        }
-        BookAudiobookOnTimerChanged();
-    }
-    st.settings.audiobook_custom_timer_picker = true;
-    RebuildSettingsSheet();
-}
-
-static void SheetAudiobookTimer(lv_event_t* e) {
-    lv_event_stop_bubbling(e);
-    const int minutes = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-    if (minutes == -1) {
-        SheetAudiobookOpenCustomTimer(e);
-        return;
-    }
-    if (minutes == AudiobookPrefsTimerMinutes() && !AudiobookPrefsTimerCustom()) return;
-    if (!AudiobookPrefsSetTimerMinutes(minutes)) {
-        ScreenShowToast(LangString_COMMON_SAVE_FAILED);
-        return;
-    }
-    BookAudiobookOnTimerChanged();
-    RequestSettingsSheetPaint();
-}
-
-static void OnAudiobookVoicesLoaded(void*) {
-    auto& st = Book_State();
-    if (!st.settings.audiobook_voice_picker || st.settings.reader_tab != kTabAudiobook) {
-        return;
-    }
-    // 拉取失败（含保留旧表的情况）用居中 toast，文案复用「请检查网络」类已有串。
-    if (!AudiobookVoiceLastError().empty()) {
-        ScreenShowToast(LangString_OTA_CHECK_FAILED);
-    }
-    RebuildSettingsSheet();
-}
-
-static void SheetAudiobookOpenVoices(lv_event_t* e) {
-    lv_event_stop_bubbling(e);
-    auto& st = Book_State();
-    st.settings.audiobook_custom_timer_picker = false;
-    st.settings.audiobook_voice_picker = true;
-    // 进入列表后滚到已保存音色，不强制回顶。
-    s_voice_scroll_to_selected = true;
-    BookAudiobookOnVoicePickerOpened();
-    // 每次点进音色页强制拉一次；先发起再重建，空表时直接显示加载中。
-    RequestAudiobookVoices(true);
-    RebuildSettingsSheet();
-}
-#endif
 
 static void SheetAutoTurnToggle(lv_event_t* e) {
     lv_event_stop_bubbling(e);
@@ -1056,11 +899,6 @@ static bool SettingsSwitchOn(lv_event_cb_t event) {
     if (event == SheetShakeTurnToggle) {
         return BookReaderPrefsShakeTurn() != 0;
     }
-#if !CONFIG_METALIO_READER
-    if (event == SheetAudiobookToggle) {
-        return AudiobookPrefsEnabled();
-    }
-#endif
     return BookReaderPrefsAutoTurn() != 0;
 }
 
@@ -2415,328 +2253,6 @@ static void SetLiveSheetButton(lv_obj_t* button, bool active) {
     }
 }
 
-#if !CONFIG_METALIO_READER
-static void PreserveVoiceListScroll() {
-    s_voice_scroll_to_selected = false;
-    if (s_voice_list && lv_obj_is_valid(s_voice_list)) {
-        Book_State().settings.audiobook_voice_scroll = lv_obj_get_scroll_y(s_voice_list);
-    }
-}
-
-static const AudiobookVoice* AudiobookVoiceAt(size_t index) {
-    if (!s_voice_catalog || index >= s_voice_catalog->voices.size()) {
-        return nullptr;
-    }
-    return &s_voice_catalog->voices[index];
-}
-
-static void OnAudiobookVoiceSelect(lv_event_t* event) {
-    lv_event_stop_bubbling(event);
-    const size_t index = static_cast<size_t>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
-    const auto* voice = AudiobookVoiceAt(index);
-    if (!voice || voice->per.empty() || voice->per == AudiobookPrefsVoiceSnapshot()) {
-        return;
-    }
-    // 仅选中：加深行底色，不触发试听；退出列表后再用新音色续播。
-    if (!AudiobookPrefsSetPer(voice->per.c_str(), voice->name.c_str())) {
-        ScreenShowToast(LangString_COMMON_SAVE_FAILED);
-        return;
-    }
-    PreserveVoiceListScroll();
-    RebuildSettingsSheet();
-}
-
-static void OnAudiobookVoicePreview(lv_event_t* event) {
-    lv_event_stop_bubbling(event);
-    const size_t index = static_cast<size_t>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
-    const auto* voice = AudiobookVoiceAt(index);
-    if (!voice || voice->per.empty()) {
-        return;
-    }
-    // 试听不改变选中态。
-    BookAudiobookPreviewVoice(voice->per.c_str());
-}
-
-static std::string FormatAudiobookCustomTimerText(int minutes) {
-    minutes = std::max(1, minutes);
-    const unsigned hours = static_cast<unsigned>(minutes / 60);
-    const unsigned mins = static_cast<unsigned>(minutes % 60);
-    char body[48];
-    if (hours > 0 && mins > 0) {
-        std::snprintf(body, sizeof(body), "%u %s %u %s", hours, LangString_DURATION_PICKER_HOURS, mins,
-                      LangString_DURATION_PICKER_MINUTES);
-    } else if (hours > 0) {
-        std::snprintf(body, sizeof(body), "%u %s", hours, LangString_DURATION_PICKER_HOURS);
-    } else {
-        std::snprintf(body, sizeof(body), "%u %s", mins, LangString_DURATION_PICKER_MINUTES);
-    }
-    return std::string(body) + " >";
-}
-
-static void BuildSheetAudiobookCustomTimer(lv_obj_t* body) {
-    AudiobookPrefsEnsureLoaded();
-    ConfigureSheetScroll(body);
-    const int minutes = std::clamp(AudiobookPrefsCustomTimerMinutes(), 1, kAudiobookTimerMaxMinutes);
-    const int column =
-        SettingsColumn(body, {LangString_DURATION_PICKER_HOURS, LangString_DURATION_PICKER_MINUTES});
-    AddNumericRow(body, LangString_DURATION_PICKER_HOURS, kAdjustAudiobookTimerHours, minutes / 60, 0, 23, 1, true,
-                  column);
-    AddNumericRow(body, LangString_DURATION_PICKER_MINUTES, kAdjustAudiobookTimerMinutes, minutes % 60, 0, 59, 1, true,
-                  column);
-}
-
-static void BuildSheetAudiobook(lv_obj_t* body) {
-    AudiobookPrefsEnsureLoaded();
-    // 听书首页固定单页，不启用纵向滚动。
-    Book_DisableScroll(body);
-    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
-    const int column = SettingsColumn(body, {LangString_BOOK_AUDIOBOOK_TOGGLE, LangString_BOOK_AUDIOBOOK_SPEED,
-                                             LangString_BOOK_AUDIOBOOK_VOICE, LangString_BOOK_AUDIOBOOK_TIMER});
-    AddSwitchRow(body, LangString_BOOK_AUDIOBOOK_TOGGLE, SheetAudiobookToggle, column);
-    AddNumericRow(body, LangString_BOOK_AUDIOBOOK_SPEED, kAdjustAudiobookSpeed, AudiobookPrefsSpeed(),
-                  kAudiobookSpeedMin, kAudiobookSpeedMax, 1, true, column);
-    lv_obj_update_layout(body);
-    const int width = lv_obj_get_content_width(body);
-    const int height = SettingsRowHeight();
-    auto* row = SheetBox(body, width, height);
-    auto* label = SheetLabel(row, LangString_BOOK_AUDIOBOOK_VOICE);
-    PlaceSettingsCaption(label, column);
-    const std::string name = AudiobookPrefsVoiceName() + " >";
-    const int button_w = std::max<int>(1, width - column);
-    const int button_height = std::max<int>(UiSy(40), ScreenTextHeight(Book_ItemFont()) + 12);
-    auto* button = SheetButton(row, name.c_str(), button_w, button_height, SheetAudiobookOpenVoices, 0, false, UiSx(7));
-    lv_obj_align(button, LV_ALIGN_LEFT_MID, column, 0);
-
-    // 定时两行一体：关/30/60 与自定义同宽对齐，「定时」标签竖向居中两行；两行间距为单行余白一半。
-    const char* timer_labels[] = {LangString_COMMON_OFF, LangString_SETTINGS_POWER_30_MIN,
-                                  LangString_SETTINGS_POWER_1_HOUR};
-    const int timer_values[] = {0, 30, 60};
-    const int timer_selected =
-        (AudiobookPrefsTimerCustom() ? -1 : AudiobookPrefsTimerMinutes());
-    const bool custom_on = AudiobookPrefsTimerCustom();
-    const int gap = UiSx(8);
-    const int preset_count = 3;
-    const int preset_w = std::max<int>(1, (button_w - gap * (preset_count - 1)) / preset_count);
-    const int preset_y = (height - button_height) / 2;
-    const int custom_y = height;  // 相对双倍行高布局，行距减半
-    const int timer_block_h = custom_y + button_height + preset_y;
-    auto* timer_block = SheetBox(body, width, timer_block_h);
-    auto* timer_caption = SheetLabel(timer_block, LangString_BOOK_AUDIOBOOK_TIMER);
-    PlaceSettingsCaption(timer_caption, column);
-    lv_obj_align(timer_caption, LV_ALIGN_LEFT_MID, 0, 0);
-
-    for (int i = 0; i < preset_count; ++i) {
-        const int x = column + i * (preset_w + gap);
-        // 末钮吃掉整除余数，右缘与自定义/音色行对齐。
-        const int bw = (i + 1 == preset_count) ? std::max(1, column + button_w - x) : preset_w;
-        const bool on = !custom_on && timer_selected == timer_values[i];
-        auto* btn =
-            SheetButton(timer_block, timer_labels[i], bw, button_height, SheetAudiobookTimer, timer_values[i], on, UiSx(7));
-        lv_obj_set_pos(btn, x, preset_y);
-        s_sheet_bindings.push_back({btn, SheetAudiobookTimer, timer_values[i], false});
-    }
-
-    // 自定义整行：左「自定义」、右「N 小时 M 分钟 >」，选中时反色加深；宽度与上方三钮总宽一致。
-    auto* custom = SheetBox(timer_block, button_w, button_height);
-    lv_obj_set_pos(custom, column, custom_y);
-    lv_obj_set_style_radius(custom, UiSx(7), 0);
-    lv_obj_set_style_border_width(custom, 2, 0);
-    lv_obj_set_style_border_color(custom, UiColorForeground(), 0);
-    lv_obj_set_style_bg_color(custom, custom_on ? UiColorForeground() : UiColorBackground(), 0);
-    lv_obj_set_style_bg_opa(custom, LV_OPA_COVER, 0);
-    lv_obj_add_flag(custom, LV_OBJ_FLAG_CLICKABLE);
-    HapticAttachClick(custom);
-    lv_obj_add_event_cb(custom, SheetAudiobookTimer, LV_EVENT_CLICKED, reinterpret_cast<void*>(static_cast<intptr_t>(-1)));
-    s_sheet_bindings.push_back({custom, SheetAudiobookTimer, -1, false});
-    auto* custom_title = SheetLabel(custom, LangString_BOOK_CUSTOM, Book_ItemFont());
-    lv_obj_set_style_text_color(custom_title, custom_on ? UiColorBackground() : UiColorForeground(), 0);
-    lv_obj_align(custom_title, LV_ALIGN_LEFT_MID, UiSx(12), 0);
-    const std::string custom_text = FormatAudiobookCustomTimerText(AudiobookPrefsCustomTimerMinutes());
-    auto* custom_value = SheetLabel(custom, custom_text.c_str(), Book_ItemFont());
-    lv_obj_set_style_text_color(custom_value, custom_on ? UiColorBackground() : UiColorForeground(), 0);
-    lv_obj_align(custom_value, LV_ALIGN_RIGHT_MID, -UiSx(12), 0);
-    s_audiobook_custom_timer_btn = custom;
-    s_audiobook_custom_timer_value = custom_value;
-}
-
-static void UpdateVoicePageLabel() {
-    if (!s_voice_page_label || !lv_obj_is_valid(s_voice_page_label)) {
-        return;
-    }
-    const int visible = std::max(1, s_voice_visible_rows);
-    const int pages = std::max(1, (s_voice_total_rows + visible - 1) / visible);
-    int page = 1;
-    if (s_voice_list && lv_obj_is_valid(s_voice_list) && s_voice_row_h > 0) {
-        const int page_h = std::max(1, visible * s_voice_row_h);
-        page = std::clamp(static_cast<int>(lv_obj_get_scroll_y(s_voice_list) / page_h + 1), 1, pages);
-    }
-    char text[24];
-    std::snprintf(text, sizeof(text), "%d / %d", page, pages);
-    if (std::strcmp(lv_label_get_text(s_voice_page_label), text) != 0) {
-        lv_label_set_text(s_voice_page_label, text);
-    }
-}
-
-// 按「可见行数」整页翻；末页不足一页时也要能滚到该页起点（勿用视口高度硬翻，否则会卡在倒数第二页）。
-static void VoiceListGesture(lv_event_t* event) {
-    ScreenHandlePagedGesture(
-        event,
-        [](void* context, int direction) {
-            auto* list = static_cast<lv_obj_t*>(context);
-            if (!list || s_voice_row_h <= 0) {
-                return false;
-            }
-            ScreenScrollbarShow(list);
-            const int visible = std::max(1, s_voice_visible_rows);
-            const int page_h = std::max(1, visible * s_voice_row_h);
-            const int pages = std::max(1, (s_voice_total_rows + visible - 1) / visible);
-            const int current_page =
-                std::clamp(static_cast<int>(lv_obj_get_scroll_y(list) / page_h), 0, pages - 1);
-            const int target_page = std::clamp(current_page + direction, 0, pages - 1);
-            if (target_page == current_page) {
-                return false;
-            }
-            const int y = target_page * page_h;
-            lv_obj_scroll_to_y(list, y, LV_ANIM_OFF);
-            Book_State().settings.audiobook_voice_scroll = y;
-            UpdateVoicePageLabel();
-            return true;
-        },
-        lv_event_get_user_data(event));
-}
-
-static void RequestAudiobookVoices(bool force) {
-    AudiobookVoiceEnsureLoaded([] { BookLvAsync(OnAudiobookVoicesLoaded); }, force);
-}
-
-static void BuildSheetAudiobookVoices(lv_obj_t* body) {
-    AudiobookPrefsEnsureLoaded();
-    // 与电话通话记录相同：固定视口 + 分页手势自绘侧边指示条；勿用 flex 把列表撑成整表高度。
-    Book_DisableScroll(body);
-    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_layout(body, LV_LAYOUT_NONE);
-    auto& st = Book_State();
-    lv_obj_update_layout(body);
-    const int width = lv_obj_get_content_width(body);
-    const auto load_state = AudiobookVoiceGetLoadState();
-    auto catalog = AudiobookVoiceGetCatalog();
-    s_voice_catalog = catalog;
-    const bool has_voices = catalog && !catalog->voices.empty();
-    s_voice_page_label = nullptr;
-    s_voice_row_h = 0;
-    s_voice_visible_rows = 0;
-    s_voice_total_rows = 0;
-
-    if (!has_voices) {
-        // 请求由进入音色页触发；此处只展示加载/失败占位，失败明细走 toast。
-        Book_ShowMessage(
-            body, load_state == AudiobookVoiceLoadState::Failed ? LangString_OTA_CHECK_FAILED : LangString_BOOK_LOADING,
-            Book_ItemFont());
-        s_voice_list = nullptr;
-        return;
-    }
-
-    const std::string selected = AudiobookPrefsVoiceSnapshot();
-    const int voice_count = static_cast<int>(catalog->voices.size());
-    int selected_row = -1;
-    for (int i = 0; i < voice_count; ++i) {
-        if (!selected.empty() && catalog->voices[static_cast<size_t>(i)].per == selected) {
-            selected_row = i;
-            break;
-        }
-    }
-
-    const int body_h = lv_obj_get_content_height(body);
-    // 每页固定 6 行：按可用高度均分行高；过矮时才退回较少行数。
-    static constexpr int kVoiceRowsPerPage = 6;
-    const int pager_h = std::max<int>(UiSy(20), ScreenTextHeight(Book_ItemFont()) + UiSy(2));
-    const int list_avail = std::max(1, body_h - pager_h);
-    const int hard_min_row = std::max<int>(UiSy(36), ScreenTextHeight(Book_ItemFont()) + UiSy(4));
-    const int fitted_row = std::max(1, list_avail / kVoiceRowsPerPage);
-    const int row_h = fitted_row >= hard_min_row ? fitted_row : hard_min_row;
-    const int visible_rows = std::max(1, std::min(kVoiceRowsPerPage, list_avail / row_h));
-    const int list_h = visible_rows * row_h;
-    // 列表略向右扩，指示条落在横线右侧空隙，避免与行分隔线重合。
-    const int scroll_gutter = UiSx(8);
-
-    auto* list = SheetBox(body, width + scroll_gutter, list_h);
-    lv_obj_set_pos(list, 0, 0);
-    s_voice_list = list;
-    s_voice_row_h = row_h;
-    s_voice_visible_rows = visible_rows;
-    s_voice_total_rows = voice_count;
-    st.settings.reader_sheet_scroll = list;
-    // 同电话：gesture 非空时由 ScreenConfigurePagedViewport 挂 DrawPagedScrollbar + Attach。
-    ScreenConfigurePagedViewport(list, false, VoiceListGesture);
-
-    const int preview_h = std::min<int>(
-        row_h - UiSy(8), std::max<int>(UiSy(28), ScreenTextHeight(Book_ItemFont()) + UiSy(4)));
-    const int preview_w = std::max<int>(
-        UiSx(72), static_cast<int>(ScreenMeasureTextWidth(Book_ItemFont(), LangString_BOOK_AUDIOBOOK_PREVIEW)) +
-                      UiSx(24));
-    for (int i = 0; i < voice_count; ++i) {
-        const auto& voice = catalog->voices[static_cast<size_t>(i)];
-        const bool on = voice.per == selected;
-        auto* row = SheetBox(list, width, row_h);
-        lv_obj_set_pos(row, 0, i * row_h);
-        lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_border_color(row, UiColorForeground(), 0);
-        // 墨水屏不支持半透明底：选中用实心反色加深，不要勾选标记。
-        if (on) {
-            lv_obj_set_style_bg_color(row, UiColorForeground(), 0);
-            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        }
-        // 未选中：浅底深字；选中行：描边反色，贴近稿面白框白字。
-        auto* preview =
-            SheetButton(row, LangString_BOOK_AUDIOBOOK_PREVIEW, preview_w, preview_h, OnAudiobookVoicePreview,
-                        static_cast<intptr_t>(i), on, UiSx(7));
-        if (on) {
-            lv_obj_set_style_bg_opa(preview, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_border_color(preview, UiColorBackground(), 0);
-            if (auto* label = lv_obj_get_child(preview, 0)) {
-                lv_obj_set_style_text_color(label, UiColorBackground(), 0);
-            }
-        }
-        lv_obj_align(preview, LV_ALIGN_RIGHT_MID, -UiSx(4), 0);
-        auto* name = SheetLabel(row, voice.name.c_str(), Book_ItemFont());
-        lv_obj_set_style_text_color(name, on ? UiColorBackground() : UiColorForeground(), 0);
-        lv_obj_set_width(name, std::max<int>(1, width - preview_w - UiSx(16)));
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, UiSx(4), 0);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        HapticAttachClick(row);
-        lv_obj_add_event_cb(row, OnAudiobookVoiceSelect, LV_EVENT_CLICKED,
-                            reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
-    }
-    if (voice_count > visible_rows) {
-        // 仅补齐最后一页；短列表不制造滚动范围，保留下拉菜单手势。
-        auto* extent = SheetBox(list, 1, 1);
-        const int pages = (voice_count + visible_rows - 1) / visible_rows;
-        lv_obj_set_pos(extent, 0, pages * list_h - 1);
-    }
-    // 再次进入：滚到已保存音色所在页顶（整页对齐），列表顺序不变。
-    if (s_voice_scroll_to_selected) {
-        s_voice_scroll_to_selected = false;
-        const int page_h = std::max(1, visible_rows * row_h);
-        const int pages = std::max(1, (voice_count + visible_rows - 1) / visible_rows);
-        const int max_scroll = std::max(0, (pages - 1) * page_h);
-        int y = 0;
-        if (selected_row >= 0) {
-            y = std::clamp((selected_row / visible_rows) * page_h, 0, max_scroll);
-        }
-        st.settings.audiobook_voice_scroll = y;
-    }
-    auto* pager = SheetLabel(body, "", Book_ItemFont());
-    lv_obj_set_width(pager, width);
-    lv_obj_set_style_text_align(pager, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(pager, LV_ALIGN_BOTTOM_MID, 0, 0);
-    s_voice_page_label = pager;
-    lv_obj_update_layout(list);
-    ScreenScrollbarShow(list);
-    UpdateVoicePageLabel();
-}
-#endif
 
 static void UpdateReadingSheetTabSelection(int previous, int selected, int label_width, int label_height) {
     if (previous == selected) {
@@ -2823,13 +2339,7 @@ static void BuildReadingBottomSheet() {
         char font_selection[32];
         const bool tap_pick = st.settings.reader_tab == kTabSettings &&
                               st.settings.reader_settings_page == kSettingsTapZones && TapZonePickOpen();
-#if !CONFIG_METALIO_READER
-        const bool voice_picker = st.settings.reader_tab == kTabAudiobook && st.settings.audiobook_voice_picker;
-        const bool custom_timer_picker =
-            st.settings.reader_tab == kTabAudiobook && st.settings.audiobook_custom_timer_picker;
-#else
         constexpr bool voice_picker = false, custom_timer_picker = false;
-#endif
         const char* header_title = tap_pick ? LangString_BOOK_TAP_ZONES_PICK
                                    : voice_picker         ? LangString_BOOK_AUDIOBOOK_SELECT_VOICE
                                    : custom_timer_picker  ? LangString_BOOK_CUSTOM
@@ -2842,7 +2352,6 @@ static void BuildReadingBottomSheet() {
         }
         lv_event_cb_t reset = nullptr;
         if ((st.settings.reader_tab == 1 && !st.settings.font_multi) ||
-            (st.settings.reader_tab == kTabAudiobook && !voice_picker && !custom_timer_picker) ||
             (st.settings.reader_tab == kTabSettings && st.settings.reader_settings_page == kSettingsHome)) {
             reset = SettingsReset;
         } else if (st.settings.reader_tab == kTabSettings && st.settings.reader_settings_page == kSettingsTapZones &&
@@ -2854,21 +2363,6 @@ static void BuildReadingBottomSheet() {
                                  st.settings.reader_settings_page != kSettingsHome) ||
                                     voice_picker || custom_timer_picker,
                                 reset);
-#if !CONFIG_METALIO_READER
-        if (voice_picker) {
-            // 「共 N 种」与「选择音色」同一行垂直居中对齐。
-            if (auto catalog = AudiobookVoiceGetCatalog(); catalog && !catalog->voices.empty()) {
-                char count[32];
-                std::snprintf(count, sizeof(count), LangString_BOOK_AUDIOBOOK_VOICE_COUNT_FMT,
-                              static_cast<unsigned>(catalog->voices.size()));
-                const int title_x = UiSx(56);
-                const int title_w = static_cast<int>(
-                    ScreenMeasureTextWidth(UiFont(UiFontRole::TitleEmphasis), header_title));
-                auto* meta = SheetLabel(header, count, Book_ItemFont());
-                lv_obj_align(meta, LV_ALIGN_LEFT_MID, title_x + title_w + UiSx(12), 0);
-            }
-        }
-#endif
         if (st.settings.reader_tab == kTabBookmark && st.settings.bookmark_multi) {
             char count[32];
             std::snprintf(count, sizeof(count), LangString_BOOK_SELECTED_ITEMS_FMT,
@@ -2884,19 +2378,7 @@ static void BuildReadingBottomSheet() {
     st.settings.reader_sheet_body = body;
     lv_obj_set_pos(body, 0, header_h);
     lv_obj_set_style_pad_hor(body, UiSx(16), 0);
-#if !CONFIG_METALIO_READER
-    const bool voice_picker_body =
-        st.settings.reader_tab == kTabAudiobook && st.settings.audiobook_voice_picker;
-    // 音色列表上移一点：去掉上内边距，底边只留页码呼吸空间。
-    if (voice_picker_body) {
-        lv_obj_set_style_pad_top(body, 0, 0);
-        lv_obj_set_style_pad_bottom(body, UiSy(2), 0);
-    } else {
-        lv_obj_set_style_pad_ver(body, ReadingSheetBodyPadding(), 0);
-    }
-#else
     lv_obj_set_style_pad_ver(body, ReadingSheetBodyPadding(), 0);
-#endif
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(body, 0, 0);
     if (st.settings.reader_tab == kDurationTab) {
@@ -2912,28 +2394,6 @@ static void BuildReadingBottomSheet() {
         BuildSheetFonts(body);
     } else if (st.settings.reader_tab == kDurationTab) {
         BuildSheetDuration(body);
-#if !CONFIG_METALIO_READER
-    } else if (st.settings.reader_tab == kTabAudiobook) {
-        const int available = std::max<int>(1, lv_obj_get_content_height(sheet) - header_h - nav_h);
-        lv_obj_set_height(body, available);
-        if (st.settings.audiobook_voice_picker) {
-            BuildSheetAudiobookVoices(body);
-        } else if (st.settings.audiobook_custom_timer_picker) {
-            s_voice_list = nullptr;
-            BuildSheetAudiobookCustomTimer(body);
-            lv_obj_set_height(body, LV_SIZE_CONTENT);
-            lv_obj_update_layout(body);
-            if (lv_obj_get_height(body) <= available) {
-                Book_DisableScroll(body);
-                lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
-            }
-            lv_obj_set_height(body, available);
-        } else {
-            s_voice_list = nullptr;
-            BuildSheetAudiobook(body);
-            lv_obj_set_height(body, available);
-        }
-#endif
     } else if (st.settings.reader_tab == kTabBookmark) {
         BuildSheetBookmarks(body);
     } else {
@@ -3002,11 +2462,7 @@ static void BuildReadingBottomSheet() {
             LV_EVENT_DELETE, nullptr);
         const char* tabs[] = {LangString_BOOK_TOC, LangString_BOOK_FONT_TITLE, LangString_BOOK_AUDIOBOOK,
                               LangString_BOOK_BOOKMARKS, LangString_HOME_APP_SETTINGS};
-#if !CONFIG_METALIO_READER
-        const lv_image_dsc_t* icons[] = {SheetTocIcon(), SheetFontIcon(), SheetAudiobookIcon(), SheetBookmarkNavIcon(),
-#else
         const lv_image_dsc_t* icons[] = {SheetTocIcon(), SheetFontIcon(), nullptr, SheetBookmarkNavIcon(),
-#endif
                                          SheetSettingsIcon()};
         const int padding = LV_HOR_RES > LV_VER_RES ? 4 : UiSy(8);
         const int icon_edge =
@@ -3046,11 +2502,6 @@ static void BuildReadingBottomSheet() {
     lv_obj_update_layout(body);
     if (st.settings.reader_sheet_scroll) {
         int offset = st.settings.reader_scroll[st.settings.reader_tab];
-#if !CONFIG_METALIO_READER
-        if (st.settings.audiobook_voice_picker && st.settings.reader_sheet_scroll == s_voice_list) {
-            offset = st.settings.audiobook_voice_scroll;
-        }
-#endif
         const auto& pages = st.settings.reader_tab == 1 ? s_font_pages : s_toc_pages;
         if (pages.list == st.settings.reader_sheet_scroll) {
             offset = std::clamp(std::max(0, offset) / pages.stride, 0, pages.pages - 1) * pages.stride;
@@ -3059,12 +2510,6 @@ static void BuildReadingBottomSheet() {
         if (st.settings.reader_tab == 0 || st.settings.reader_tab == 1) {
             lv_obj_send_event(st.settings.reader_sheet_scroll, LV_EVENT_SCROLL, nullptr);
         }
-#if !CONFIG_METALIO_READER
-        if (st.settings.audiobook_voice_picker && st.settings.reader_sheet_scroll == s_voice_list) {
-            ScreenScrollbarShow(s_voice_list);
-            UpdateVoicePageLabel();
-        }
-#endif
     }
     s_live_body = body;
     s_live_tab = st.settings.reader_tab;
@@ -3111,12 +2556,11 @@ void ResizeReadingBottomSheet() {
                       ? header_h + (s_settings_body_height > 0 ? s_settings_body_height : LV_VER_RES) + nav_h +
                             2 * kReadingCardBorderWidth
                       : UiSy(430);
-    // 听书与字体面板同高，避免通屏留白
-    if (st.settings.reader_tab == 1 || st.settings.reader_tab == kTabAudiobook) {
+    if (st.settings.reader_tab == 1) {
         desired = std::max<int>(UiSy(440), header_h + FontGridBodyHeight() + nav_h + 2 * kReadingCardBorderWidth);
     }
     const int limit = compact ? LV_VER_RES * 3 / 5
-                      : full || st.settings.reader_tab == 1 || st.settings.reader_tab == kTabAudiobook
+                      : full || st.settings.reader_tab == 1
                           ? LV_VER_RES
                           : LV_VER_RES - (st.reader.status_h > 0 ? st.reader.status_h : 40);
     const int status_h = st.reader.status_h > 0 ? st.reader.status_h : 40;
@@ -3141,9 +2585,6 @@ void SelectReadingSheetTab(int tab) {
     }
     const auto& settings = Book_State().settings;
     if (tab != 1 && !(tab == kTabSettings && settings.reader_settings_page != kSettingsHome) &&
-#if !CONFIG_METALIO_READER
-        !(tab == kTabAudiobook && (settings.audiobook_voice_picker || settings.audiobook_custom_timer_picker)) &&
-#endif
         tab == settings.reader_tab && s_live_tab == tab && s_live_body &&
         s_live_body == settings.reader_sheet_body && lv_obj_is_valid(s_live_body) && s_live_width == LV_HOR_RES &&
         s_live_height == LV_VER_RES) {
@@ -3159,20 +2600,6 @@ void SelectReadingSheetTab(int tab) {
     Book_State().tap.tap_zone_pick_cell = -1;
     Book_State().settings.reader_tab = tab;
     // 再次点听书/切走其他页签时回到听书首页，与设置子页点当前页签回首页一致。
-#if !CONFIG_METALIO_READER
-    const bool close_voice_picker = Book_State().settings.audiobook_voice_picker;
-    Book_State().settings.audiobook_voice_picker = false;
-    Book_State().settings.audiobook_custom_timer_picker = false;
-    s_voice_list = nullptr;
-    s_voice_page_label = nullptr;
-    s_voice_row_h = 0;
-    s_voice_visible_rows = 0;
-    s_voice_total_rows = 0;
-    s_voice_scroll_to_selected = false;
-    if (close_voice_picker) {
-        BookAudiobookOnVoicePickerClosed();
-    }
-#endif
     if (tab == kTabSettings) {
         Book_State().settings.reader_settings_page = kSettingsHome;
     }
@@ -3346,57 +2773,6 @@ bool RefreshReadingSheetInPlace() {
     if (s_live_tab == 1) {
         return RefreshSheetFontControls();
     }
-#if !CONFIG_METALIO_READER
-    if (s_live_tab == kTabAudiobook) {
-        RefreshSwitchRows();
-        const int custom_minutes = std::clamp(AudiobookPrefsCustomTimerMinutes(), 1, kAudiobookTimerMaxMinutes);
-        for (auto& row : s_numeric_rows) {
-            if (row.option == kAdjustAudiobookSpeed) {
-                row.value = AudiobookPrefsSpeed();
-                UpdateNumericValue(row);
-                UpdateNumericBounds(row);
-            } else if (row.option == kAdjustAudiobookTimerHours) {
-                row.value = custom_minutes / 60;
-                UpdateNumericValue(row);
-                UpdateNumericBounds(row);
-            } else if (row.option == kAdjustAudiobookTimerMinutes) {
-                row.value = custom_minutes % 60;
-                UpdateNumericValue(row);
-                UpdateNumericBounds(row);
-            }
-        }
-        const bool custom_on = AudiobookPrefsTimerCustom();
-        const int timer_minutes = (custom_on ? -1 : AudiobookPrefsTimerMinutes());
-        for (const auto& binding : s_sheet_bindings) {
-            if (binding.event == SheetAudiobookTimer) {
-                if (binding.value == -1) {
-                    continue;
-                }
-                SetLiveSheetButton(binding.button, !custom_on && timer_minutes == binding.value);
-            }
-        }
-        if (s_audiobook_custom_timer_btn && lv_obj_is_valid(s_audiobook_custom_timer_btn)) {
-            lv_obj_set_style_bg_color(s_audiobook_custom_timer_btn,
-                                      custom_on ? UiColorForeground() : UiColorBackground(), 0);
-            const auto fg = custom_on ? UiColorBackground() : UiColorForeground();
-            if (auto* title = lv_obj_get_child(s_audiobook_custom_timer_btn, 0)) {
-                lv_obj_set_style_text_color(title, fg, 0);
-            }
-            if (s_audiobook_custom_timer_value && lv_obj_is_valid(s_audiobook_custom_timer_value)) {
-                const std::string text = FormatAudiobookCustomTimerText(AudiobookPrefsCustomTimerMinutes());
-                if (std::strcmp(lv_label_get_text(s_audiobook_custom_timer_value), text.c_str()) != 0) {
-                    lv_label_set_text(s_audiobook_custom_timer_value, text.c_str());
-                }
-                lv_obj_set_style_text_color(s_audiobook_custom_timer_value, fg, 0);
-                lv_obj_align(s_audiobook_custom_timer_value, LV_ALIGN_RIGHT_MID, -UiSx(12), 0);
-            }
-            if (custom_on) {
-                EpdRequestBlackEqualization();
-            }
-        }
-        return true;
-    }
-#endif
     if (s_live_tab != 0 && s_live_tab != kTabSettings && s_live_tab != kDurationTab) {
         return false;
     }
@@ -3498,16 +2874,6 @@ void ResetReadingSheetLiveRefs() {
     }
     s_font_pages = {};
     s_toc_pages = {};
-#if !CONFIG_METALIO_READER
-    s_voice_list = nullptr;
-    s_voice_catalog.reset();
-    s_voice_page_label = nullptr;
-    s_voice_row_h = 0;
-    s_voice_visible_rows = 0;
-    s_voice_total_rows = 0;
-    s_audiobook_custom_timer_btn = nullptr;
-    s_audiobook_custom_timer_value = nullptr;
-#endif
     s_numeric_rows.clear();
     s_switch_rows.clear();
     s_toc_list = nullptr;
@@ -3545,40 +2911,6 @@ static lv_obj_t* CreateReadingResetButton(lv_obj_t* header, lv_event_cb_t event)
     return reset;
 }
 
-#if !CONFIG_METALIO_READER
-bool BookAudiobookVoicePickerOpen() {
-    return Book_State().settings.audiobook_voice_picker;
-}
-
-void BookAudiobookCloseVoicePicker() {
-    auto& st = Book_State();
-    if (!st.settings.audiobook_voice_picker) {
-        return;
-    }
-    st.settings.audiobook_voice_picker = false;
-    s_voice_list = nullptr;
-    s_voice_page_label = nullptr;
-    s_voice_row_h = 0;
-    s_voice_visible_rows = 0;
-    s_voice_total_rows = 0;
-    s_voice_scroll_to_selected = false;
-    BookAudiobookOnVoicePickerClosed();
-    RebuildSettingsSheet();
-}
-
-bool BookAudiobookCustomTimerPickerOpen() {
-    return Book_State().settings.audiobook_custom_timer_picker;
-}
-
-void BookAudiobookCloseCustomTimerPicker() {
-    auto& st = Book_State();
-    if (!st.settings.audiobook_custom_timer_picker) {
-        return;
-    }
-    st.settings.audiobook_custom_timer_picker = false;
-    RebuildSettingsSheet();
-}
-#endif
 
 void BuildReadingSheetHeader(lv_obj_t* header, const char* header_title, lv_event_cb_t back_event, bool back_arrow,
                              lv_event_cb_t reset_event) {

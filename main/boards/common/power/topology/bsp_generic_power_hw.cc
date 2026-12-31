@@ -42,18 +42,6 @@ void power_hw_report_sleep_reset(void) {
     bsp_power_report_reset_common();
 }
 
-esp_err_t power_hw_pa_set(bool /*on*/) {
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
-esp_err_t power_hw_cellular_voice_route_set(bool /*cellular*/) {
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
-esp_err_t power_hw_bt_power_reset(void) {
-    return ESP_ERR_NOT_SUPPORTED;
-}
-
 esp_err_t power_hw_main_rail_set(bool on) {
     bsp_power_t* pwr = bsp_power_get();
     if (pwr != nullptr && pwr->ops != nullptr && pwr->ops->set_rail != nullptr) {

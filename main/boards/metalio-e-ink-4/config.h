@@ -17,11 +17,7 @@
 #define NT26_TX_PIN GPIO_NUM_12    // NT26 UART TX
 #define NT26_MRDY_PIN GPIO_NUM_21  // NT26 MRDY
 #define NT26_SRDY_PIN GPIO_NUM_5   // NT26 SRDY
-#if !CONFIG_METALIO_READER
-#define BOARD_HAS_CELLULAR_VOICE 1 // 4G 语音：扩展器 PA_SWITCH 高电平功放切到 4G 通话，低电平为蓝牙芯片；麦克风直连 NT26
-#else
 #define BOARD_HAS_CELLULAR_VOICE 0
-#endif
 #define BOARD_CELLULAR_HAS_EXTERNAL_SIM 1 // 是否装配外置 SIM 卡座
 #define BOARD_CELLULAR_INTERNAL_SIM_SLOT 1 // 内置 SIM 使用的模组通道
 

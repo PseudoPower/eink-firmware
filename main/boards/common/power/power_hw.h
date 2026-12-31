@@ -1,6 +1,6 @@
 /*
- * 低功耗硬件操作（PA / CPU / 供电 / 引脚保持 / 唤醒）。
- * 核心硬件机制委派 eink_bsp (bsp_power_get())，此处保留原厂 PA/蜂窝/蓝牙/网络协作适配层。
+ * 低功耗硬件操作（CPU / 供电 / 引脚保持 / 唤醒）。
+ * 核心硬件机制委派 eink_bsp (bsp_power_get())，此处保留纯 Wi-Fi 电子书固件的板级电源协作适配层。
  */
 #pragma once
 
@@ -51,15 +51,6 @@ void power_hw_boot_prepare(void);
 
 /** @brief 在USB枚举后补发启动诊断，由策略节拍调用 */
 void power_hw_report_sleep_reset(void);
-
-/** @brief 开关功放 PA */
-esp_err_t power_hw_pa_set(bool on);
-
-/** @brief 切换功放输入通路 */
-esp_err_t power_hw_cellular_voice_route_set(bool cellular);
-
-/** @brief 请求板级蓝牙电源复位；共享电源无法安全复位时返回不支持 */
-esp_err_t power_hw_bt_power_reset(void);
 
 /** @brief 设置网络电源策略状态，由板级实现处理共享电源约束 */
 esp_err_t power_hw_main_rail_set(bool on);

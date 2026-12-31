@@ -14,8 +14,6 @@
 #include <iot_button.h>
 #include "bsp_input.h"
 #include "bsp_power.h"
-#include "boards/common/audio/bluetooth/bluetooth_audio.h"
-#include "boards/common/bluetooth/ble_page_turner.h"
 #include "boards/common/io/IOExpander.hpp"
 #include "boards/common/input/input.h"
 #include "boards/common/power/power_hw.h"
@@ -45,38 +43,6 @@ static void EpdRstReleaseAfterLightSleep(void) {
     gpio_hold_dis(EPD_PIN_RST);
 }
 
-esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
-    auto& io = IOExpander::getInstance();
-    return io.isInitialized() ? io.setLevel(IOExpander::Pin::PA_SWITCH, cellular) : ESP_ERR_INVALID_STATE;
-}
-
-static void ResetAudioRouteToBluetooth() {
-    const esp_err_t err = power_hw_cellular_voice_route_set(false);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "operation=park_audio_route code=%d", int(err));
-    }
-}
-
-esp_err_t power_hw_pa_set(bool on) {
-    static bool known = false;
-    static bool last_on = false;
-    if (known && last_on == on) {
-        return ESP_OK;
-    }
-
-    auto& io = IOExpander::getInstance();
-    if (!io.isInitialized()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_err_t err = io.setLevel(IOExpander::Pin::PA, on);
-    if (err == ESP_OK) {
-        known = true;
-        last_on = on;
-        ESP_LOGI(TAG, "PA %s", on ? "on" : "off");
-    }
-    return err;
-}
-
 bool power_hw_main_rail_is_on(void) {
     return s_main_rail_known && s_main_rail_on;
 }
@@ -100,9 +66,6 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
     const bool falling = !on && (!s_main_rail_known || s_main_rail_on);
 
     if (falling) {
-#if !CONFIG_METALIO_READER
-        BluetoothAudio_OnPowerOff();
-#endif
         power_hw_network_prepare_off();
     }
 
@@ -110,11 +73,6 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "MAIN_PWR %s failed: %s", on ? "on" : "off", esp_err_to_name(err));
         if (falling) {
-#if !CONFIG_METALIO_READER
-            BluetoothAudio_OnPowerRestored();
-            BluetoothAudio_RequestModeInit();
-#endif
-            ESP_LOGW(TAG, "MAIN_PWR off failed after cellular teardown; re-init");
             power_hw_network_restored(true);
         }
         return err;
@@ -125,10 +83,6 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
     ESP_LOGD(TAG, "MAIN_PWR %s", on ? "on" : "off");
 
     if (rising && reinit_peripherals_on_rise) {
-#if !CONFIG_METALIO_READER
-        BluetoothAudio_OnPowerRestored();
-        BluetoothAudio_RequestModeInit();
-#endif
         power_hw_network_restored(true);
     }
     return ESP_OK;
@@ -143,8 +97,7 @@ static bsp_err_t PreparePowerOffHook(void) {
     if (!io.isInitialized()) {
         return BSP_ERR_INVALID_STATE;
     }
-    power_hw_pa_set(false);
-    ResetAudioRouteToBluetooth();
+    (void)io.setLevel(IOExpander::Pin::PA, false);
     esp_err_t err_main = MainRailSetImpl(true, false);
     esp_err_t err_sock = io.setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, true);
     if (err_sock != ESP_OK || err_main != ESP_OK) {
@@ -220,11 +173,6 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
 #if defined(CONFIG_ESP_CONSOLE_UART_NUM) && (CONFIG_ESP_CONSOLE_UART_NUM >= 0)
     uart_wait_tx_idle_polling(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
 #endif
-#if !CONFIG_METALIO_READER
-    if (!BlePageTurnerPrepareSleep()) {
-        return BSP_ERR_INVALID_STATE;
-    }
-#endif
     EpdRstHoldForLightSleep();
 
     const bsp_charger_ops_t* charger = bsp_charger_get_ops();
@@ -299,11 +247,6 @@ esp_err_t power_hw_sd_restore(void) {
 static bool s_standby_rails_prepared = false;
 
 static bsp_err_t StandbyRailsParkHook(void) {
-    const esp_err_t err = power_hw_pa_set(false);
-    if (err != ESP_OK) {
-        return bsp_err_from_esp(err);
-    }
-    ResetAudioRouteToBluetooth();
     if (!s_standby_rails_prepared) {
         power_hw_network_prepare_off();
         s_standby_rails_prepared = true;
@@ -344,11 +287,6 @@ void power_hw_register_topology_hooks(void) {
         .power_off = nullptr,  // 由 eink_bsp/boards/metalio_eink4/board_power.cc 直接经 TCA9555 执行
     };
     bsp_power_register_board_hooks(&kHooks);
-}
-
-esp_err_t power_hw_bt_power_reset(void) {
-    ESP_LOGW(TAG, "BT hardware reset unsupported on this board");
-    return ESP_ERR_NOT_SUPPORTED;
 }
 
 uint32_t power_hw_take_key_wake_latch(void) {

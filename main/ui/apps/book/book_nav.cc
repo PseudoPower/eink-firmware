@@ -10,7 +10,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lvgl.h>
-#include "business/conversation/conversation_presentation.h"
 #include "sysmgmt/tasks/task_executor.h"
 #include "ui/apps/book/book_nav.h"
 #include "infra/diagnostics/firmware_memory.h"
@@ -21,7 +20,6 @@
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/display_orient.h"
 #include "ui/common/runtime/haptic_feedback.h"
-#include "ui/apps/assistant/assistant_screen.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/apps/book/cover/book_cover_workers.h"
 #include "ui/apps/book/book_geom.h"
@@ -38,8 +36,6 @@
 #include "ui/apps/book/reader/book_reader_body.h"
 #include "ui/apps/book/reader/book_reader_orient.h"
 #include "ui/apps/book/reader/book_reader_overlay.h"
-#include "ui/apps/book/settings/book_audiobook_ctrl.h"
-#include "business/audiobook/audiobook_session.h"
 #include "business/reader/book_reader_prefs.h"
 #include "ui/apps/book/reader/book_toc_footer.h"
 #include "ui/apps/book/settings/book_font_multi.h"
@@ -465,9 +461,6 @@ void WarnReaderWorkersBusy(const char* where) {
 }
 
 void ReleaseReaderSessionForLeave() {
-#if !CONFIG_METALIO_READER
-    BookAudiobookLeaveReader();
-#endif
     CancelReaderPageWork();
     EndReadingTimeTracking();
     StopReaderAutoOrient();
@@ -569,14 +562,6 @@ lv_obj_t* ResumeReaderScreen() {
     return CreateReaderScreen(st.shelf.books[static_cast<size_t>(st.shelf.selected)]);
 }
 
-#if !CONFIG_METALIO_READER
-void RequestOpenAssistantFromReader() {
-    if (!ScreenLvAsyncUrgent(OpenAssistantFromReaderAsync)) {
-        ESP_LOGW(TAG, "assistant navigation queue full");
-    }
-}
-#endif
-
 void OpenReadingWallpaper() {
     ScreenNavigateTo(WallpaperScreen::CreateForReading, ResumeReadingSettings);
 }
@@ -650,18 +635,6 @@ void GoHomeFromBookAsync(void* /*user_data*/) {
     CancelBookDetails();
     ScreenRequestHome();
 }
-
-#if !CONFIG_METALIO_READER
-void OpenAssistantFromReaderAsync(void* /*user_data*/) {
-    if (ConversationPresentation::IsActive()) {
-        ESP_LOGI(TAG, "assistant from reader: already active");
-        return;
-    }
-    HapticPulseIfEnabled();
-    ESP_LOGI(TAG, "assistant from reader -> ScreenNavigateTo (resume via .pos)");
-    ScreenNavigateTo(AssistantScreen::Create);
-}
-#endif
 
 void CancelListCoverFill() {
     auto& st = Book_State();
@@ -756,9 +729,6 @@ static void PublishReaderPage(std::unique_ptr<ReaderPageResult> output) {
             ReaderAutoTurnPageMoved();
             pending_direction = moved;
             prefetch_direction = moved;
-#if !CONFIG_METALIO_READER
-            BookAudiobookNotifyPageChanged(AudiobookSessionWantsResume());
-#endif
         }
         // 跨章更换分页文件；同章页面可以继续接管已有游标。
         if (result->kind == BookNavKind::kDelta && moved && old_position.chapter == position.chapter) {
@@ -835,9 +805,6 @@ static void PublishReaderPage(std::unique_ptr<ReaderPageResult> output) {
 }
 
 void PollReaderPageWork() {
-#if !CONFIG_METALIO_READER
-    BookAudiobookPoll();
-#endif
     PollReaderAutoTurn();
     static FirmwareCacheReclaimer reclaimer(ReclaimReaderPrefetch, nullptr);
     std::lock_guard<std::recursive_mutex> cache_lock(prefetch_mutex);
