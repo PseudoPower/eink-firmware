@@ -6,8 +6,9 @@
 struct TtfRuntime;
 
 enum class TtfRuntimeUse {
-    Reader, // 阅读正文，保留分页步进及大容量位图缓存
-    SystemUi, // 系统界面，紧凑缓存且不长期占用 SD 文件句柄
+    Reader,        // 阅读正文，保留分页步进及大容量位图缓存
+    ReaderCompact, // 阅读次级字号（标题/脚注），紧凑缓存以控制多槽位 PSRAM 占用
+    SystemUi,      // 系统界面，紧凑缓存且不长期占用 SD 文件句柄
 };
 
 /** @brief 打开按需渲染的 TTF/OTF 字体；失败返回空指针。 */

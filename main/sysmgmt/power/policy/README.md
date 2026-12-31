@@ -238,13 +238,13 @@ Key scanning resumes only after input configuration and baseline sampling succee
 | 板型 | 模式 | 特定场景 | 活跃 | 空闲 |
 |---|---|---|---|---|
 | 470 | 性能 | 320 MHz | 320 MHz | 320 MHz |
-| 470 | 正常 | 320 MHz | 320 MHz | 53 MHz |
-| 470 | 省电 | 320 MHz | 160 MHz | 53 MHz |
+| 470 | 正常 | 320 MHz | 320 MHz | 160 MHz |
+| 470 | 省电 | 320 MHz | 160 MHz | 160 MHz |
 | 397 | 性能 | 240 MHz | 240 MHz | 240 MHz |
 | 397 | 正常 | 240 MHz | 240 MHz | 80 MHz |
 | 397 | 省电 | 240 MHz | 80 MHz | 80 MHz |
 
-`BOARD_CPU_PERFORMANCE_MHZ`、`BOARD_CPU_NORMAL_MHZ`、`BOARD_CPU_SAVING_MHZ` 提供频率，`BOARD_CPU_MODE_DEFAULT` 指定默认模式。397的空闲频率下限为80 MHz；470使用ESP32-S31的53 MHz档。
+`BOARD_CPU_PERFORMANCE_MHZ`、`BOARD_CPU_NORMAL_MHZ`、`BOARD_CPU_SAVING_MHZ` 提供频率，`BOARD_CPU_MODE_DEFAULT` 指定默认模式。397的空闲频率下限为80 MHz；470因 200 MHz OCT PSRAM 在 CPU < 150 MHz 时会触发在线 MSPI 降频/时序热切，空闲频率下限为160 MHz。
 
 优先级为特定场景高于活跃，活跃高于空闲。性能模式仍进行状态仲裁，三个状态的目标频率相同。
 

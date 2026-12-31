@@ -36,7 +36,7 @@ constexpr size_t kGlyphScratchDim = 128u;
 constexpr size_t kGlyphScratchHalf = kGlyphScratchDim * kGlyphScratchDim; /* 16 KiB */
 constexpr size_t kGlyphScratchBytes = kGlyphScratchHalf * 2u;             /* 32 KiB: draw + unpack */
 constexpr size_t kScratchTaskSlots = 3u;
-constexpr size_t kMaxVectorSlots = 3u;
+constexpr size_t kMaxVectorSlots = 6u;
 
 /* Ensure single_fontpack.py retains 25@2 & 30@2 glyphs for all ibreader,
  * ibr_ui_lvgl, and weread-app declarative UI labels on 470-reader-single builds. */
@@ -111,6 +111,7 @@ struct FaceWrap {
     const lv_font_t      *fallback_font = nullptr;
     TtfRuntime           *ttf = nullptr;
     bool                  uses_book_ef = false;
+    bool                  is_dynamic = false;
     rd_face_t             face{};
 };
 
@@ -130,12 +131,13 @@ struct BookFaceCacheEntry {
     const rd_face_t *face = nullptr;
 };
 
-constexpr size_t kBookFaceCacheSlots = 4u;
+constexpr size_t kBookFaceCacheSlots = 8u;
 
 }  // namespace
 
 struct ibr_pal_font_esp32_s {
     std::mutex        lock;
+    std::mutex        scratch_lock;
     uint32_t          tick = 0u;
     std::atomic<bool> sd_suspended{false};
     bool              owns_book_ef = false;
@@ -163,7 +165,7 @@ namespace {
 
 uint8_t *AcquireTaskScratch(ibr_pal_font_esp32_t *p) {
     const TaskHandle_t self = xTaskGetCurrentTaskHandle();
-    std::lock_guard<std::mutex> guard(p->lock);
+    std::lock_guard<std::mutex> guard(p->scratch_lock);
     for (size_t i = 0u; i < kScratchTaskSlots; ++i) {
         if (p->scratch[i].owner == self && p->scratch[i].buf != nullptr) {
             p->scratch[i].lru = ++p->scratch_tick;
@@ -201,6 +203,10 @@ int16_t FaceMeasureAdvance(void *raw_ctx, uint32_t codepoint) {
     auto *w = static_cast<FaceWrap *>(raw_ctx);
     if (w == nullptr) {
         return 14;
+    }
+    std::unique_lock<std::mutex> guard;
+    if (w->is_dynamic && w->parent != nullptr) {
+        guard = std::unique_lock<std::mutex>(w->parent->lock);
     }
     const lv_font_t *primary = (w->layout_font != nullptr) ? w->layout_font : w->render_font;
     lv_font_glyph_dsc_t gdsc{};
@@ -248,7 +254,14 @@ bool FaceGetGlyph(void *raw_ctx, uint32_t codepoint, rd_glyph_t *out) {
     }
     std::memset(out, 0, sizeof(*out));
     auto *w = static_cast<FaceWrap *>(raw_ctx);
-    if (w == nullptr || w->parent == nullptr || w->render_font == nullptr) {
+    if (w == nullptr || w->parent == nullptr) {
+        return false;
+    }
+    std::unique_lock<std::mutex> guard;
+    if (w->is_dynamic) {
+        guard = std::unique_lock<std::mutex>(w->parent->lock);
+    }
+    if (w->render_font == nullptr) {
         return false;
     }
 
@@ -369,10 +382,15 @@ bool FacePrewarm(void *raw_ctx, const char *utf8, size_t len) {
     if (w == nullptr || utf8 == nullptr || len == 0u) {
         return true;
     }
-    if (w->ttf != nullptr) {
+    std::vector<uint32_t> codepoints;
+    bool decoded_codepoints = false;
+    auto ensure_codepoints = [&]() {
+        if (decoded_codepoints) {
+            return;
+        }
+        decoded_codepoints = true;
         try {
             std::vector<uint8_t> seen(65536u / 8u, 0u);
-            std::vector<uint32_t> codepoints;
             codepoints.reserve(512u);
             const auto *bytes = reinterpret_cast<const uint8_t *>(utf8);
             size_t pos = 0u;
@@ -393,10 +411,24 @@ bool FacePrewarm(void *raw_ctx, const char *utf8, size_t len) {
                     codepoints.push_back(cp);
                 }
             }
-            if (!codepoints.empty()) {
-                (void)TtfRuntimePrewarmAdvances(w->ttf, codepoints.data(), codepoints.size(), nullptr);
-            }
         } catch (...) {
+            codepoints.clear();
+        }
+    };
+
+    /* Pre-decode UTF-8 before acquiring p->lock for vector TTF slots (pointer comparison is immutable). */
+    if (w->parent == nullptr || w != &w->parent->book_ef) {
+        ensure_codepoints();
+    }
+
+    std::unique_lock<std::mutex> guard;
+    if (w->is_dynamic && w->parent != nullptr) {
+        guard = std::unique_lock<std::mutex>(w->parent->lock);
+    }
+    if (w->ttf != nullptr) {
+        ensure_codepoints();
+        if (!codepoints.empty()) {
+            (void)TtfRuntimePrewarmAdvances(w->ttf, codepoints.data(), codepoints.size(), nullptr);
         }
         return true;
     }
@@ -410,13 +442,15 @@ bool FacePrewarm(void *raw_ctx, const char *utf8, size_t len) {
 void InitFaceWrap(FaceWrap *w, ibr_pal_font_esp32_t *parent,
                   const lv_font_t *render_font, const lv_font_t *layout_font,
                   const lv_font_t *fallback_font, uint16_t nominal_px,
-                  uint8_t real_styles, TtfRuntime *ttf = nullptr, bool uses_book_ef = false) {
+                  uint8_t real_styles, TtfRuntime *ttf = nullptr,
+                  bool uses_book_ef = false, bool is_dynamic = false) {
     w->parent        = parent;
     w->render_font   = render_font;
     w->layout_font   = (layout_font != nullptr) ? layout_font : render_font;
     w->fallback_font = fallback_font;
     w->ttf           = ttf;
     w->uses_book_ef  = uses_book_ef;
+    w->is_dynamic    = is_dynamic;
 
     const int lh = (render_font != nullptr && render_font->line_height > 0)
                  ? static_cast<int>(render_font->line_height)
@@ -442,6 +476,14 @@ void InitFaceWrap(FaceWrap *w, ibr_pal_font_esp32_t *parent,
     w->face.ctx             = w;
 }
 
+void ClearResolveCacheForFaceLocked(ibr_pal_font_esp32_t *p, const rd_face_t *face) {
+    for (size_t i = 0u; i < kBookFaceCacheSlots; ++i) {
+        if (face == nullptr || p->resolve_cache[i].face == face) {
+            p->resolve_cache[i] = BookFaceCacheEntry{};
+        }
+    }
+}
+
 void CloseVectorSlotsLocked(ibr_pal_font_esp32_t *p, bool sd_only) {
     for (size_t i = 0u; i < kMaxVectorSlots; ++i) {
         auto &sl = p->vec_slots[i];
@@ -451,6 +493,12 @@ void CloseVectorSlotsLocked(ibr_pal_font_esp32_t *p, bool sd_only) {
         if (sd_only && sl.is_rom) {
             continue;
         }
+        ClearResolveCacheForFaceLocked(p, &sl.wrap.face);
+        /* Reset wrap pointers to the immutable Flash fallback BEFORE closing TtfRuntime
+         * so any caller still holding &sl.wrap.face can never dereference freed memory. */
+        sl.wrap.ttf         = nullptr;
+        sl.wrap.render_font = sl.wrap.fallback_font;
+        sl.wrap.layout_font = sl.wrap.fallback_font;
         if (sl.ttf != nullptr) {
             TtfRuntimeClose(sl.ttf);
             sl.ttf = nullptr;
@@ -467,11 +515,15 @@ const rd_face_t *ResolveVectorFace(ibr_pal_font_esp32_t *p, const char *path,
                                    const lv_font_t *fallback_lv) {
     const uint16_t clamped_px = static_cast<uint16_t>(std::clamp<int>(want_px, 20, 80));
     std::lock_guard<std::mutex> guard(p->lock);
+    bool any_in_use = false;
     for (size_t i = 0u; i < kMaxVectorSlots; ++i) {
         auto &sl = p->vec_slots[i];
-        if (sl.in_use && sl.is_rom == is_rom && sl.size_px == clamped_px && sl.path == path) {
-            sl.lru_tick = ++p->tick;
-            return &sl.wrap.face;
+        if (sl.in_use) {
+            any_in_use = true;
+            if (sl.is_rom == is_rom && sl.size_px == clamped_px && sl.path == path) {
+                sl.lru_tick = ++p->tick;
+                return &sl.wrap.face;
+            }
         }
     }
 
@@ -486,40 +538,66 @@ const rd_face_t *ResolveVectorFace(ibr_pal_font_esp32_t *p, const char *path,
         }
     }
 
+    const bool is_primary = (p->active_font_size_px != 0u)
+                          ? (clamped_px == p->active_font_size_px)
+                          : !any_in_use;
+    const TtfRuntimeUse runtime_use = is_primary ? TtfRuntimeUse::Reader : TtfRuntimeUse::ReaderCompact;
+
     const int64_t t_open_start = esp_timer_get_time();
     TtfRuntime *ttf = nullptr;
     if (is_rom) {
-        ttf = TtfRuntimeOpen(kRomFontFile, static_cast<int>(clamped_px), TtfRuntimeUse::Reader);
+        ttf = TtfRuntimeOpen(kRomFontFile, static_cast<int>(clamped_px), runtime_use);
     } else {
         SdAccessTransaction tx;
         if (!tx || SdAccessIsQuiescing()) {
             return nullptr;
         }
-        ttf = TtfRuntimeOpen(path, static_cast<int>(clamped_px), TtfRuntimeUse::Reader);
+        ttf = TtfRuntimeOpen(path, static_cast<int>(clamped_px), runtime_use);
     }
     if (ttf == nullptr) {
         return nullptr;
     }
-    ESP_LOGI(kTag, "open_ttf size=%u rom=%d us=%lld",
+    ESP_LOGI(kTag, "open_ttf size=%u rom=%d compact=%d us=%lld",
              static_cast<unsigned>(clamped_px),
              is_rom ? 1 : 0,
+             is_primary ? 0 : 1,
              static_cast<long long>(esp_timer_get_time() - t_open_start));
 
-    size_t victim = 0u;
+    size_t victim = kMaxVectorSlots;
     for (size_t i = 0u; i < kMaxVectorSlots; ++i) {
         if (!p->vec_slots[i].in_use) {
             victim = i;
             break;
         }
-        if (p->vec_slots[i].lru_tick < p->vec_slots[victim].lru_tick) {
-            victim = i;
+    }
+    if (victim == kMaxVectorSlots) {
+        /* Prefer evicting a non-primary (heading/footnote) slot so rd_layout's cached
+         * normal_face pointer (active_font_size_px) is never evicted mid-chapter. */
+        size_t fallback_victim = 0u;
+        for (size_t i = 0u; i < kMaxVectorSlots; ++i) {
+            if (p->vec_slots[i].lru_tick < p->vec_slots[fallback_victim].lru_tick) {
+                fallback_victim = i;
+            }
+            const bool slot_is_primary = (p->active_font_size_px != 0u &&
+                                          p->vec_slots[i].size_px == p->active_font_size_px);
+            if (!slot_is_primary &&
+                (victim == kMaxVectorSlots || p->vec_slots[i].lru_tick < p->vec_slots[victim].lru_tick)) {
+                victim = i;
+            }
+        }
+        if (victim == kMaxVectorSlots) {
+            victim = fallback_victim;
         }
     }
     auto &sl = p->vec_slots[victim];
     if (sl.in_use) {
-        p->resolve_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        ClearResolveCacheForFaceLocked(p, &sl.wrap.face);
+        sl.wrap.ttf         = nullptr;
+        sl.wrap.render_font = fallback_lv;
+        sl.wrap.layout_font = fallback_lv;
         if (sl.ttf != nullptr) {
             TtfRuntimeClose(sl.ttf);
+            sl.ttf = nullptr;
         }
     }
     sl.in_use   = true;
@@ -529,7 +607,7 @@ const rd_face_t *ResolveVectorFace(ibr_pal_font_esp32_t *p, const char *path,
     sl.path     = path;
     sl.ttf      = ttf;
     InitFaceWrap(&sl.wrap, p, TtfRuntimeFont(ttf), TtfRuntimeLayoutFont(ttf),
-                 fallback_lv, clamped_px, 0u, ttf, false);
+                 fallback_lv, clamped_px, 0u, ttf, false, true);
     return &sl.wrap.face;
 }
 
@@ -667,7 +745,7 @@ const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
             if (bf != nullptr && bf != UiFont()) {
                 InitFaceWrap(&p->book_ef, p, bf, BookLayoutFont(), fallback_lv,
                              static_cast<uint16_t>(bf->line_height > 4 ? bf->line_height - 4 : 30),
-                             0u, nullptr, true);
+                             0u, nullptr, true, true);
                 return LogBookFace(p, &p->book_ef.face, "ef", want);
             }
         }
@@ -707,6 +785,10 @@ ikb_err_t ibr_pal_font_esp32_create(ibr_pal_font_esp32_t **out_fonts) {
         return IKB_ERR_NOMEM;
     }
     auto *p = new (raw) ibr_pal_font_esp32_t();
+    p->book_ef.is_dynamic = true;
+    for (size_t i = 0u; i < kMaxVectorSlots; ++i) {
+        p->vec_slots[i].wrap.is_dynamic = true;
+    }
 
     const lv_font_t *ui_default = UiFont(UiFontRole::Body);
     const lv_font_t *fp_30 = fontpack_lv_font_get(30, 2);
@@ -741,9 +823,13 @@ void ibr_pal_font_esp32_destroy(ibr_pal_font_esp32_t *fonts) {
         std::lock_guard<std::mutex> guard(fonts->lock);
         CloseVectorSlotsLocked(fonts, false);
         if (fonts->owns_book_ef) {
+            fonts->book_ef.render_font  = fonts->ui_normal.render_font;
+            fonts->book_ef.layout_font  = fonts->ui_normal.render_font;
+            fonts->book_ef.uses_book_ef = false;
             ReleaseBookFont(false);
             fonts->owns_book_ef = false;
         }
+        std::lock_guard<std::mutex> scratch_guard(fonts->scratch_lock);
         for (size_t i = 0u; i < kScratchTaskSlots; ++i) {
             if (fonts->scratch[i].buf != nullptr) {
                 heap_caps_free(fonts->scratch[i].buf);
@@ -810,6 +896,10 @@ void ibr_pal_font_esp32_suspend_sd(ibr_pal_font_esp32_t *fonts) {
     fonts->resolve_epoch.fetch_add(1u, std::memory_order_acq_rel);
     CloseVectorSlotsLocked(fonts, true);
     if (fonts->owns_book_ef) {
+        ClearResolveCacheForFaceLocked(fonts, &fonts->book_ef.face);
+        fonts->book_ef.render_font  = fonts->ui_normal.render_font;
+        fonts->book_ef.layout_font  = fonts->ui_normal.render_font;
+        fonts->book_ef.uses_book_ef = false;
         ReleaseBookFont(false);
         fonts->owns_book_ef = false;
     }

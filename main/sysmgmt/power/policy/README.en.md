@@ -236,13 +236,13 @@ The user mode and CPU work state are separate. Frequency values are maintained o
 | Board | Mode | Critical | Active | Idle |
 |---|---|---|---|---|
 | 470 | Performance | 320 MHz | 320 MHz | 320 MHz |
-| 470 | Normal | 320 MHz | 320 MHz | 53 MHz |
-| 470 | Power saving | 320 MHz | 160 MHz | 53 MHz |
+| 470 | Normal | 320 MHz | 320 MHz | 160 MHz |
+| 470 | Power saving | 320 MHz | 160 MHz | 160 MHz |
 | 397 | Performance | 240 MHz | 240 MHz | 240 MHz |
 | 397 | Normal | 240 MHz | 240 MHz | 80 MHz |
 | 397 | Power saving | 240 MHz | 80 MHz | 80 MHz |
 
-`BOARD_CPU_PERFORMANCE_MHZ`, `BOARD_CPU_NORMAL_MHZ` and `BOARD_CPU_SAVING_MHZ` supply the values; `BOARD_CPU_MODE_DEFAULT` selects the default mode. The 397's minimum idle frequency is 80 MHz. The 470 uses the ESP32-S31's 53 MHz configuration.
+`BOARD_CPU_PERFORMANCE_MHZ`, `BOARD_CPU_NORMAL_MHZ` and `BOARD_CPU_SAVING_MHZ` supply the values; `BOARD_CPU_MODE_DEFAULT` selects the default mode. The 397's minimum idle frequency is 80 MHz. The 470 keeps its idle floor at 160 MHz so the ESP32-S31 avoids live 200 MHz OCT PSRAM MSPI speed/timing hot-switching below 150 MHz.
 
 Critical work takes precedence over active work, which takes precedence over idle. Performance mode still tracks states even though all three frequencies are equal.
 

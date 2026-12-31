@@ -182,9 +182,11 @@
 #define BOARD_CHARGE_CURRENT_DEFAULT_MA 1000               // 默认充电电流，毫安
 
 // CPU 频率档位与射频边界
+// ESP32-S31 + 200MHz OCT PSRAM 在 CPU < 150MHz（IDF clk_utils.c: freq*4 < 200*3）时会触发
+// mspi_timing_change_speed_mode_cache_safe 在线热切 PSRAM 时钟/DQS；空闲档保持 160MHz 避开热切。
 #define BOARD_CPU_PERFORMANCE_MHZ {320, 320, 320} // 性能模式：特定场景、活跃、空闲，MHz
-#define BOARD_CPU_NORMAL_MHZ {320, 320, 53}       // 正常模式：特定场景、活跃、空闲，MHz
-#define BOARD_CPU_SAVING_MHZ {320, 160, 53}       // 省电模式：特定场景、活跃、空闲，MHz
+#define BOARD_CPU_NORMAL_MHZ {320, 320, 160}      // 正常模式：特定场景、活跃、空闲，MHz
+#define BOARD_CPU_SAVING_MHZ {320, 160, 160}      // 省电模式：特定场景、活跃、空闲，MHz
 #define BOARD_WIFI_MAX_TX_POWER 48  // Wi-Fi 发射功率上限，0 不覆盖各模式原有配置，单位 0.25dBm
 
 #endif /* METALIO_E_INK4_PLUS_CONFIG_H */

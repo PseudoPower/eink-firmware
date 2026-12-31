@@ -7,6 +7,7 @@
 #include <new>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/idf_additions.h>
@@ -74,7 +75,8 @@ struct TtfRuntimeRequest {
 };
 
 struct TtfRuntime {
-    bool system_ui = false;                                // 系统界面使用较小的可选缓存
+    bool system_ui = false;                                // 系统界面使用按需打开的 SD 读取策略
+    bool compact_cache = false;                            // 紧凑位图缓存且跳过 128 KiB BMP 步进表
     lv_font_t font{};                                       // 提供给正文渲染和 LVGL 的字体
     lv_font_t layout_font{};                                // 仅提供准确步进的分页字体视图
     uint16_t* advances = nullptr;                           // BMP 步进缓存，可选 PSRAM 128 KiB
@@ -363,7 +365,7 @@ static void CopyFontBitmapRows(const FT_Bitmap& source, uint8_t* destination, si
 
 static bool RenderBitmap(TtfRuntime& font, uint32_t glyph, lv_draw_buf_t* output) {
     if (!font.pixels && font.reclaimer) {
-        const size_t budget = font.system_ui ? kUiBitmapBudget : kBitmapMinimum;
+        const size_t budget = font.compact_cache ? kUiBitmapBudget : kBitmapMinimum;
         FirmwarePrefetchScope cache(budget);
         if (cache.Valid()) {
             std::lock_guard<std::mutex> budget_lock(firmware_psram_budget_mutex);
@@ -540,8 +542,15 @@ static void Worker(void* context) {
     auto& font = *static_cast<TtfRuntime*>(context);
     TtfRuntimeRequest* request = nullptr;
     while (xQueueReceive(font.queue, &request, portMAX_DELAY) == pdTRUE) {
+        const bool closing = request->operation == TtfRuntimeOperation::kClose;
         request->ok = Execute(font, *request);
         xSemaphoreGive(font.done);
+        if (closing) {
+            // Park off-CPU after finishing xSemaphoreGive(done) so TtfRuntimeClose
+            // observes eSuspended and deletes this task without racing on freed PSRAM.
+            vTaskSuspend(nullptr);
+            break;
+        }
     }
     vTaskDeleteWithCaps(nullptr);
 }
@@ -707,6 +716,7 @@ TtfRuntime* TtfRuntimeOpen(const char* path, int size_px, TtfRuntimeUse use, int
         return nullptr;
     }
     const bool system_ui = use == TtfRuntimeUse::SystemUi;
+    const bool compact_cache = system_ui || use == TtfRuntimeUse::ReaderCompact;
     const size_t working_bytes = sizeof(TtfRuntime) + kMetricCount * sizeof(TtfRuntimeMetric) +
                                  kBitmapCount * sizeof(TtfRuntimeBitmap) + kWorkerStack;
     FirmwareMemoryDemand demand(working_bytes + 512 * 1024);
@@ -721,6 +731,7 @@ TtfRuntime* TtfRuntimeOpen(const char* path, int size_px, TtfRuntimeUse use, int
         return nullptr;
     }
     font->system_ui = system_ui;
+    font->compact_cache = compact_cache;
     font->metrics = static_cast<TtfRuntimeMetric*>(
         FirmwareAllocatePsram(kMetricCount * sizeof(TtfRuntimeMetric)));
     font->bitmaps = static_cast<TtfRuntimeBitmap*>(
@@ -756,8 +767,8 @@ TtfRuntime* TtfRuntimeOpen(const char* path, int size_px, TtfRuntimeUse use, int
     }
     {
         std::lock_guard<std::mutex> budget_lock(firmware_psram_budget_mutex);
-        font->bitmap_budget = system_ui ? kUiBitmapBudget : kBitmapMinimum;
-        if (!system_ui && FirmwarePsramCanAllocate(kBitmapBudget)) {
+        font->bitmap_budget = compact_cache ? kUiBitmapBudget : kBitmapMinimum;
+        if (!compact_cache && FirmwarePsramCanAllocate(kBitmapBudget)) {
             font->bitmap_budget = kBitmapBudget;
         }
         if (FirmwarePsramCanAllocate(font->bitmap_budget)) {
@@ -767,7 +778,7 @@ TtfRuntime* TtfRuntimeOpen(const char* path, int size_px, TtfRuntimeUse use, int
         if (!font->pixels) {
             font->bitmap_budget = 0;
         }
-        if (!system_ui && FirmwarePsramCanAllocate(kAdvanceCount * sizeof(uint16_t))) {
+        if (!compact_cache && FirmwarePsramCanAllocate(kAdvanceCount * sizeof(uint16_t))) {
             font->advances = static_cast<uint16_t*>(
                 heap_caps_malloc(kAdvanceCount * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
@@ -797,21 +808,43 @@ void TtfRuntimeClose(TtfRuntime* font) {
         return;
     }
     font->reclaimer.reset();
-    if (font->task) {
-        TtfRuntimeRequest request{TtfRuntimeOperation::kClose};
-        Send(*font, request);
-        vTaskDeleteWithCaps(font->task);
+    {
+        std::lock_guard<std::mutex> lock(font->mutex);
+        if (font->task) {
+            TtfRuntimeRequest request{TtfRuntimeOperation::kClose};
+            if (Send(*font, request)) {
+                // Worker runs on Core 0 and parks via vTaskSuspend(nullptr) right after
+                // xSemaphoreGive(font.done). Wait until it has fully left the CPU before
+                // deleting its task/queue/semaphore and freeing PSRAM.
+                if (xPortGetCoreID() != 0) {
+                    for (int spin = 0; spin < 40 && eTaskGetState(font->task) != eSuspended; ++spin) {
+                        esp_rom_delay_us(25);
+                    }
+                }
+                while (eTaskGetState(font->task) != eSuspended) {
+                    vTaskDelay(1);
+                }
+            }
+            vTaskDeleteWithCaps(font->task);
+            font->task = nullptr;
+        }
+        if (font->queue) {
+            vQueueDelete(font->queue);
+            font->queue = nullptr;
+        }
+        if (font->done) {
+            vSemaphoreDelete(font->done);
+            font->done = nullptr;
+        }
+        heap_caps_free(font->advances);
+        font->advances = nullptr;
+        heap_caps_free(font->metrics);
+        font->metrics = nullptr;
+        heap_caps_free(font->bitmaps);
+        font->bitmaps = nullptr;
+        heap_caps_free(font->pixels);
+        font->pixels = nullptr;
     }
-    if (font->queue) {
-        vQueueDelete(font->queue);
-    }
-    if (font->done) {
-        vSemaphoreDelete(font->done);
-    }
-    heap_caps_free(font->advances);
-    heap_caps_free(font->metrics);
-    heap_caps_free(font->bitmaps);
-    heap_caps_free(font->pixels);
     font->~TtfRuntime();
     heap_caps_free(font);
 }
