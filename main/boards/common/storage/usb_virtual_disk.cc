@@ -41,8 +41,10 @@
 #include "config.h"
 
 #endif
+#include "bsp_storage.h"
+#include "drivers/storage/sdmmc_driver.h"
 #if CONFIG_IDF_TARGET_ESP32S31
-#include "boards/common/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
 
 #endif
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -890,6 +892,23 @@ UsbVirtualDisk& UsbVirtualDisk::GetInstance() {
     return instance;
 }
 
+static bsp_err_t MscHookEnable(void* /*ctx*/) {
+    auto& vd = UsbVirtualDisk::GetInstance();
+    if (!vd.IsGadgetActive() && !s_want_active.load(std::memory_order_relaxed)) {
+        vd.Toggle();
+    }
+    return BSP_OK;
+}
+
+static bsp_err_t MscHookDisable(void* /*ctx*/) {
+    UsbVirtualDisk::GetInstance().DisableIfActive();
+    return BSP_OK;
+}
+
+static bool MscHookIsActive(void* /*ctx*/) {
+    return UsbVirtualDisk::GetInstance().IsGadgetActive();
+}
+
 void UsbVirtualDisk::Init() {
     std::lock_guard<std::mutex> lock(s_usb_work_mu);
     if (s_inited.load()) {
@@ -900,6 +919,15 @@ void UsbVirtualDisk::Init() {
     #endif
     s_usb_req_queue = xQueueCreateStatic(1, sizeof(UsbVirtualDiskUsbReq), s_usb_queue_bytes, &s_usb_queue_storage);
     s_inited.store(true);
+    if (bsp_sdmmc_ctx_t* sd_ctx = bsp_sdmmc_get_active_ctx(); sd_ctx != nullptr) {
+        const bsp_storage_msc_hooks_t hooks = {
+            .enable = MscHookEnable,
+            .disable = MscHookDisable,
+            .is_active = MscHookIsActive,
+            .ctx = nullptr,
+        };
+        bsp_sdmmc_register_msc_hooks(sd_ctx, &hooks);
+    }
 }
 
 bool UsbVirtualDisk::IsSupported() const {

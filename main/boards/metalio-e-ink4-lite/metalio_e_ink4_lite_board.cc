@@ -10,8 +10,10 @@
 #include "boards/common/board/dual_network_board.h"
 #include "drivers/bus/peripheral_i2c_bus.h"
 #include "boards/common/haptics/vibration.h"
+#include "bsp_input.h"
 #include "boards/common/input/buttons/gpio/gpio_button_input.h"
-#include "boards/common/input/touch/cst816s/touch_input.h"
+#include "drivers/touch/bsp_input_common.h"
+#include "drivers/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
@@ -24,7 +26,7 @@
 #include "config.h"
 #include "lite_power.h"
 #include "ui/common/drawing/adapter/ssd1677/display_setup.h"
-#include "epd_panel.h"
+#include "drivers/display/ssd1677/epd_panel.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "infra/ota/resources_upgrade.h"
 #include "infra/storage/sd_paths.h"
@@ -62,23 +64,7 @@ static esp_err_t PrepareBtChip(esp_err_t probe) {
 }
 
 static void InitializeBoardStorage() {
-    // microSD pin2 = CD/DAT3：1-bit 模式下不走数据线，但必须为高，否则卡易进 SPI。
-    // ESP32-S3 GPIO46 仅输入，无法推挽拉高，用内部上拉（板级有外拉更好）。
-    gpio_config_t dat3_cfg = {
-        .pin_bit_mask = BIT64(SDMMC_DAT3_PIN),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t dat3_ret = gpio_config(&dat3_cfg);
-    if (dat3_ret != ESP_OK) {
-        ESP_LOGW("SdBoot", "SD DAT3/CD GPIO%d pull-up config failed: %s", static_cast<int>(SDMMC_DAT3_PIN),
-                 esp_err_to_name(dat3_ret));
-    } else {
-        ESP_LOGD("SdBoot", "SD DAT3/CD GPIO%d input+pullup (idle high)", static_cast<int>(SDMMC_DAT3_PIN));
-    }
-
+    SdCardManager::GetInstance().PrepareBootPins();
     if (!SdCardManager::GetInstance().Mount()) {
         ESP_LOGW("SdBoot", "SD card not mounted at boot (card may be absent)");
     } else {
@@ -147,6 +133,27 @@ public:
         InitializeBoardRtc(PeripheralI2cBus_PowerBus());
         EpdPanel_Init(&panel_io_, &panel_);
         LitePowerBindPanel(panel_, TouchInput_AfterWake);
+        static const bsp_input_board_hooks_t kLiteInputHooks = {
+            .is_key_pressed = [](bsp_key_t key, void*) -> bool {
+                if (key != BSP_KEY_VOL_UP && key != BSP_KEY_VOL_DOWN) {
+                    return false;
+                }
+                uint8_t level = 1u;
+                const auto pin = (key == BSP_KEY_VOL_UP) ? IOExpander::Pin::VOLUME_UP : IOExpander::Pin::VOLUME_DOWN;
+                return IOExpander::getInstance().getLevel(pin, &level) == ESP_OK && level == 0u;
+            },
+            .touch_sleep = nullptr,
+            .touch_wake = [](void*) -> bsp_err_t {
+                const esp_err_t err = LiteWakeTouch();
+                if (err == ESP_OK) {
+                    TouchInput_AfterWake();
+                }
+                return bsp_err_from_esp(err);
+            },
+            .after_touch_wake = [](void*) { TouchInput_AfterWake(); },
+            .ctx = nullptr,
+        };
+        bsp_input_common_register_board_hooks(&kLiteInputHooks);
         touch_ = nullptr;
         const bool touch_ok = (touch_input_init(i2c_bus_, &touch_) == ESP_OK);
         // 显示创建和资源映射前，安装固件附带的资源镜像。
@@ -192,11 +199,22 @@ public:
 
     /** @brief 使触摸控制器进入休眠。 */
     esp_err_t TouchEnterSleep() override {
+        if (touch_ == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        bsp_input_t* inp = bsp_input_get();
+        if (inp != nullptr && inp->ops != nullptr && inp->ops->sleep != nullptr) {
+            return inp->ops->sleep(inp->ctx) == BSP_OK ? ESP_OK : ESP_FAIL;
+        }
         return touch_input_enter_sleep(touch_);
     }
 
     /** @brief 通过扩展引脚复位触摸控制器。 */
     esp_err_t TouchWakeByReset() override {
+        bsp_input_t* inp = bsp_input_get();
+        if (inp != nullptr && inp->ops != nullptr && inp->ops->wake != nullptr) {
+            return inp->ops->wake(inp->ctx) == BSP_OK ? ESP_OK : ESP_FAIL;
+        }
         const esp_err_t err = LiteWakeTouch();
         if (err == ESP_OK) {
             TouchInput_AfterWake();

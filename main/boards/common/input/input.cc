@@ -3,29 +3,43 @@
 #include <freertos/queue.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include "bsp_input.h"
+#include "drivers/touch/bsp_input_common.h"
 #include "input.h"
 
 static std::atomic<InputActivityCallback> s_activity_callback{nullptr};
 static std::atomic<bool> s_standby{false};
-struct StandbyPress {
-    int64_t down_us;
-    int64_t up_us;
-};
 
-static portMUX_TYPE s_press_lock = portMUX_INITIALIZER_UNLOCKED;
-static StandbyPress s_presses[InputKeyCount] = {};
-static std::atomic<unsigned> s_sampling_pause_depth{0};  // 作用域共同持有的采样暂停引用
+static bsp_key_t InputKeyToBspKey(InputKey key) {
+    switch (key) {
+        case InputKeyBoot:       return BSP_KEY_BOOT;
+        case InputKeyPower:      return BSP_KEY_POWER;
+        case InputKeyVolumeUp:   return BSP_KEY_VOL_UP;
+        case InputKeyVolumeDown: return BSP_KEY_VOL_DOWN;
+        default:                 return BSP_KEY_MAX;
+    }
+}
 
 InputSamplingPause::InputSamplingPause() {
-    s_sampling_pause_depth.fetch_add(1, std::memory_order_acq_rel);
+    if (bsp_input_t* inp = bsp_input_get();
+        inp != nullptr && inp->ops != nullptr && inp->ops->set_sampling_paused != nullptr) {
+        (void)inp->ops->set_sampling_paused(inp->ctx, true);
+    } else {
+        (void)bsp_input_common_set_sampling_paused(true);
+    }
 }
 
 InputSamplingPause::~InputSamplingPause() {
-    s_sampling_pause_depth.fetch_sub(1, std::memory_order_acq_rel);
+    if (bsp_input_t* inp = bsp_input_get();
+        inp != nullptr && inp->ops != nullptr && inp->ops->set_sampling_paused != nullptr) {
+        (void)inp->ops->set_sampling_paused(inp->ctx, false);
+    } else {
+        (void)bsp_input_common_set_sampling_paused(false);
+    }
 }
 
 bool InputSamplingPaused() {
-    return s_sampling_pause_depth.load(std::memory_order_acquire) != 0;
+    return bsp_input_common_is_sampling_paused();
 }
 
 static std::atomic<bool> s_overflow{false};  // 界面需取消遗失的松手手势
@@ -42,11 +56,7 @@ void InputSetActivityCallback(InputActivityCallback callback) {
 
 void InputSetStandby(bool standby) {
     if (standby) {
-        portENTER_CRITICAL(&s_press_lock);
-        for (auto& press : s_presses) {
-            press = {};
-        }
-        portEXIT_CRITICAL(&s_press_lock);
+        bsp_input_common_clear_standby_presses();
     }
     s_standby.store(standby, std::memory_order_release);
 }
@@ -56,43 +66,27 @@ bool InputIsStandby() {
 }
 
 bool InputHasStandbyKey() {
-    bool pending = false;
-    portENTER_CRITICAL(&s_press_lock);
-    for (const auto& press : s_presses) {
-        pending |= press.down_us != 0;
-    }
-    portEXIT_CRITICAL(&s_press_lock);
-    return pending;
+    return bsp_input_common_has_standby_press();
 }
 
 bool InputTakeStandbyPress(InputKey key, int64_t* held_us) {
     if (static_cast<unsigned>(key) >= InputKeyCount || held_us == nullptr) {
         return false;
     }
-    portENTER_CRITICAL(&s_press_lock);
-    const StandbyPress press = s_presses[key];
-    s_presses[key] = {};
-    portEXIT_CRITICAL(&s_press_lock);
-    if (!press.down_us) {
-        return false;
+    const bsp_key_t bsp_key = InputKeyToBspKey(key);
+    if (bsp_input_t* inp = bsp_input_get();
+        inp != nullptr && inp->ops != nullptr && inp->ops->take_standby_press_us != nullptr) {
+        return inp->ops->take_standby_press_us(inp->ctx, bsp_key, held_us);
     }
-    *held_us = (press.up_us ? press.up_us : esp_timer_get_time()) - press.down_us;
-    return true;
+    return bsp_input_common_take_standby_press_us(bsp_key, held_us);
 }
 
 bool InputPostEvent(InputKey key, InputAction action) {
     // 先记录边沿，待机收尾期间完成的按压也能按实际时长分发。
     if ((action == InputPressDown || action == InputPressUp) &&
         static_cast<unsigned>(key) < InputKeyCount && InputIsStandby()) {
-        const int64_t now = esp_timer_get_time();
-        portENTER_CRITICAL(&s_press_lock);
-        auto& press = s_presses[key];
-        if (action == InputPressDown) {
-            press = {now, 0};
-        } else if (press.down_us && !press.up_us) {
-            press.up_us = now;
-        }
-        portEXIT_CRITICAL(&s_press_lock);
+        bsp_input_common_record_standby_edge(InputKeyToBspKey(key), action == InputPressDown,
+                                             esp_timer_get_time());
     }
     if (auto callback = s_activity_callback.load(std::memory_order_acquire)) {
         callback(key, action);

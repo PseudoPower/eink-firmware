@@ -12,18 +12,18 @@
 #include <freertos/task.h>
 #include "sysmgmt/power/policy/power_policy.h"
 #include "infra/tasks/task_create.h"
-#include "boards/common/display/epdiy/epd_highlevel.h"
-#include "boards/common/display/epdiy/epdiy.h"
-#include "boards/common/display/epdiy/waveforms/my_waveform.h"
+#include "drivers/display/epdiy/epd_highlevel.h"
+#include "drivers/display/epdiy/epdiy.h"
+#include "drivers/display/epdiy/waveforms/my_waveform.h"
 #include "ui/common/drawing/adapter/epd_refresh.h"
 #include "boards/common/bus/flash_access.h"
-#include "boards/common/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
 #include "boards/common/display/frontlight.h"
-#include "boards/common/input/touch/ft6336u/touch_input.h"
+#include "drivers/touch/ft6336u/touch_input.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/sd_log_writer.h"
 #include "infra/storage/settings.h"
-#include "epd_panel.h"
+#include "drivers/display/epdiy/epd_panel.h"
 #include "ui/common/drawing/display.h"
 #include "ui/common/drawing/display_orient.h"
 #include "ui/common/drawing/font/font_loader.h"
@@ -34,7 +34,7 @@
 #include "config.h"
 
 extern "C" {
-#include "boards/common/display/epdiy/output_lcd/lcd_driver.h"
+#include "drivers/display/epdiy/output_lcd/lcd_driver.h"
 }
 #if defined(CONFIG_IDF_TARGET_ESP32S31)
 extern "C" bool epd_pixel_order_selftest(void);

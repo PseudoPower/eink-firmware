@@ -12,6 +12,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <iot_button.h>
+#include "bsp_input.h"
 #include "bsp_power.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/bluetooth/ble_page_turner.h"
@@ -23,13 +24,13 @@
 #include "boards/common/storage/sd_access.h"
 #include "config.h"
 #include "drivers/power/bsp_power_common.h"
+#include "drivers/touch/bsp_input_common.h"
 #include "infra/storage/key_bindings.h"
 
 static const char* TAG = "PowerHw";
 
 static bool s_main_rail_known = false;
 static bool s_main_rail_on = false;
-static std::atomic<uint32_t> s_key_wake_latch{0};
 
 static void EpdRstHoldForLightSleep(void) {
     gpio_set_level(EPD_PIN_RST, 1);
@@ -237,12 +238,12 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
 
     const bool boot_low = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
     const bool power_low = gpio_get_level(POWER_BUTTON_GPIO) == 0;
-    uint32_t latch = (boot_low ? 1u : 0u) | (power_low ? 2u : 0u);
+    uint32_t bsp_mask = (boot_low ? (1u << BSP_KEY_BOOT) : 0u) | (power_low ? (1u << BSP_KEY_POWER) : 0u);
     uint8_t level = 1;
     auto& io = IOExpander::getInstance();
-    if (io.getLevel(IOExpander::Pin::VOLUME_UP, &level) == ESP_OK && level == 0) latch |= 1u << 2;
-    if (io.getLevel(IOExpander::Pin::VOLUME_DOWN, &level) == ESP_OK && level == 0) latch |= 1u << 3;
-    s_key_wake_latch.store(latch);
+    if (io.getLevel(IOExpander::Pin::VOLUME_UP, &level) == ESP_OK && level == 0) bsp_mask |= (1u << BSP_KEY_VOL_UP);
+    if (io.getLevel(IOExpander::Pin::VOLUME_DOWN, &level) == ESP_OK && level == 0) bsp_mask |= (1u << BSP_KEY_VOL_DOWN);
+    bsp_input_common_record_wake_key_mask(bsp_mask);
     gpio_wakeup_disable(BOOT_BUTTON_GPIO);
     gpio_wakeup_disable(POWER_BUTTON_GPIO);
     gpio_wakeup_disable(IO_EXPANDER_INT_GPIO);
@@ -267,7 +268,6 @@ void power_hw_report_sleep_reset(void) {
 }
 
 static bool s_sd_parked = false;
-static bool s_sd_restore_needed = false;
 
 esp_err_t power_hw_sd_park(void) {
     if (s_sd_parked) {
@@ -276,10 +276,8 @@ esp_err_t power_hw_sd_park(void) {
     if (!SdAccessIsIdle()) {
         return ESP_ERR_INVALID_STATE;
     }
-    auto& sd = SdCardManager::GetInstance();
-    s_sd_restore_needed = sd.IsMounted();
-    if (s_sd_restore_needed && !sd.Unmount()) {
-        ESP_LOGE(TAG, "standby SD unmount failed");
+    if (!SdCardManager::GetInstance().ParkForSleep()) {
+        ESP_LOGE(TAG, "standby SD park failed");
         return ESP_FAIL;
     }
     s_sd_parked = true;
@@ -290,8 +288,8 @@ esp_err_t power_hw_sd_restore(void) {
     if (!s_sd_parked) {
         return ESP_OK;
     }
-    if (s_sd_restore_needed && !SdCardManager::GetInstance().Mount()) {
-        ESP_LOGE(TAG, "standby SD remount failed");
+    if (!SdCardManager::GetInstance().RestoreFromSleep()) {
+        ESP_LOGE(TAG, "standby SD restore failed");
         return ESP_FAIL;
     }
     s_sd_parked = false;
@@ -354,5 +352,17 @@ esp_err_t power_hw_bt_power_reset(void) {
 }
 
 uint32_t power_hw_take_key_wake_latch(void) {
-    return s_key_wake_latch.exchange(0);
+    uint32_t bsp_mask = 0u;
+    if (bsp_input_t* inp = bsp_input_get();
+        inp != nullptr && inp->ops != nullptr && inp->ops->take_wake_key_mask != nullptr) {
+        bsp_mask = inp->ops->take_wake_key_mask(inp->ctx);
+    } else {
+        bsp_mask = bsp_input_common_take_wake_key_mask();
+    }
+    uint32_t legacy = 0u;
+    if (bsp_mask & (1u << BSP_KEY_BOOT)) legacy |= (1u << InputKeyBoot);
+    if (bsp_mask & (1u << BSP_KEY_POWER)) legacy |= (1u << InputKeyPower);
+    if (bsp_mask & (1u << BSP_KEY_VOL_UP)) legacy |= (1u << InputKeyVolumeUp);
+    if (bsp_mask & (1u << BSP_KEY_VOL_DOWN)) legacy |= (1u << InputKeyVolumeDown);
+    return legacy;
 }

@@ -10,22 +10,24 @@
 #include <esp_sleep.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include "bsp_input.h"
 #include "bsp_power.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/audio/bluetooth/simple_uart.hpp"
 #include "boards/common/bluetooth/ble_page_turner.h"
 #include "boards/common/bus/flash_access.h"
-#include "boards/common/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/input/buttons/io_expander/expander_button_input.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
+#include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/sd_access.h"
-#include "boards/common/storage/sdmmc/sdmmc_storage.h"
 #include "config.h"
 #include "drivers/power/bsp_power_common.h"
+#include "drivers/touch/bsp_input_common.h"
 #include "infra/storage/key_bindings.h"
 #include "soc/esp32s31/s31_sleep.h"
 
@@ -44,7 +46,6 @@ static constexpr int kUsjReviveWaitConnectedMs = 800;
 static std::atomic<int> s_main_rail_state{-1};  // -1=未知，0=关闭，1=开启；策略与联网任务共享
 static bool s_sd_parked = false;
 static bool s_standby_rails_prepared = false;  // 首次断电尝试后登记，退出待机或关机绘图前恢复
-static std::atomic<uint32_t> s_key_wake_latch{0};
 
 void power_hw_report_sleep_reset(void) {
     S31SleepReportReset();
@@ -122,10 +123,9 @@ esp_err_t power_hw_sd_park(void) {
     if (!SdAccessIsQuiescing() || !SdAccessIsIdle()) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!SdmmcStorage_HoldPinsLow()) {
+    if (!SdCardManager::GetInstance().ParkForSleep()) {
         return ESP_FAIL;
     }
-    SdmmcStorage_LatchForSleep();
     s_sd_parked = true;
     return ESP_OK;
 }
@@ -138,12 +138,12 @@ esp_err_t power_hw_sd_restore(void) {
     if (!s_sd_parked) {
         return ESP_OK;
     }
-    const bool mounted = SdmmcStorage_Init();
-    if (mounted) {
+    const bool restored = SdCardManager::GetInstance().RestoreFromSleep();
+    if (restored) {
         s_sd_parked = false;
     }
     ReviveUsjAfterSdRestore();
-    return mounted ? ESP_OK : ESP_FAIL;
+    return restored ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
@@ -376,7 +376,7 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
             return bsp_err_from_esp(boot_error);
         }
         if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
-            s_key_wake_latch.store(1u << InputKeyBoot);
+            bsp_input_common_record_wake_key_mask(1u << BSP_KEY_BOOT);
             SleepAbort("abort light sleep: BOOT pressed", applied);
             return BSP_ERR_ABORTED;
         }
@@ -412,15 +412,15 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
                            (esp_sleep_get_wakeup_causes() & (1u << ESP_SLEEP_WAKEUP_GPIO));
     const bool boot_low = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
     bool power_low = false;
-    uint32_t key_latch = (boot_low || boot_woke) ? (1u << InputKeyBoot) : 0u;
+    uint32_t bsp_wake_mask = (boot_low || boot_woke) ? (1u << BSP_KEY_BOOT) : 0u;
     uint8_t wake_port = 0xFF;
     if (epd_board_adapter_ioexp_read_port(1, &wake_port)) {
         power_low = !(wake_port & (1u << (EPD_IO_POWER & 7)));
-        if (power_low) key_latch |= 1u << 1;
-        if (!(wake_port & (1u << (EPD_IO_VOL_UP & 7)))) key_latch |= 1u << 2;
-        if (!(wake_port & (1u << (EPD_IO_VOL_DOWN & 7)))) key_latch |= 1u << 3;
+        if (power_low) bsp_wake_mask |= (1u << BSP_KEY_POWER);
+        if (!(wake_port & (1u << (EPD_IO_VOL_UP & 7)))) bsp_wake_mask |= (1u << BSP_KEY_VOL_UP);
+        if (!(wake_port & (1u << (EPD_IO_VOL_DOWN & 7)))) bsp_wake_mask |= (1u << BSP_KEY_VOL_DOWN);
     }
-    s_key_wake_latch.store(key_latch);
+    bsp_input_common_record_wake_key_mask(bsp_wake_mask);
     if (boot_armed) {
         gpio_wakeup_disable(BOOT_BUTTON_GPIO);
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
@@ -475,5 +475,17 @@ void power_hw_register_topology_hooks(void) {
 }
 
 uint32_t power_hw_take_key_wake_latch(void) {
-    return s_key_wake_latch.exchange(0);
+    uint32_t bsp_mask = 0u;
+    if (bsp_input_t* inp = bsp_input_get();
+        inp != nullptr && inp->ops != nullptr && inp->ops->take_wake_key_mask != nullptr) {
+        bsp_mask = inp->ops->take_wake_key_mask(inp->ctx);
+    } else {
+        bsp_mask = bsp_input_common_take_wake_key_mask();
+    }
+    uint32_t legacy = 0u;
+    if (bsp_mask & (1u << BSP_KEY_BOOT)) legacy |= (1u << InputKeyBoot);
+    if (bsp_mask & (1u << BSP_KEY_POWER)) legacy |= (1u << InputKeyPower);
+    if (bsp_mask & (1u << BSP_KEY_VOL_UP)) legacy |= (1u << InputKeyVolumeUp);
+    if (bsp_mask & (1u << BSP_KEY_VOL_DOWN)) legacy |= (1u << InputKeyVolumeDown);
+    return legacy;
 }

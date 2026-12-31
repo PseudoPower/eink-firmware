@@ -8,8 +8,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <driver/gpio.h>
-#include <driver/ledc.h>
 #include <esp_log.h>
+#include "bsp_frontlight.h"
 #include "sysmgmt/tasks/task_executor.h"
 #include "frontlight.h"
 #include "config.h"
@@ -17,12 +17,6 @@
 
 #define TAG "frontlight"
 
-#define FL_LEDC_MODE LEDC_LOW_SPEED_MODE
-#define FL_LEDC_TIMER LEDC_TIMER_0
-#define FL_CH_COOL LEDC_CHANNEL_0
-#define FL_CH_WARM LEDC_CHANNEL_1
-#define FL_LEDC_RES LEDC_TIMER_10_BIT
-#define FL_DUTY_MAX 1023
 #define FL_STEP_US (5 * 1000)  // 与参考 Backlight 一致：每 5ms 步进 1
 
 static_assert(BOARD_FRONTLIGHT_MAX_OUTPUT_PERCENT >= 0 && BOARD_FRONTLIGHT_MAX_OUTPUT_PERCENT <= 100,
@@ -225,7 +219,14 @@ void Frontlight::ForceAllLow() {
     // 只把占空比/电平拉到 0，不拆 LEDC 矩阵；否则退出待机 Restore 无法再亮
     brightness_ = 0;
     target_brightness_ = 0;
-    ApplyOutput(0);
+    if (drive_mode_ == FrontlightDriveMode::kPwm) {
+        if (bsp_frontlight_t* bsp_fl = bsp_frontlight_get();
+            bsp_fl != nullptr && bsp_fl->ops != nullptr && bsp_fl->ops->force_off != nullptr) {
+            (void)bsp_fl->ops->force_off(bsp_fl->ctx);
+        }
+    } else {
+        ApplyOutput(0);
+    }
     ESP_LOGI(TAG, "force all low");
 }
 
@@ -244,36 +245,13 @@ void Frontlight::OnTransitionTimer() {
 
 bool Frontlight::SetupHardware() {
     if (drive_mode_ == FrontlightDriveMode::kPwm) {
-        const ledc_timer_config_t timer = {
-            .speed_mode = FL_LEDC_MODE,
-            .duty_resolution = FL_LEDC_RES,
-            .timer_num = FL_LEDC_TIMER,
-            .freq_hz = freq_hz_,
-            .clk_cfg = LEDC_AUTO_CLK,
-        };
-        if (ledc_timer_config(&timer) != ESP_OK) {
-            ESP_LOGE(TAG, "ledc_timer_config fail");
+        bsp_frontlight_t* bsp_fl = bsp_frontlight_get();
+        if (bsp_fl == nullptr || bsp_fl->ops == nullptr || bsp_fl->ops->init == nullptr) {
+            ESP_LOGE(TAG, "bsp_frontlight unavailable");
             return false;
         }
-
-        ledc_channel_config_t ch = {
-            .gpio_num = cool_pin_,
-            .speed_mode = FL_LEDC_MODE,
-            .channel = FL_CH_COOL,
-            .intr_type = LEDC_INTR_DISABLE,
-            .timer_sel = FL_LEDC_TIMER,
-            .duty = 0,
-            .hpoint = 0,
-            .flags = {.output_invert = 0},
-        };
-        if (ledc_channel_config(&ch) != ESP_OK) {
-            ESP_LOGE(TAG, "ledc cool channel fail");
-            return false;
-        }
-        ch.channel = FL_CH_WARM;
-        ch.gpio_num = warm_pin_;
-        if (ledc_channel_config(&ch) != ESP_OK) {
-            ESP_LOGE(TAG, "ledc warm channel fail");
+        if (bsp_fl->ops->init(bsp_fl->ctx) != BSP_OK) {
+            ESP_LOGE(TAG, "bsp_frontlight init fail");
             return false;
         }
         return true;
@@ -300,14 +278,17 @@ void Frontlight::TeardownHardware() {
         return;
     }
     if (drive_mode_ == FrontlightDriveMode::kPwm) {
-        ledc_stop(FL_LEDC_MODE, FL_CH_COOL, 0);
-        ledc_stop(FL_LEDC_MODE, FL_CH_WARM, 0);
+        if (bsp_frontlight_t* bsp_fl = bsp_frontlight_get();
+            bsp_fl != nullptr && bsp_fl->ops != nullptr && bsp_fl->ops->deinit != nullptr) {
+            (void)bsp_fl->ops->deinit(bsp_fl->ctx);
+        }
+        return;
     }
     gpio_reset_pin(cool_pin_);
     gpio_reset_pin(warm_pin_);
 }
 
-void Frontlight::ApplyOutput(uint8_t brightness) {
+void __attribute__((noinline)) Frontlight::ApplyOutput(uint8_t brightness) {
     if (output_deferred_) {
         brightness = 0;
     }
@@ -315,13 +296,20 @@ void Frontlight::ApplyOutput(uint8_t brightness) {
     const bool warm_on = (cct_ == FrontlightCct::kWarm || cct_ == FrontlightCct::kBoth);
 
     if (drive_mode_ == FrontlightDriveMode::kPwm) {
-        const uint32_t duty = (FL_DUTY_MAX * brightness * BOARD_FRONTLIGHT_MAX_OUTPUT_PERCENT) / 10000;
-        const uint32_t cool_mix = std::min<unsigned>(100, 2 * (100 - warmth_));
-        const uint32_t warm_mix = std::min<unsigned>(100, 2 * warmth_);
-        ledc_set_duty(FL_LEDC_MODE, FL_CH_COOL, cool_on ? duty * cool_mix / 100 : 0);
-        ledc_update_duty(FL_LEDC_MODE, FL_CH_COOL);
-        ledc_set_duty(FL_LEDC_MODE, FL_CH_WARM, warm_on ? duty * warm_mix / 100 : 0);
-        ledc_update_duty(FL_LEDC_MODE, FL_CH_WARM);
+        bsp_frontlight_t* bsp_fl = bsp_frontlight_get();
+        if (bsp_fl == nullptr || bsp_fl->ops == nullptr || bsp_fl->ops->set_output == nullptr) {
+            return;
+        }
+        uint8_t eff_brightness = brightness;
+        uint8_t eff_warmth = warmth_;
+        if (cct_ == FrontlightCct::kOff) {
+            eff_brightness = 0;
+        } else if (cct_ == FrontlightCct::kCool) {
+            eff_warmth = 0;
+        } else if (cct_ == FrontlightCct::kWarm) {
+            eff_warmth = 100;
+        }
+        (void)bsp_fl->ops->set_output(bsp_fl->ctx, eff_brightness, eff_warmth);
         return;
     }
 

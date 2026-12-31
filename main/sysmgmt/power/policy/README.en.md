@@ -26,7 +26,7 @@ Standby is a software state. The MCU enters light sleep through `esp_light_sleep
 | [lv_adapter_epdiy.cc](../../../ui/common/drawing/adapter/epdiy/lv_adapter_epdiy.cc) | Standby-frame submission, physical-refresh completion, submission freezing, touch-sampling pause, and frontlight restoration |
 | [s31_sleep/](../../../boards/common/power/s31_sleep) | SDK sleep compatibility, MPLL/PSRAM clock handoff, and retained RTC diagnostics |
 
-The board [config.h](../../../boards/metalio-e-ink4-plus/config.h) owns pin, bus, and power-control definitions. The [board display/power implementation](../../../boards/common/display/epdiy/panel/epd_board_adapter.c) owns rail and pin-hold operations. The standby pin-configuration section below records directions, levels, and holds; board sources remain authoritative for pin definitions.
+The board [config.h](../../../boards/metalio-e-ink4-plus/config.h) owns pin, bus, and power-control definitions. The [board display/power implementation](../../../../components/eink_bsp/drivers/display/epdiy/panel/epd_board_adapter.c) owns rail and pin-hold operations. The standby pin-configuration section below records directions, levels, and holds; board sources remain authoritative for pin definitions.
 
 Wi-Fi pause/resume and transfer AP ownership share `infra/network/wifi_radio.*`. Idle suspension and actual standby are distinct: only standby blocks new AP requests. Restoration respects the user switch and retains failed cleanup state for retry.
 
@@ -129,7 +129,7 @@ The following maps the active definitions in `config.h` to operations in `power_
 | Cellular UART / handshake | TX = GPIO58; RX = GPIO59; MRDY = GPIO60; SRDY = GPIO3 | During standby parking, retains P14 power and stops modem/UHCI, disables SRDY interrupt/GPIO wake, restores MRDY sleep-select, and calls `gpio_reset_pin()` on all four pins. It does not drive the group low or add holds. GPIO reset defaults depend on the SDK. | The cellular recovery worker recreates UART/handshake/networking on user exit, not on timer wakes. The global variant has no active cellular board and skips this handling. |
 | Analog switch | ANA_SW = GPIO36 | The current sleep sequence makes no additional change; previous routing remains. It is not an implemented standby power-removal action. | Retains routing until the relevant feature changes it. |
 
-Implementation: [SD/CNNT](../../../boards/common/storage/sdmmc/sdmmc_storage.cc), [shared I²C](../../../boards/common/bus/i2c/shared_i2c_bus.c), [frontlight](../../../boards/common/display/frontlight.cc), [I²S release](../../../boards/common/audio/bluetooth/bt_audio_codec.cc), and [cellular pin cleanup](../../../boards/common/board/uart_eth_modem.cc).
+Implementation: [SD/CNNT](../../../../components/eink_bsp/drivers/storage/sdmmc_driver.cc), [shared I²C](../../../../components/eink_bsp/drivers/bus/shared_i2c_bus.c), [frontlight](../../../boards/common/display/frontlight.cc), [I²S release](../../../boards/common/audio/bluetooth/bt_audio_codec.cc), and [cellular pin cleanup](../../../boards/common/board/uart_eth_modem.cc).
 
 ### TCA9555: directions, latches, and power controls
 

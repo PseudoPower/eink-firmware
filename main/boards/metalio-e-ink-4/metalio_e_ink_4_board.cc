@@ -11,8 +11,10 @@
 #include "drivers/bus/peripheral_i2c_bus.h"
 #include "boards/common/camera/uvc/uvc_still_camera.h"
 #include "boards/common/haptics/vibration.h"
+#include "bsp_input.h"
 #include "boards/common/input/buttons/gpio/gpio_button_input.h"
-#include "boards/common/input/touch/cst816s/touch_input.h"
+#include "drivers/touch/bsp_input_common.h"
+#include "drivers/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
 #include "drivers/io_expander/tca95xx/tca95xx_driver.h"
 #include "boards/common/monitor/system_monitor.h"
@@ -25,7 +27,7 @@
 #include "boards/common/storage/usb_virtual_disk.h"
 #include "config.h"
 #include "ui/common/drawing/adapter/ssd1677/display_setup.h"
-#include "epd_panel.h"
+#include "drivers/display/ssd1677/epd_panel.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "infra/ota/resources_upgrade.h"
 #include "infra/storage/sd_paths.h"
@@ -88,23 +90,7 @@ static void InitializeBoardRtc(const power_i2c_t* bus) {
 }
 
 static void InitializeBoardStorage() {
-    // microSD pin2 = CD/DAT3：1-bit 模式下不走数据线，但必须为高，否则卡易进 SPI。
-    // ESP32-S3 GPIO46 仅输入，无法推挽拉高，用内部上拉（板级有外拉更好）。
-    gpio_config_t dat3_cfg = {
-        .pin_bit_mask = BIT64(SDMMC_DAT3_PIN),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t dat3_ret = gpio_config(&dat3_cfg);
-    if (dat3_ret != ESP_OK) {
-        ESP_LOGW("SdBoot", "SD DAT3/CD GPIO%d pull-up config failed: %s", static_cast<int>(SDMMC_DAT3_PIN),
-                 esp_err_to_name(dat3_ret));
-    } else {
-        ESP_LOGD("SdBoot", "SD DAT3/CD GPIO%d input+pullup (idle high)", static_cast<int>(SDMMC_DAT3_PIN));
-    }
-
+    SdCardManager::GetInstance().PrepareBootPins();
     if (!SdCardManager::GetInstance().Mount()) {
         ESP_LOGW("SdBoot", "SD card not mounted at boot (card may be absent)");
     } else {
@@ -177,6 +163,14 @@ public:
         power_hw_pa_set(false);
 #endif
         EpdPanel_Init(&panel_io_, &panel_);
+        static const bsp_input_board_hooks_t kInputHooks = {
+            .is_key_pressed   = nullptr,
+            .touch_sleep      = nullptr,
+            .touch_wake       = nullptr,
+            .after_touch_wake = [](void*) { TouchInput_AfterWake(); },
+            .ctx              = nullptr,
+        };
+        bsp_input_common_register_board_hooks(&kInputHooks);
         touch_ = nullptr;
         const bool touch_ok = (touch_input_init(i2c_bus_, &touch_) == ESP_OK);
         // 显示创建和资源映射前，安装固件附带的资源镜像。
@@ -234,6 +228,13 @@ public:
     }
 
     virtual esp_err_t TouchEnterSleep() override {
+        if (touch_ == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        bsp_input_t* inp = bsp_input_get();
+        if (inp != nullptr && inp->ops != nullptr && inp->ops->sleep != nullptr) {
+            return inp->ops->sleep(inp->ctx) == BSP_OK ? ESP_OK : ESP_FAIL;
+        }
         return touch_input_enter_sleep(touch_);
     }
 
@@ -241,6 +242,10 @@ public:
         auto& io = IOExpander::getInstance();
         if (!io.isInitialized() || io.handle() == nullptr) {
             return ESP_ERR_INVALID_STATE;
+        }
+        bsp_input_t* inp = bsp_input_get();
+        if (inp != nullptr && inp->ops != nullptr && inp->ops->wake != nullptr) {
+            return inp->ops->wake(inp->ctx) == BSP_OK ? ESP_OK : ESP_FAIL;
         }
         return touch_input_wake_by_reset(SetTouchResetLevel, TouchInput_AfterWake);
     }

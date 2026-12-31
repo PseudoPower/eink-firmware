@@ -14,24 +14,24 @@
 #include "drivers/bus/shared_i2c_bus.h"
 #include "boards/common/camera/dvp/dvp_camera.h"
 #include "boards/common/camera/dvp/dvp_camera_adapter.h"
-#include "boards/common/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/input/buttons/io_expander/expander_button_input.h"
-#include "boards/common/input/touch/ft6336u/touch_input.h"
+#include "drivers/touch/ft6336u/touch_input.h"
 #include "boards/common/input/touch/ft6336u/touch_firmware.h"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/cx25601n/charger_control.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
-#include "boards/common/storage/sdmmc/sdmmc_storage.h"
+#include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/wifi_config_storage.h"
 #include "boards/common/power/power_hw.h"
 #include "config.h"
 #include "infra/storage/settings.h"
 #include "infra/time/time_service.h"
 #include "ui/common/drawing/adapter/epdiy/display_setup.h"
-#include "epd_panel.h"
+#include "drivers/display/epdiy/epd_panel.h"
 #include "business/diagnostics/panel_vcom.h"
 #include "boards/common/display/panel_calibration_storage.h"
 #include "ui/common/drawing/adapter/epd_refresh.h"
@@ -72,11 +72,30 @@ static void ApplySavedFrontlight() {
 class MetalioEInk4PlusBoard : public DualNetworkBoard {
 public:
     MetalioEInk4PlusBoard() : DualNetworkBoard(NT26_TX_PIN, NT26_RX_PIN, NT26_MRDY_PIN, NT26_SRDY_PIN) {
+        epd_board_adapter_cfg_t epd_cfg = {
+            .audio_sel_as_output =
+#if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
+                true,
+#else
+                false,
+#endif
+            .vcom_locked =
+#if CONFIG_METALIO_LINKUI
+                true,
+#else
+                false,
+#endif
+            .initial_vcom_mv = EPD_VCOM_MV,
+            .min_vcom_mv     = EPD_VCOM_MIN_MV,
+            .max_vcom_mv     = EPD_VCOM_MAX_MV,
+        };
+        epd_board_adapter_configure(&epd_cfg);
         if (!EpdPanel_Init()) {
             ESP_LOGE(TAG, "epd init fail");
             return;
         }
-        SdmmcStorage_Init();
+        SdCardManager::GetInstance().PrepareBootPins();
+        SdCardManager::GetInstance().Mount();
         LoadPreferences();
         const bool touch_ready = TouchFirmware_PrepareOnBoot();
         const power_i2c_t power_bus = {I2C_NUM_1, shared_i2c_bus_lock, shared_i2c_bus_unlock,
@@ -149,7 +168,7 @@ public:
         PanelVcomInit({EpdSetVcomMv, EpdGetVcomMv, UiNotifyPanelVcom, EnableSavedBlackDepth});
 #endif
         ESP_LOGI(TAG, "board ready display=%s sd=%s", display_ ? "ok" : "FAIL",
-                 SdmmcStorage_Ok() ? "ok" : "FAIL");
+                 SdCardManager::GetInstance().IsMounted() ? "ok" : "FAIL");
     }
 
     void OnNetworkTimeSynced() override {

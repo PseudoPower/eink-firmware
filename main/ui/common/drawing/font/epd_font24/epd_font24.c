@@ -5,7 +5,7 @@
 
 #include "epd_font24.h"
 
-#include "boards/common/display/epdiy/epdiy.h"
+#include "drivers/display/epdiy/epdiy.h"
 
 #include <esp_log.h>
 #include <esp_partition.h>

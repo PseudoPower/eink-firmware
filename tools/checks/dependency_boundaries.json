@@ -109,12 +109,10 @@
     "files": {
       "boards/common/audio/bluetooth/bluetooth_audio.cc": 4,
       "boards/common/audio/bluetooth/bluetooth_audio.h": 1,
-      "boards/common/storage/sd_log_writer.cc": 2,
       "sysmgmt/storage/user_config.cc": 1,
       "ui/apps/settings/settings_frontlight_tab.cc": 3,
       "ui/apps/settings/settings_test/settings_test_display_screen.cc": 3,
       "ui/apps/settings/settings_test/settings_test_screens.cc": 1,
-      "ui/apps/weread/weread_screen.cc": 6,
       "ui/common/drawing/adapter/lv_adapter_display.h": 2,
       "ui/common/drawing/rendering/epd_reader_aa.cc": 2,
       "ui/common/drawing/rendering/wallpaper_frame.cc": 2

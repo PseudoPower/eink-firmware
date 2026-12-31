@@ -16,7 +16,7 @@
 #include "config.h"
 #include "ui/common/drawing/display_orient.h"
 #include "ui/common/runtime/haptic_feedback.h"
-#include "boards/common/input/touch/ft6336u/touch_input.h"
+#include "drivers/touch/ft6336u/touch_input.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/widgets/screen_frontlight.h"

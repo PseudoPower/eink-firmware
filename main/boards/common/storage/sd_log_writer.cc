@@ -1,13 +1,11 @@
 #include "sdkconfig.h"
+#include "bsp_profile.h"
 #include "sd_log_writer.h"
 #include "infra/tasks/task_create.h"
 #include "boards/common/bus/flash_access.h"
 #include "infra/storage/settings.h"
 #include "infra/storage/sd_paths.h"
 #include "usb_virtual_disk.h"
-
-#if CONFIG_DISPLAY_BACKEND_EPDIY || CONFIG_DISPLAY_BACKEND_SSD1677
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -320,6 +318,9 @@ static void Writer(void*) {
 }
 
 void SdLogWriter_Start() {
+    if (!bsp_has_cap(BSP_CAP_SD_CARD)) {
+        return;
+    }
     bool expected = false;
     if (!s_started.compare_exchange_strong(expected, true)) {
         return;

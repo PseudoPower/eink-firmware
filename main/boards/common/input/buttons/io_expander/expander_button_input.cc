@@ -11,7 +11,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "expander_button_input.h"
-#include "boards/common/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
 #include "boards/common/input/input.h"
 #include "config.h"
 #include "infra/tasks/task_create.h"

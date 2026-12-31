@@ -17,12 +17,14 @@
 #include <freertos/task.h>
 #include <iot_button.h>
 #include <hal/gpio_ll.h>
+#include "bsp_input.h"
 #include "bsp_power.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/audio/bluetooth/simple_uart.hpp"
 #include "boards/common/bluetooth/ble_page_turner.h"
 #include "boards/common/input/input.h"
-#include "boards/common/input/touch/cst816s/touch_input.h"
+#include "drivers/touch/bsp_input_common.h"
+#include "drivers/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
 #include "boards/common/io/uart_gpio/uart_gpio.h"
 #include "boards/common/power/power_hw.h"
@@ -45,9 +47,7 @@ static void (*s_after_touch_wake)() = nullptr;
 static bool s_panel_needs_init = false;
 static bool s_touch_held = false;
 static bool s_sd_parked = false;
-static bool s_sd_restore_needed = false;
 static bool s_standby_rails_prepared = false;
-static std::atomic<uint32_t> s_key_wake_latch{0};
 
 static std::atomic<bool> s_mode4_ack{false};
 static std::atomic<bool> s_bt_chip_sleeping{false};
@@ -433,19 +433,19 @@ static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_
 
     const bool boot_low = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
     const bool power_low = gpio_get_level(POWER_BUTTON_GPIO) == 0;
-    uint32_t latch = (boot_low ? 1u : 0u) | (power_low ? 2u : 0u);
+    uint32_t bsp_mask = (boot_low ? (1u << BSP_KEY_BOOT) : 0u) | (power_low ? (1u << BSP_KEY_POWER) : 0u);
     if (!s_bt_chip_sleeping.load()) {
         UartGpioRefreshInputs();
         auto& io = IOExpander::getInstance();
         uint8_t level = 1;
         if (io.getLevel(IOExpander::Pin::VOLUME_UP, &level) == ESP_OK && level == 0) {
-            latch |= 1u << 2;
+            bsp_mask |= (1u << BSP_KEY_VOL_UP);
         }
         if (io.getLevel(IOExpander::Pin::VOLUME_DOWN, &level) == ESP_OK && level == 0) {
-            latch |= 1u << 3;
+            bsp_mask |= (1u << BSP_KEY_VOL_DOWN);
         }
     }
-    s_key_wake_latch.store(latch);
+    bsp_input_common_record_wake_key_mask(bsp_mask);
     gpio_wakeup_disable(BOOT_BUTTON_GPIO);
     gpio_wakeup_disable(POWER_BUTTON_GPIO);
     return bsp_err_from_esp(err);
@@ -477,9 +477,8 @@ esp_err_t power_hw_sd_park(void) {
     if (!SdAccessIsQuiescing() || !SdAccessIsIdle()) {
         return ESP_ERR_INVALID_STATE;
     }
-    s_sd_restore_needed = sd.IsMounted();
-    if (s_sd_restore_needed && !sd.Unmount()) {
-        ESP_LOGE(TAG, "standby SD unmount failed");
+    if (!sd.ParkForSleep()) {
+        ESP_LOGE(TAG, "standby SD park failed");
         return ESP_FAIL;
     }
     s_sd_parked = true;
@@ -492,15 +491,12 @@ esp_err_t power_hw_sd_restore(void) {
         return ESP_OK;
     }
     ESP_RETURN_ON_ERROR(RestoreSupplyLocked(), TAG, "SD supply");
-    auto& sd = SdCardManager::GetInstance();
-    if (s_sd_restore_needed && !sd.IsMounted()) {
-        const int cmd = gpio_get_level(SDMMC_CMD_PIN);
-        const int d0 = gpio_get_level(SDMMC_D0_PIN);
-        const int dat3 = gpio_get_level(SDMMC_DAT3_PIN);
-        if (!sd.Mount()) {
-            ESP_LOGE(TAG, "standby SD remount failed, pre-mount CMD=%d D0=%d DAT3=%d", cmd, d0, dat3);
-            return ESP_FAIL;
-        }
+    const int cmd = gpio_get_level(SDMMC_CMD_PIN);
+    const int d0 = gpio_get_level(SDMMC_D0_PIN);
+    const int dat3 = gpio_get_level(SDMMC_DAT3_PIN);
+    if (!SdCardManager::GetInstance().RestoreFromSleep()) {
+        ESP_LOGE(TAG, "standby SD restore failed, pre-mount CMD=%d D0=%d DAT3=%d", cmd, d0, dat3);
+        return ESP_FAIL;
     }
     s_sd_parked = false;
     return ESP_OK;
@@ -610,5 +606,17 @@ esp_err_t power_hw_bt_power_reset(void) {
 }
 
 uint32_t power_hw_take_key_wake_latch(void) {
-    return s_key_wake_latch.exchange(0);
+    uint32_t bsp_mask = 0u;
+    if (bsp_input_t* inp = bsp_input_get();
+        inp != nullptr && inp->ops != nullptr && inp->ops->take_wake_key_mask != nullptr) {
+        bsp_mask = inp->ops->take_wake_key_mask(inp->ctx);
+    } else {
+        bsp_mask = bsp_input_common_take_wake_key_mask();
+    }
+    uint32_t legacy = 0u;
+    if (bsp_mask & (1u << BSP_KEY_BOOT)) legacy |= (1u << InputKeyBoot);
+    if (bsp_mask & (1u << BSP_KEY_POWER)) legacy |= (1u << InputKeyPower);
+    if (bsp_mask & (1u << BSP_KEY_VOL_UP)) legacy |= (1u << InputKeyVolumeUp);
+    if (bsp_mask & (1u << BSP_KEY_VOL_DOWN)) legacy |= (1u << InputKeyVolumeDown);
+    return legacy;
 }

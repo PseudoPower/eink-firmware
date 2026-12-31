@@ -28,7 +28,7 @@ DEFAULT_TARGET = (
     / "blend"
     / "lv_draw_sw_blend_to_i1.c"
 )
-HEADER = ROOT / "main/boards/common/display/ssd1677/epd_i1_glyph_thin.h"
+HEADER = ROOT / "main/ui/common/drawing/rendering/epd_i1_glyph_thin.h"
 
 INCLUDE_MARKER = '#include "epd_i1_glyph_thin.h"'
 INCLUDE_BLOCK = (

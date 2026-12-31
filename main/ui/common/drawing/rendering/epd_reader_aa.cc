@@ -2,7 +2,7 @@
 #include "epd_reader_aa.h"
 
 #if CONFIG_DISPLAY_BACKEND_SSD1677
-#include "boards/common/display/ssd1677/epd_i1_glyph_thin.h"
+#include "ui/common/drawing/rendering/epd_i1_glyph_thin.h"
 #endif
 
 static bool s_enabled = false;

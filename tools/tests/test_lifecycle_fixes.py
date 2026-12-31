@@ -52,7 +52,7 @@ static SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t*) { retur
 static int xSemaphoreGive(SemaphoreHandle_t) { return 1; }
 '''
 
-render = (ROOT / "main/boards/common/display/epdiy/output_lcd/render_lcd.c").read_text(encoding="utf-8")
+render = (ROOT / "components/eink_bsp/drivers/display/epdiy/output_lcd/render_lcd.c").read_text(encoding="utf-8")
 render_functions = "\n".join(function(render, sig) for sig in (
     "static void scan_lock(", "static void cancel_scan(",
     "static bool start_scan(", "static void notify_feeders(", "static bool wait_feeders(", "void lcd_do_update("))

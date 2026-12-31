@@ -14,6 +14,8 @@
 #include <esp_log.h>
 #include <lvgl.h>
 
+#include "bsp_display.h"
+#include "bsp_profile.h"
 #include "boards/common/board/board.h"
 #include "boards/common/storage/sd_access.h"
 #include "config.h"
@@ -242,11 +244,12 @@ struct WeReadScreenRuntime {
     uint16_t               i1_stride = 0u;
     lv_image_dsc_t         i1_dsc{};
 
-#if !CONFIG_DISPLAY_BACKEND_SSD1677
     uint8_t               *l8_buf = nullptr;
     size_t                 l8_buf_bytes = 0u;
     lv_image_dsc_t         l8_dsc{};
-#endif
+
+    bsp_display_caps_t     disp_caps{};
+    bool                   use_palette_i1 = false;
 
     uint32_t               present_seq = 0u;
     uint32_t               last_perf_ch = UINT32_MAX;
@@ -373,15 +376,16 @@ void PalDisplayGetCaps(void *raw_ctx, ibr_display_caps_t *out_caps) {
     std::memset(out_caps, 0, sizeof(*out_caps));
     out_caps->width          = rt->disp_w;
     out_caps->height         = rt->disp_h;
-    out_caps->has_touch      = true;
-    out_caps->has_frontlight = (BOARD_HAS_FRONTLIGHT != 0);
-#if CONFIG_DISPLAY_BACKEND_SSD1677
-    out_caps->gray_levels    = 2u;
-    out_caps->native_fmt     = IKB_PIX_I1;
-#else
-    out_caps->gray_levels    = 16u;
-    out_caps->native_fmt     = IKB_PIX_I4;
-#endif
+    out_caps->has_touch      = bsp_has_cap(BSP_CAP_TOUCH);
+    out_caps->has_frontlight = bsp_has_cap(BSP_CAP_FRONTLIGHT);
+    out_caps->gray_levels    = rt->disp_caps.gray_levels > 0u ? rt->disp_caps.gray_levels : 2u;
+    if (rt->disp_caps.native_format == BSP_PIXFMT_I4) {
+        out_caps->native_fmt = IKB_PIX_I4;
+    } else if (rt->disp_caps.native_format == BSP_PIXFMT_L8) {
+        out_caps->native_fmt = IKB_PIX_L8;
+    } else {
+        out_caps->native_fmt = IKB_PIX_I1;
+    }
 }
 
 ikb_err_t PalDisplayPresent(void *raw_ctx, const rd_fb_t *fb, ibr_waveform_t wave) {
@@ -394,28 +398,27 @@ ikb_err_t PalDisplayPresent(void *raw_ctx, const rd_fb_t *fb, ibr_waveform_t wav
         return IKB_ERR_INVALID_ARG;
     }
 
-#if CONFIG_DISPLAY_BACKEND_SSD1677
-    if (fb->fmt != IKB_PIX_I1 || fb->stride < rt->i1_stride) {
-        return IKB_ERR_INVALID_ARG;
-    }
-    uint8_t *dst_bits = rt->i1_buf + 8u;
-    if (fb->stride == rt->i1_stride) {
-        std::memcpy(dst_bits, fb->pixels, static_cast<size_t>(rt->i1_stride) * rt->disp_h);
-    } else {
-        for (uint16_t y = 0u; y < rt->disp_h; ++y) {
-            std::memcpy(dst_bits + static_cast<size_t>(y) * rt->i1_stride,
-                        fb->pixels + static_cast<size_t>(y) * fb->stride,
-                        rt->i1_stride);
+    if (rt->use_palette_i1) {
+        if (fb->fmt != IKB_PIX_I1 || fb->stride < rt->i1_stride) {
+            return IKB_ERR_INVALID_ARG;
         }
-    }
-    if (wave == IBR_WAVE_FULL_CLEAN) {
-        EpdRequestContentChange();
-        EpdRequestBlackEqualization();
-        EpdRequestScreenChange(true);
-    }
-    lv_image_set_src(rt->canvas_img, &rt->i1_dsc);
-#else
-    if (wave == IBR_WAVE_FAST_MONO) {
+        uint8_t *dst_bits = rt->i1_buf + 8u;
+        if (fb->stride == rt->i1_stride) {
+            std::memcpy(dst_bits, fb->pixels, static_cast<size_t>(rt->i1_stride) * rt->disp_h);
+        } else {
+            for (uint16_t y = 0u; y < rt->disp_h; ++y) {
+                std::memcpy(dst_bits + static_cast<size_t>(y) * rt->i1_stride,
+                            fb->pixels + static_cast<size_t>(y) * fb->stride,
+                            rt->i1_stride);
+            }
+        }
+        if (wave == IBR_WAVE_FULL_CLEAN) {
+            EpdRequestContentChange();
+            EpdRequestBlackEqualization();
+            EpdRequestScreenChange(true);
+        }
+        lv_image_set_src(rt->canvas_img, &rt->i1_dsc);
+    } else if (wave == IBR_WAVE_FAST_MONO || rt->l8_buf == nullptr) {
         /* Fast 1-bit DU path: threshold I4/L8 -> Direct I1 without L8 gray scan */
         std::memset(rt->i1_buf, 0xFF, rt->i1_buf_bytes);
         for (uint16_t y = 0u; y < rt->disp_h; ++y) {
@@ -489,7 +492,6 @@ ikb_err_t PalDisplayPresent(void *raw_ctx, const rd_fb_t *fb, ibr_waveform_t wav
             EpdRequestBlackEqualization();
         }
     }
-#endif
 
     rt->present_seq++;
     lv_obj_invalidate(rt->canvas_img);
@@ -715,9 +717,7 @@ void DestroyRuntime() {
     ibr_pal_fs_esp32_destroy(rt->fs_pal);
 
     heap_caps_free(rt->i1_buf);
-#if !CONFIG_DISPLAY_BACKEND_SSD1677
     heap_caps_free(rt->l8_buf);
-#endif
 
     ibr_pal_mem_esp32_destroy(rt->mem_pal);
     rt->~WeReadScreenRuntime();
@@ -770,60 +770,68 @@ lv_obj_t *WeReadScreen::Create() {
     lv_obj_set_size(rt->canvas_img, disp_w, disp_h);
     lv_obj_clear_flag(rt->canvas_img, LV_OBJ_FLAG_CLICKABLE);
 
-    rt->i1_stride = static_cast<uint16_t>((disp_w + 7u) >> 3);
-#if CONFIG_DISPLAY_BACKEND_SSD1677
-    rt->i1_buf_bytes = 8u + static_cast<size_t>(rt->i1_stride) * disp_h;
-    rt->i1_buf = static_cast<uint8_t *>(
-        heap_caps_malloc(rt->i1_buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (rt->i1_buf != nullptr) {
-        const uint8_t palette[8] = {0u, 0u, 0u, 255u, 255u, 255u, 255u, 255u};
-        std::memcpy(rt->i1_buf, palette, sizeof(palette));
-        std::memset(rt->i1_buf + 8u, 0xFF, rt->i1_buf_bytes - 8u);
-        rt->i1_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
-        rt->i1_dsc.header.cf     = LV_COLOR_FORMAT_I1;
-        rt->i1_dsc.header.flags  = 0u;
-        rt->i1_dsc.header.w      = disp_w;
-        rt->i1_dsc.header.h      = disp_h;
-        rt->i1_dsc.header.stride = rt->i1_stride;
-        rt->i1_dsc.data_size     = rt->i1_buf_bytes;
-        rt->i1_dsc.data          = rt->i1_buf;
+    if (bsp_display_t *bsp_disp = bsp_display_get();
+        bsp_disp != nullptr && bsp_disp->ops != nullptr && bsp_disp->ops->get_caps != nullptr) {
+        bsp_disp->ops->get_caps(bsp_disp->ctx, &rt->disp_caps);
+    } else {
+        rt->disp_caps.native_format = BSP_PIXFMT_I1;
+        rt->disp_caps.gray_levels   = 2u;
     }
-#else
-    rt->i1_buf_bytes = static_cast<size_t>(rt->i1_stride) * disp_h;
-    rt->i1_buf = static_cast<uint8_t *>(
-        heap_caps_malloc(rt->i1_buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (rt->i1_buf != nullptr) {
-        std::memset(rt->i1_buf, 0xFF, rt->i1_buf_bytes);
-        rt->i1_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
-        rt->i1_dsc.header.cf     = LV_COLOR_FORMAT_I1;
-        rt->i1_dsc.header.flags  = kRasterImageDirectI1Flag;
-        rt->i1_dsc.header.w      = disp_w;
-        rt->i1_dsc.header.h      = disp_h;
-        rt->i1_dsc.header.stride = rt->i1_stride;
-        rt->i1_dsc.data_size     = rt->i1_buf_bytes;
-        rt->i1_dsc.data          = rt->i1_buf;
-    }
-    rt->l8_buf_bytes = static_cast<size_t>(disp_w) * disp_h;
-    rt->l8_buf = static_cast<uint8_t *>(
-        heap_caps_malloc(rt->l8_buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (rt->l8_buf != nullptr) {
-        std::memset(rt->l8_buf, 0xFF, rt->l8_buf_bytes);
-        rt->l8_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
-        rt->l8_dsc.header.cf     = LV_COLOR_FORMAT_L8;
-        rt->l8_dsc.header.flags  = 0u;
-        rt->l8_dsc.header.w      = disp_w;
-        rt->l8_dsc.header.h      = disp_h;
-        rt->l8_dsc.header.stride = disp_w;
-        rt->l8_dsc.data_size     = rt->l8_buf_bytes;
-        rt->l8_dsc.data          = rt->l8_buf;
-    }
-#endif
+    const bool need_l8 = (rt->disp_caps.gray_levels > 2u);
+    rt->use_palette_i1 = (rt->disp_caps.native_format == BSP_PIXFMT_I1 && !need_l8);
 
-    const bool buf_ok = (rt->i1_buf != nullptr)
-#if !CONFIG_DISPLAY_BACKEND_SSD1677
-                        && (rt->l8_buf != nullptr)
-#endif
-        ;
+    rt->i1_stride = static_cast<uint16_t>((disp_w + 7u) >> 3);
+    if (rt->use_palette_i1) {
+        rt->i1_buf_bytes = 8u + static_cast<size_t>(rt->i1_stride) * disp_h;
+        rt->i1_buf = static_cast<uint8_t *>(
+            heap_caps_malloc(rt->i1_buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (rt->i1_buf != nullptr) {
+            const uint8_t palette[8] = {0u, 0u, 0u, 255u, 255u, 255u, 255u, 255u};
+            std::memcpy(rt->i1_buf, palette, sizeof(palette));
+            std::memset(rt->i1_buf + 8u, 0xFF, rt->i1_buf_bytes - 8u);
+            rt->i1_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+            rt->i1_dsc.header.cf     = LV_COLOR_FORMAT_I1;
+            rt->i1_dsc.header.flags  = 0u;
+            rt->i1_dsc.header.w      = disp_w;
+            rt->i1_dsc.header.h      = disp_h;
+            rt->i1_dsc.header.stride = rt->i1_stride;
+            rt->i1_dsc.data_size     = rt->i1_buf_bytes;
+            rt->i1_dsc.data          = rt->i1_buf;
+        }
+    } else {
+        rt->i1_buf_bytes = static_cast<size_t>(rt->i1_stride) * disp_h;
+        rt->i1_buf = static_cast<uint8_t *>(
+            heap_caps_malloc(rt->i1_buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (rt->i1_buf != nullptr) {
+            std::memset(rt->i1_buf, 0xFF, rt->i1_buf_bytes);
+            rt->i1_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+            rt->i1_dsc.header.cf     = LV_COLOR_FORMAT_I1;
+            rt->i1_dsc.header.flags  = kRasterImageDirectI1Flag;
+            rt->i1_dsc.header.w      = disp_w;
+            rt->i1_dsc.header.h      = disp_h;
+            rt->i1_dsc.header.stride = rt->i1_stride;
+            rt->i1_dsc.data_size     = rt->i1_buf_bytes;
+            rt->i1_dsc.data          = rt->i1_buf;
+        }
+    }
+    if (need_l8) {
+        rt->l8_buf_bytes = static_cast<size_t>(disp_w) * disp_h;
+        rt->l8_buf = static_cast<uint8_t *>(
+            heap_caps_malloc(rt->l8_buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (rt->l8_buf != nullptr) {
+            std::memset(rt->l8_buf, 0xFF, rt->l8_buf_bytes);
+            rt->l8_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+            rt->l8_dsc.header.cf     = LV_COLOR_FORMAT_L8;
+            rt->l8_dsc.header.flags  = 0u;
+            rt->l8_dsc.header.w      = disp_w;
+            rt->l8_dsc.header.h      = disp_h;
+            rt->l8_dsc.header.stride = disp_w;
+            rt->l8_dsc.data_size     = rt->l8_buf_bytes;
+            rt->l8_dsc.data          = rt->l8_buf;
+        }
+    }
+
+    const bool buf_ok = (rt->i1_buf != nullptr) && (!need_l8 || rt->l8_buf != nullptr);
 
     if (!buf_ok ||
         !rt->http_transport.Init() ||

@@ -68,7 +68,6 @@ set(BOARD_INCLUDE_DIRS
     "boards/common/rtc/pcf8563"
     "boards/common/sensor/sc7a20h"
     "boards/common/storage"
-    "boards/common/storage/sdmmc"
 )
 set(BOARD_FONT_FILE "${PROJECT_DIR}/main/assets/fonts/font.fontpack")
 set(BOARD_EMBED_FILES "")
@@ -83,13 +82,9 @@ if(_board_ssd1677)
     endif()
     set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/${BOARD_TYPE}")
     set(BOARD_SRCS
-        "boards/common/display/ssd1677/epd_gray_aa.cc"
-        "boards/common/display/ssd1677/esp_lcd_panel_ssd1677.c"
         "ui/common/drawing/adapter/ssd1677/lv_adapter_ssd1677.cc"
         "ui/common/drawing/adapter/ssd1677/display_setup.cc"
-        "boards/common/display/ssd1677/epd_panel.cc"
         "boards/common/input/buttons/gpio/gpio_button_input.cc"
-        "boards/common/input/touch/cst816s/touch_input.c"
         "infra/ota/resources_upgrade.cc"
     )
     if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
@@ -106,11 +101,8 @@ if(_board_ssd1677)
     endif()
     list(APPEND BOARD_INCLUDE_DIRS
         "boards/common/camera/uvc"
-        "boards/common/display/ssd1677"
         "ui/common/drawing/adapter/ssd1677"
-        "boards/common/display/ssd1677/lut"
         "boards/common/input/buttons/gpio"
-        "boards/common/input/touch/cst816s"
         "boards/${BOARD_TYPE}"
     )
     list(APPEND BOARD_SRCS
@@ -122,10 +114,7 @@ if(_board_ssd1677)
         boards/common/input/buttons/button.cc
     )
     set(BOARD_REQUIRES
-        esp_driver_spi
         esp_lvgl_port
-        esp_lcd_touch
-        esp_lcd_touch_cst816s
         usb_host_uvc
         usb
     )
@@ -157,7 +146,7 @@ if(_board_ssd1677)
         endforeach()
     endif()
     set(BOARD_PIXEL_DIR "${BOARD_ASSET_DIR}")
-    set(BOARD_I1_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/display/ssd1677/epd_i1_glyph_thin.h")
+    set(BOARD_I1_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/drawing/rendering/epd_i1_glyph_thin.h")
 
 else()
     # 470：并行显示、FT6336U 触摸与 DVP 摄像头。
@@ -165,50 +154,20 @@ else()
     set(BOARD_TYPE metalio-e-ink4-plus)
     set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/metalio-e-ink4-plus")
     set(BOARD_SRCS
-        "boards/common/display/epdiy/panel/board_specific.c"
-        "boards/common/display/epdiy/builtin_waveforms.c"
-        "boards/common/display/epdiy/displays.c"
-        "boards/common/display/epdiy/panel/epd_board.c"
-        "boards/common/display/epdiy/panel/epd_board_common.c"
-        "boards/common/display/epdiy/panel/epd_board_adapter.c"
-        "boards/common/display/epdiy/epdiy.c"
-        "boards/common/display/epdiy/epdiy_riscv_ve_stub.c"
-        "boards/common/display/epdiy/font.c"
-        "boards/common/display/epdiy/highlevel.c"
         "ui/common/drawing/adapter/epdiy/display_setup.cc"
-        "boards/common/display/epdiy/epd_panel.c"
-        "boards/common/display/epdiy/output_common/line_queue.c"
-        "boards/common/display/epdiy/output_common/lut.c"
-        "boards/common/display/epdiy/output_common/render_context.c"
-        "boards/common/display/epdiy/output_common/render_method.c"
-        "boards/common/display/epdiy/output_lcd/lcd_driver.c"
-        "boards/common/display/epdiy/output_lcd/render_lcd.c"
         "business/diagnostics/panel_vcom.cc"
         "boards/common/display/panel_calibration_storage.cc"
         "ui/common/drawing/rendering/panel_vcom_notice.cc"
-        "boards/common/display/epdiy/render.c"
-        "boards/common/display/epdiy/tps65185/tps65185.c"
-        "boards/common/display/epdiy/sy7636a/sy7636a.c"
-        "boards/common/display/epdiy/waveforms/my_waveform.c"
-        "boards/common/display/epdiy/waveforms/my_waveform_trim.c"
         "boards/common/input/buttons/io_expander/expander_button_input.cc"
-        "boards/common/input/touch/ft6336u/touch_input.c"
         "boards/common/input/touch/ft6336u/touch_firmware.cc"
         "boards/common/power/topology/eink4_plus_power_hw.cc"
         "boards/common/rtc/pcf8563/rtc_service.cc"
-        "boards/common/storage/sdmmc/sdmmc_storage.cc"
         "boards/metalio-e-ink4-plus/metalio_e_ink4_plus_board.cc"
     )
     list(APPEND BOARD_INCLUDE_DIRS
         "boards/common/camera/dvp"
         "boards/common/camera/dvp/gc2145"
-        "boards/common/display/epdiy"
         "ui/common/drawing/adapter/epdiy"
-        "boards/common/display/epdiy/output_common"
-        "boards/common/display/epdiy/output_lcd"
-        "boards/common/display/epdiy/panel"
-        "boards/common/display/epdiy/tps65185"
-        "boards/common/display/epdiy/waveforms"
         "boards/common/input/buttons/io_expander"
         "boards/common/input/touch/ft6336u"
         "boards/metalio-e-ink4-plus"
@@ -245,10 +204,6 @@ else()
     set(BOARD_REQUIRES
         esp_driver_cam
         esp_driver_jpeg
-        esp_hal_lcd
-        esp_hal_i2s
-        esp_hal_rmt
-        esp_driver_dma
     )
     set(BOARD_ASSET_DIR "${PROJECT_DIR}/main/assets/device")
     set(BOARD_PIXEL_DIR "${PROJECT_DIR}/main/assets/embedded/pixel")
@@ -764,7 +719,9 @@ if(CONFIG_DISPLAY_BACKEND_SSD1677)
         set_property(TARGET ${_lvgl_lib} PROPERTY SOURCES "${_lvgl_sources};${_i1_generated}")
         set_source_files_properties("${_i1_generated}" TARGET_DIRECTORY ${_lvgl_lib}
             PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-O2")
-        target_include_directories(${_lvgl_lib} PRIVATE "${PROJECT_DIR}/main/boards/common/display/ssd1677")
+        target_include_directories(${_lvgl_lib} PRIVATE
+            "${PROJECT_DIR}/main/ui/common/drawing/rendering"
+            "${PROJECT_DIR}/components/eink_bsp")
     endif()
 endif()
 set(XINGZHI_BOARD_FONT_FILE "${BOARD_FONT_FILE}" CACHE INTERNAL "Selected board font pack" FORCE)

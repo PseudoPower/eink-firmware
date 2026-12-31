@@ -5,7 +5,7 @@
 #include "ui/common/drawing/adapter/epd_refresh.h"
 
 #if CONFIG_DISPLAY_BACKEND_EPDIY
-#include "boards/common/display/epdiy/epdiy.h"
+#include "drivers/display/epdiy/epdiy.h"
 
 #else
 static constexpr int MODE_GC16 = 0;

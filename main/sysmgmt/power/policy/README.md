@@ -26,7 +26,7 @@
 | [lv_adapter_epdiy.cc](../../../ui/common/drawing/adapter/epdiy/lv_adapter_epdiy.cc) | 提交待机画面、等待物理刷新、冻结提交、暂停触控采样及前光恢复 |
 | [s31_sleep/](../../../boards/common/power/s31_sleep) | SDK 浅睡眠兼容、MPLL/PSRAM 时钟交接和 RTC 保留诊断 |
 
-引脚、总线及电源控制定义以板型 [config.h](../../../boards/metalio-e-ink4-plus/config.h) 为准；外设断电和保持操作以 [板级显示与电源实现](../../../boards/common/display/epdiy/panel/epd_board_adapter.c) 为准。具体引脚、方向、电平和保持配置见下文“待机相关引脚与电平配置”；引脚定义仍以板型源码为准。
+引脚、总线及电源控制定义以板型 [config.h](../../../boards/metalio-e-ink4-plus/config.h) 为准；外设断电和保持操作以 [板级显示与电源实现](../../../../components/eink_bsp/drivers/display/epdiy/panel/epd_board_adapter.c) 为准。具体引脚、方向、电平和保持配置见下文“待机相关引脚与电平配置”；引脚定义仍以板型源码为准。
 
 Wi-Fi 暂停恢复与传输热点占用共用 `infra/network/wifi_radio.*`。空闲停网与真正待机分开处理，只有待机阻止新热点；恢复遵守用户开关，清理失败时保留状态供重试。
 
@@ -129,7 +129,7 @@ Wi-Fi 暂停恢复与传输热点占用共用 `infra/network/wifi_radio.*`。空
 | 4G UART / 握手 | TX = GPIO58；RX = GPIO59；MRDY = GPIO60；SRDY = GPIO3 | 待机停放时停止 modem/UHCI，保留 P14 供电、关闭 SRDY 中断及 GPIO 唤醒、恢复 MRDY sleep-select，再对四脚调用 `gpio_reset_pin()`；没有将四脚统一拉低或启用 hold。GPIO 默认态由当前 SDK 决定。 | 用户退出待机后由蜂窝恢复任务重建 UART/握手与联网；定时唤醒不启动该任务。国外版无当前蜂窝板，不走此处理。 |
 | 模拟开关 | ANA_SW = GPIO36 | 当前浅睡眠序列没有额外切换此脚，保留此前选路；不能将其列为已执行的待机断电动作。 | 保留选路，后续由对应功能操作。 |
 
-实现入口：[SD/CNNT](../../../boards/common/storage/sdmmc/sdmmc_storage.cc)、[共享 I²C](../../../boards/common/bus/i2c/shared_i2c_bus.c)、[前光](../../../boards/common/display/frontlight.cc)、[I²S 释放](../../../boards/common/audio/bluetooth/bt_audio_codec.cc)、[蜂窝引脚收尾](../../../boards/common/board/uart_eth_modem.cc)。
+实现入口：[SD/CNNT](../../../../components/eink_bsp/drivers/storage/sdmmc_driver.cc)、[共享 I²C](../../../../components/eink_bsp/drivers/bus/shared_i2c_bus.c)、[前光](../../../boards/common/display/frontlight.cc)、[I²S 释放](../../../boards/common/audio/bluetooth/bt_audio_codec.cc)、[蜂窝引脚收尾](../../../boards/common/board/uart_eth_modem.cc)。
 
 ### TCA9555：端口方向、锁存与电源控制
 

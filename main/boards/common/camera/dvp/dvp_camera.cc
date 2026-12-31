@@ -18,7 +18,7 @@
 #include "drivers/bus/shared_i2c_bus.h"
 #include "drivers/bus/power_i2c.h"
 #include "boards/common/camera/dvp/gc2145/gc2145_vga_settings.h"
-#include "boards/common/display/epdiy/panel/epd_board_adapter.h"
+#include "drivers/display/epdiy/panel/epd_board_adapter.h"
 #include "config.h"
 #include "infra/diagnostics/firmware_memory.h"
 #include "sysmgmt/power/policy/power_policy.h"
