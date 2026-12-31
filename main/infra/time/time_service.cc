@@ -4,7 +4,7 @@
 #include <sys/time.h>
 #include <esp_log.h>
 #include "time_service.h"
-#include "boards/common/rtc/pcf8563/pcf8563.h"
+#include "drivers/rtc/pcf8563/pcf8563.h"
 #include "infra/network/time/ntp_server.h"
 #include "infra/storage/settings.h"
 

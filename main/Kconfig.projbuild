@@ -2,6 +2,7 @@ menu "Hardware configuration / 硬件配置"
 
 choice BOARD_TYPE
     prompt "Board / 硬件板型"
+    default BOARD_TYPE_METALIO_E_INK4_LITE if BSP_BOARD_METALIO_EINK4_LITE
     default BOARD_TYPE_METALIO_E_INK_4 if IDF_TARGET_ESP32S3
     default BOARD_TYPE_METALIO_E_INK4_PLUS
     help

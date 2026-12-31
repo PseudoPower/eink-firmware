@@ -1,11 +1,12 @@
 #include <atomic>
 #include <mutex>
 #include <new>
-#include <driver/i2c_master.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include "bsp_power.h"
+#include "bsp_profile.h"
 #include "charger_control.h"
-#include "cx25601n.h"
+#include "drivers/power/bsp_power_common.h"
 #include "infra/storage/settings.h"
 
 #define TAG "ChargerControl"
@@ -77,15 +78,19 @@ static void SaveCurrent(void*) {
 }
 
 void ChargerControl_Init(const power_i2c_t* bus, const char* settings_namespace, const char* settings_key) {
+    const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+    if (!bsp_has_cap(BSP_CAP_CHARGER_IC) || charger == nullptr || bus == nullptr) {
+        return;
+    }
     s_settings_namespace = settings_namespace;
     s_settings_key = settings_key;
-    esp_err_t probe = power_i2c_probe(bus, CX25601N_I2C_ADDR, POWER_I2C_LOCK_MS);
+    const esp_err_t probe = power_i2c_probe(bus, charger->i2c_addr, POWER_I2C_LOCK_MS);
     if (probe != ESP_OK) {
-        ESP_LOGI(TAG, "CX25601N not found at 0x%02X, skip charger init", CX25601N_I2C_ADDR);
+        ESP_LOGI(TAG, "CX25601N not found at 0x%02X, skip charger init", charger->i2c_addr);
         return;
     }
 
-    esp_err_t err = cx25601n_init(bus);
+    esp_err_t err = charger->init(bus);
     if (err != ESP_OK) {
         LogControlWarning("init", err);
         return;
@@ -94,11 +99,12 @@ void ChargerControl_Init(const power_i2c_t* bus, const char* settings_namespace,
     Settings settings(s_settings_namespace);
     const int saved_ma = settings.GetInt(s_settings_key, BOARD_CHARGE_CURRENT_DEFAULT_MA);
     const int current_ma = ValidCurrent(saved_ma) ? saved_ma : BOARD_CHARGE_CURRENT_DEFAULT_MA;
-    err = cx25601n_set_ichg_ma(current_ma);
+    err = charger->set_ichg_ma(static_cast<uint32_t>(current_ma));
     if (err != ESP_OK) {
         LogControlWarning("set_ichg", err, current_ma);
     } else {
-        ESP_LOGI(TAG, "CX25601N ready @0x%02X, ichg=%lu mA", CX25601N_I2C_ADDR, static_cast<unsigned long>(current_ma));
+        ESP_LOGI(TAG, "CX25601N ready @0x%02X, ichg=%lu mA", charger->i2c_addr,
+                 static_cast<unsigned long>(current_ma));
     }
 
     if (err != ESP_OK) {
@@ -113,7 +119,7 @@ void ChargerControl_Init(const power_i2c_t* bus, const char* settings_namespace,
         LogControlWarning("create_save_timer", err);
     }
 
-    err = cx25601n_enable_charge(true);
+    err = charger->enable_charge(true);
     if (err != ESP_OK) {
         LogControlWarning("enable_charge", err);
     }
@@ -124,11 +130,18 @@ int ChargerControl_GetChargeCurrentMa(void) {
 }
 
 bool ChargerControl_SetChargeCurrentMa(int ma) {
-    #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-    return ma == BOARD_CHARGE_CURRENT_DEFAULT_MA;
-    #else
+    if (!bsp_has_cap(BSP_CAP_CHARGER_IC)) {
+        const bsp_board_profile_t* profile = bsp_board_get_profile();
+        const int def_ma = profile != nullptr ? static_cast<int>(profile->hints.charge_current_default_ma)
+                                              : BOARD_CHARGE_CURRENT_DEFAULT_MA;
+        return ma == def_ma;
+    }
+    const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+    bsp_power_t* pwr = bsp_power_get();
     std::lock_guard<std::mutex> lock(s_save_mutex);
-    if (!ValidCurrent(ma) || !cx25601n_is_ready() || s_save_timer == nullptr) {
+    if (!ValidCurrent(ma) || charger == nullptr || !charger->is_ready() ||
+        pwr == nullptr || pwr->ops == nullptr || pwr->ops->set_charge_current_ma == nullptr ||
+        s_save_timer == nullptr) {
         return false;
     }
     const int previous_ma = s_current_ma.load();
@@ -136,11 +149,12 @@ bool ChargerControl_SetChargeCurrentMa(int ma) {
         return true;
     }
     if (ma != previous_ma) {
-        const esp_err_t err = cx25601n_set_ichg_ma(ma);
-        if (err != ESP_OK) {
-            const esp_err_t restore_err = cx25601n_set_ichg_ma(previous_ma);
-            ESP_LOGW(TAG, "charge current update failed code=0x%x restore_code=0x%x", static_cast<unsigned>(err),
-                     static_cast<unsigned>(restore_err));
+        const bsp_err_t err = pwr->ops->set_charge_current_ma(pwr->ctx, static_cast<uint16_t>(ma));
+        if (err != BSP_OK) {
+            const bsp_err_t restore_err =
+                pwr->ops->set_charge_current_ma(pwr->ctx, static_cast<uint16_t>(previous_ma));
+            ESP_LOGW(TAG, "charge current update failed code=%d restore_code=%d",
+                     static_cast<int>(err), static_cast<int>(restore_err));
             return false;
         }
         s_current_ma.store(ma);
@@ -154,5 +168,4 @@ bool ChargerControl_SetChargeCurrentMa(int ma) {
         return false;
     }
     return true;
-    #endif
 }

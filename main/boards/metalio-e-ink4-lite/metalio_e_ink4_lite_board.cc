@@ -8,7 +8,7 @@
 #include "boards/common/audio/bluetooth/bt_audio_codec.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/board/dual_network_board.h"
-#include "boards/common/bus/i2c/peripheral_i2c_bus.h"
+#include "drivers/bus/peripheral_i2c_bus.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/input/buttons/gpio/gpio_button_input.h"
 #include "boards/common/input/touch/cst816s/touch_input.h"
@@ -16,7 +16,8 @@
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/power_hw.h"
-#include "boards/common/rtc/pcf8563/pcf8563.h"
+#include "drivers/power/bsp_power_common.h"
+#include "drivers/rtc/pcf8563/pcf8563.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/usb_virtual_disk.h"
@@ -107,8 +108,11 @@ public:
         : DualNetworkBoard(NT26_TX_PIN, NT26_RX_PIN, NT26_MRDY_PIN, NT26_SRDY_PIN),
           boot_button_(BOOT_BUTTON_GPIO, false, kBootLongPressMs),
           power_button_(POWER_BUTTON_GPIO, false, kPowerLongPressMs) {
-        PeripheralI2cBus_Create(&i2c_bus_);
-        LiteChargeInit();
+        PeripheralI2cBus_Create(&i2c_bus_, I2C_SDA_PIN, I2C_SCL_PIN);
+        if (const bsp_adc_charge_ops_t* adc_charge = bsp_adc_charge_get_ops()) {
+            (void)adc_charge->init();
+        }
+        BatteryGauge::GetInstance().SetExternalVoltagePoller(BluetoothAudio_PollBattery);
         BluetoothAudio_Init({BT_AUDIO_UART_PORT, false, power_hw_pa_set, LitePowerOnUartData, BOARD_BT_DEVICE_NAME, true}, nullptr);
         auto& io = IOExpander::getInstance();
         ESP_ERROR_CHECK(io.setPinMap({

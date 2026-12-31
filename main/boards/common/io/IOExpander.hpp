@@ -11,10 +11,10 @@
 #include <driver/i2c_master.h>
 #include <esp_io_expander.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <freertos/task.h>
-#include "boards/common/bus/i2c/i2c_device_adapters.h"
-#include "boards/common/bus/i2c/peripheral_i2c_bus.h"
+#include "drivers/bus/i2c_device_adapters.h"
+#include "drivers/bus/peripheral_i2c_bus.h"
+#include "drivers/io_expander/tca95xx/tca95xx_driver.h"
 #endif
 
 // 板级初始化登记逻辑引脚，输入采样和缓存由对应驱动维护。
@@ -248,79 +248,17 @@ private:
     esp_err_t readInput(uint8_t pin, uint8_t* level);
     #else
     static constexpr uint8_t kPortCount = 16;
-    IOExpander() : input_mutex_(xSemaphoreCreateMutex()) {}
-
-    // 音量键 5ms 轮询：缓存 20ms，两键共享一次 I2C 读
-    static constexpr TickType_t kInputCacheTtlTicks = pdMS_TO_TICKS(20);
-    // 失败后冷却，避免驱动层连续 ESP_LOGE 刷屏
-    static constexpr TickType_t kInputFailBackoffTicks = pdMS_TO_TICKS(200);
+    IOExpander() = default;
 
     esp_err_t writeOutput(uint8_t pin, bool high) {
-        return esp_io_expander_set_level(handle_, 1U << pin, high ? 1 : 0);
+        return Tca95xx_SetPinLevel(pin, high);
     }
 
     esp_err_t readInput(uint8_t pin, uint8_t* level) {
-        const uint32_t mask = 1U << pin;
-        uint32_t value = 0;
-        const esp_err_t ret = readInputCached(&value);
-        if (ret == ESP_OK) {
-            *level = (value & mask) ? 1 : 0;
-        }
-        return ret;
-    }
-
-    esp_err_t readInputCached(uint32_t* value) {
-        if (value == nullptr) {
-            return ESP_ERR_INVALID_ARG;
-        }
-        if (input_mutex_ != nullptr) {
-            xSemaphoreTake(input_mutex_, portMAX_DELAY);
-        }
-
-        const TickType_t now = xTaskGetTickCount();
-        esp_err_t ret = ESP_OK;
-
-        if (input_cache_valid_ && (now - input_cache_tick_) < kInputCacheTtlTicks) {
-            *value = input_cache_value_;
-            ret = ESP_OK;
-        } else if (input_failed_ && now - input_fail_tick_ < kInputFailBackoffTicks) {
-            // 冷却期不重试，也不把旧电平作为新采样交付。
-            ret = ESP_ERR_TIMEOUT;
-        } else {
-            uint32_t raw = 0;
-            ret = esp_io_expander_get_level(handle_, 0xFFFFu, &raw);
-            if (ret == ESP_OK) {
-                input_cache_value_ = raw;
-                input_cache_tick_ = now;
-                input_cache_valid_ = true;
-                if (input_failed_) {
-                    ESP_LOGI(TAG, "operation=read_input result=recovered");
-                }
-                input_failed_ = false;
-                *value = raw;
-            } else {
-                input_fail_tick_ = now;
-                input_cache_valid_ = false;
-                const TickType_t since_log = now - input_fail_log_tick_;
-                if (!input_failed_ || since_log >= pdMS_TO_TICKS(5000)) {
-                    input_fail_log_tick_ = now;
-                    ESP_LOGW(TAG, "operation=read_input code=%d; cached level not delivered", static_cast<int>(ret));
-                }
-                input_failed_ = true;
-            }
-        }
-
-        if (input_mutex_ != nullptr) {
-            xSemaphoreGive(input_mutex_);
-        }
-        return ret;
+        return Tca95xx_GetPinLevelCached(pin, level);
     }
 
     esp_err_t beginImpl(i2c_master_bus_handle_t i2c_bus, uint32_t dev_addr) {
-        if (!input_mutex_) {
-            ESP_LOGE(TAG, "operation=begin stage=mutex result=no_memory");
-            return ESP_ERR_NO_MEM;
-        }
         if (i2c_bus == nullptr || dev_addr > 0x7F) {
             return ESP_ERR_INVALID_ARG;
         }
@@ -328,11 +266,6 @@ private:
             return initialized_ ? ESP_OK : ESP_ERR_INVALID_STATE;
         }
 
-        // 上电偶发：总线未稳 / SDA 粘滞 → 写方向寄存器卡满 I2C_TIMEOUT(1s)；
-        // 板级 ESP_ERROR_CHECK 会 abort。短超时 probe，失败则复位控制器再试。
-        // 勿在此处把全部输出拉低：MAIN_PWR/SCREEN 等会被瞬间掉电，未上电从设备
-        // 可能钳住 SDA，下一轮开机 probe 全失败。驱动 reset 后输出锁存为 0xFFFF，
-        // 仅改方向即可保持高；具体低电平由板级显式 setLevel。
         constexpr int kAttempts = 10;
         constexpr int kProbeTimeoutMs = 100;
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -352,7 +285,7 @@ private:
                 continue;
             }
 
-            ret = I2cDeviceAdapters_NewExpander(static_cast<uint8_t>(dev_addr), &handle_);
+            ret = Tca95xx_NewExpander(static_cast<uint8_t>(dev_addr), &handle_);
             if (ret == ESP_OK) {
                 break;
             }
@@ -366,8 +299,8 @@ private:
         }
 
         struct InitRollback {
-            esp_io_expander_handle_t& handle;  // 未完成初始化时仍需释放的器件
-            bool committed = false;            // 方向配置已全部成功
+            esp_io_expander_handle_t& handle;
+            bool committed = false;
             ~InitRollback() {
                 if (committed) {
                     return;
@@ -375,8 +308,9 @@ private:
                 const auto result = esp_io_expander_del(handle);
                 if (result == ESP_OK) {
                     handle = nullptr;
-                } else
+                } else {
                     ESP_LOGE("IOExpander", "operation=begin stage=cleanup code=%d", static_cast<int>(result));
+                }
             }
         } rollback{handle_};
 
@@ -398,6 +332,7 @@ private:
             }
         }
 
+        Tca95xx_SetActiveHandle(handle_);
         rollback.committed = true;
         initialized_ = true;
         ESP_LOGI(TAG, "TCA9555 ready addr=0x%02lx out=0x%04lx in=0x%04lx", (unsigned long)dev_addr,
@@ -406,14 +341,6 @@ private:
     }
 
     esp_io_expander_handle_t handle_ = nullptr;
-
-    SemaphoreHandle_t input_mutex_ = nullptr;
-    uint32_t input_cache_value_ = 0xFFFFu;  // 默认高=未按下（低有效）
-    TickType_t input_cache_tick_ = 0;
-    TickType_t input_fail_tick_ = 0;  // 最近读失败时刻
-    bool input_failed_ = false;       // 失败冷却状态
-    TickType_t input_fail_log_tick_ = 0;
-    bool input_cache_valid_ = false;
     #endif
 };
 

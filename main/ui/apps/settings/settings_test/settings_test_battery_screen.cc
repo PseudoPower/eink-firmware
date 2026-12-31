@@ -4,8 +4,10 @@
 #include "ui/common/runtime/page_lifecycle.h"
 #include "ui/apps/settings/settings_test/settings_test_battery_screen.h"
 #include "assets/lang_config.h"
+#include "bsp_power.h"
+#include "bsp_profile.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
-#include "boards/common/power/cx25601n/cx25601n.h"
+#include "drivers/power/bsp_power_common.h"
 #include "sdkconfig.h"
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/widgets/screen_common.h"
@@ -56,13 +58,13 @@ static uint16_t s_volt_max = 0;
 
 static const char* ChrgStatUi(uint8_t stat) {
     switch (stat) {
-        case CX25601N_CHG_STAT_NOT:
+        case BSP_CHARGER_STAT_NOT:
             return LangString_SETTINGS_TEST_BATTERY_CHG_NOT;
-        case CX25601N_CHG_STAT_CC:
+        case BSP_CHARGER_STAT_CC:
             return LangString_SETTINGS_TEST_BATTERY_CHG_CC;
-        case CX25601N_CHG_STAT_CV:
+        case BSP_CHARGER_STAT_CV:
             return LangString_SETTINGS_TEST_BATTERY_CHG_CV;
-        case CX25601N_CHG_STAT_TOPOFF:
+        case BSP_CHARGER_STAT_TOPOFF:
             return LangString_SETTINGS_TEST_BATTERY_CHG_TOPOFF;
         default:
             return LangString_COMMON_UNKNOWN;
@@ -167,14 +169,15 @@ static void Poll() {
     bool charging = false;
     bool discharging = false;
     const bool ready = gauge.IsReady();
-    #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-    const auto sample = gauge.GetCachedSample();
-    const bool gauge_ok = sample.mv != 0;
-    level = sample.percent;
-    #else
-    BatteryGauge::Sample sample;
-    const bool gauge_ok = ready && gauge.GetBatteryLevel(level, charging, discharging, &sample);
-    #endif
+    BatteryGauge::Sample sample{};
+    bool gauge_ok = false;
+    if (!bsp_has_cap(BSP_CAP_BATTERY_GAUGE)) {
+        sample = gauge.GetCachedSample();
+        gauge_ok = sample.mv != 0;
+        level = sample.percent;
+    } else {
+        gauge_ok = ready && gauge.GetBatteryLevel(level, charging, discharging, &sample);
+    }
     const bool chip = sample.chip_soc;
     const uint16_t mv = sample.mv;
     const int16_t ma = sample.ma;
@@ -226,7 +229,8 @@ static void Poll() {
         SetValue(s_curr, unavailable);
     }
 
-    bool cx_ok = cx25601n_is_ready();
+    const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+    bool cx_ok = charger != nullptr && charger->is_ready != nullptr && charger->is_ready();
     uint8_t chrg_stat = 0;
     uint8_t vbus_stat = 0;
     bool chg_en = false;
@@ -236,31 +240,26 @@ static void Poll() {
     bool have_vbus = false;
 
     if (!cx_ok) {
-        #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-        if (sample.charge == LiteChargeState::Unavailable) {
-            SetValue(s_vbus, LangString_SETTINGS_TEST_NOT_DETECTED);
-            SetValue(s_chrg, "--");
-        } else {
-            charging = sample.charge == LiteChargeState::Charging;
-            discharging = sample.charge == LiteChargeState::Discharging;
+        if (!bsp_has_cap(BSP_CAP_CHARGER_IC) && sample.charge != BSP_CHARGE_UNKNOWN) {
+            charging = sample.charge == BSP_CHARGE_CHARGING;
+            discharging = sample.charge == BSP_CHARGE_DISCHARGING;
             SetValue(s_vbus, discharging ? LangString_SETTINGS_TEST_BATTERY_VBUS_NONE
                                          : LangString_SETTINGS_TEST_BATTERY_VBUS_UNKNOWN_IN);
             SetValue(s_chrg, charging ? LangString_SETTINGS_TEST_BATTERY_CHARGING
                              : discharging ? LangString_SETTINGS_TEST_BATTERY_DISCHARGING
                                            : LangString_SETTINGS_TEST_BATTERY_FULL);
+        } else {
+            SetValue(s_vbus, LangString_SETTINGS_TEST_NOT_DETECTED);
+            SetValue(s_chrg, "--");
         }
-        #else
-        SetValue(s_vbus, LangString_SETTINGS_TEST_NOT_DETECTED);
-        SetValue(s_chrg, "--");
-        #endif
         SetValue(s_chg_en, "--");
         SetValue(s_ichg, "--");
         SetValue(s_vreg, "--");
     } else {
-        have_vbus = (cx25601n_get_vbus_stat(&vbus_stat) == ESP_OK);
-        have_chrg = (cx25601n_get_chrg_stat(&chrg_stat) == ESP_OK);
-        const bool chip_active = have_chrg && (chrg_stat == CX25601N_CHG_STAT_CC || chrg_stat == CX25601N_CHG_STAT_CV ||
-                                               chrg_stat == CX25601N_CHG_STAT_TOPOFF);
+        have_vbus = (charger->get_vbus_stat(&vbus_stat) == ESP_OK);
+        have_chrg = (charger->get_chrg_stat(&chrg_stat) == ESP_OK);
+        const bool chip_active = have_chrg && (chrg_stat == BSP_CHARGER_STAT_CC || chrg_stat == BSP_CHARGER_STAT_CV ||
+                                               chrg_stat == BSP_CHARGER_STAT_TOPOFF);
         // 初始化关了 DPDM：VBUS_STAT 常为 0，但芯片仍可充电；有充电流/STAT 时按有输入显示
         if (have_vbus) {
             if (vbus_stat == 0 && (chip_active || charging)) {
@@ -273,19 +272,19 @@ static void Poll() {
         }
         SetValue(s_chrg, have_chrg ? ChrgStatUi(chrg_stat) : LangString_SETTINGS_TEST_READ_FAIL);
 
-        if (cx25601n_is_charge_enabled(&chg_en) == ESP_OK) {
+        if (charger->is_charge_enabled(&chg_en) == ESP_OK) {
             SetValue(s_chg_en,
                      chg_en ? LangString_SETTINGS_TEST_BATTERY_EN_ON : LangString_SETTINGS_TEST_BATTERY_EN_OFF);
         } else {
             SetValue(s_chg_en, LangString_SETTINGS_TEST_READ_FAIL);
         }
-        if (cx25601n_get_ichg_ma(&ichg_ma) == ESP_OK) {
+        if (charger->get_ichg_ma(&ichg_ma) == ESP_OK) {
             std::snprintf(buf, sizeof(buf), "%lu mA", static_cast<unsigned long>(ichg_ma));
             SetValue(s_ichg, buf);
         } else {
             SetValue(s_ichg, LangString_SETTINGS_TEST_READ_FAIL);
         }
-        if (cx25601n_get_vreg_mv(&vreg_mv) == ESP_OK) {
+        if (charger->get_vreg_mv(&vreg_mv) == ESP_OK) {
             std::snprintf(buf, sizeof(buf), "%lu mV", static_cast<unsigned long>(vreg_mv));
             SetValue(s_vreg, buf);
         } else {
@@ -295,9 +294,9 @@ static void Poll() {
 
     // 表计电流判定 vs 充电芯片状态
     if (gauge_ok && cx_ok && have_chrg) {
-        const bool chip_active = (chrg_stat == CX25601N_CHG_STAT_CC || chrg_stat == CX25601N_CHG_STAT_CV ||
-                                  chrg_stat == CX25601N_CHG_STAT_TOPOFF);
-        const bool chip_idle = (chrg_stat == CX25601N_CHG_STAT_NOT);
+        const bool chip_active = (chrg_stat == BSP_CHARGER_STAT_CC || chrg_stat == BSP_CHARGER_STAT_CV ||
+                                  chrg_stat == BSP_CHARGER_STAT_TOPOFF);
+        const bool chip_idle = (chrg_stat == BSP_CHARGER_STAT_NOT);
         const bool vbus_typed = have_vbus && (vbus_stat != 0);
         const bool power_present = vbus_typed || chip_active || charging;
 
@@ -322,8 +321,8 @@ static void Poll() {
         ESP_LOGD(TAG, "soc=%d%% raw=%d%% mv=%u(%u~%u) ma=%+d chg=%d cx=%s/%s en=%d", gauge_ok ? level : -1, gauge_ok ? raw_pct : -1,
                  static_cast<unsigned>(mv), static_cast<unsigned>(s_volt_min), static_cast<unsigned>(s_volt_max),
                  static_cast<int>(ma), charging ? 1 : 0,
-                 have_vbus ? cx25601n_vbus_stat_str(vbus_stat) : "-",
-                 have_chrg ? cx25601n_chrg_stat_str(chrg_stat) : "-", chg_en ? 1 : 0);
+                 have_vbus && charger ? charger->vbus_stat_str(vbus_stat) : "-",
+                 have_chrg && charger ? charger->chrg_stat_str(chrg_stat) : "-", chg_en ? 1 : 0);
     }
 }
 

@@ -3,6 +3,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include "bsp_power.h"
 #include "boards/common/power/power_hw.h"
 #include "power_policy_priv.h"
 #include "sysmgmt/product_defaults.h"
@@ -71,11 +72,19 @@ static esp_err_t ApplyCpuStateLocked() {
         return ESP_OK;
     }
     // 状态变更与硬件定频共用一把锁，旧降频无法越过更新的升频申请。
-    const esp_err_t result = power_hw_cpu_freq_set(mhz);
+    bsp_power_t* pwr = bsp_power_get();
+    const bsp_err_t bsp_res = (pwr && pwr->ops && pwr->ops->set_cpu_freq_mhz)
+                                  ? pwr->ops->set_cpu_freq_mhz(pwr->ctx, static_cast<uint16_t>(mhz))
+                                  : BSP_ERR_NOT_SUPPORTED;
+    const esp_err_t result = bsp_res == BSP_OK ? ESP_OK
+                                               : (bsp_res == BSP_ERR_NOT_SUPPORTED ? ESP_ERR_NOT_SUPPORTED : ESP_FAIL);
     if (result == ESP_OK) {
         s_cpu_applied_mhz = mhz;
-        ESP_LOGI(TAG, "state=%s target=%dMHz actual=%dMHz", kCpuStateNames[static_cast<unsigned>(next)], mhz,
-                 power_hw_cpu_freq_get());
+        const uint16_t actual_mhz = (pwr && pwr->ops && pwr->ops->get_cpu_freq_mhz)
+                                        ? pwr->ops->get_cpu_freq_mhz(pwr->ctx)
+                                        : 0;
+        ESP_LOGI(TAG, "state=%s target=%dMHz actual=%uMHz", kCpuStateNames[static_cast<unsigned>(next)], mhz,
+                 static_cast<unsigned>(actual_mhz));
     }
     return result;
 }

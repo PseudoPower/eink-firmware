@@ -1,8 +1,8 @@
 #include <driver/i2c_master.h>
 #include "rtc_service.h"
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
-#include "boards/common/bus/i2c/power_i2c.h"
-#include "boards/common/rtc/pcf8563/pcf8563.h"
+#include "drivers/bus/shared_i2c_bus.h"
+#include "drivers/bus/power_i2c.h"
+#include "drivers/rtc/pcf8563/pcf8563.h"
 #include "config.h"
 #include "infra/time/time_service.h"
 

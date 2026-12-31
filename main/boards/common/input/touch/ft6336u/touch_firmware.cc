@@ -3,7 +3,7 @@
 #include <freertos/task.h>
 #include "sdkconfig.h"
 #include "touch_firmware.h"
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
+#include "drivers/bus/shared_i2c_bus.h"
 #include "boards/common/display/epdiy/panel/epd_board_adapter.h"
 #include "config.h"
 #if defined(FT6336U_UPGRADE_EMBEDDED)

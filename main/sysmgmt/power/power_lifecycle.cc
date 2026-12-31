@@ -23,9 +23,10 @@
 #include "boards/common/board/dual_network_board.h"
 #include "boards/common/board/nt26_board.h"
 #include "boards/common/input/input.h"
+#include "bsp_power.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
-#include "boards/common/power/cx25601n/cx25601n.h"
 #include "boards/common/power/power_hw.h"
+#include "drivers/power/bsp_power_common.h"
 #include "boards/common/storage/sd_access.h"
 #include "boards/common/storage/sd_log_writer.h"
 #include "config.h"
@@ -137,13 +138,20 @@ static void PowerOffTask(void*) {
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     ESP_LOGI(TAG, "operation=power_off stage=pulse");
+    bsp_power_t* pwr = bsp_power_get();
     bool failed = false;
     for (;;) {
-        const auto pulse = power_hw_power_off_pulse();
-        if (pulse != ESP_OK && !failed) {
+        const bsp_err_t pulse = (pwr && pwr->ops && pwr->ops->power_off)
+                                    ? pwr->ops->power_off(pwr->ctx)
+                                    : BSP_ERR_NOT_SUPPORTED;
+        if (pulse == BSP_ERR_NOT_SUPPORTED && pwr && pwr->ops && pwr->ops->enter_deep_sleep) {
+            ESP_LOGI(TAG, "operation=power_off stage=deep_sleep_fallback");
+            (void)pwr->ops->enter_deep_sleep(pwr->ctx);
+        }
+        if (pulse != BSP_OK && !failed) {
             ESP_LOGE(TAG, "operation=power_off stage=pulse code=%d", static_cast<int>(pulse));
         }
-        failed = pulse != ESP_OK;
+        failed = pulse != BSP_OK;
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
@@ -157,7 +165,10 @@ static void BatteryShutdownTask(void* arg) {
     if (!shown) {
         ESP_LOGW(TAG, "Battery protect: notice unavailable; continue protective shutdown");
     }
-    const esp_err_t err = cx25601n_enter_batfet_shutdown();
+    const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+    const esp_err_t err = (charger && charger->enter_batfet_shutdown)
+                              ? charger->enter_batfet_shutdown()
+                              : ESP_ERR_NOT_SUPPORTED;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Battery protect: BATFET shutdown failed, err=%d; use power key", err);
     }
@@ -173,6 +184,7 @@ void PowerLifecycleInit() {
     const PowerHardwareCallbacks callbacks{nullptr, nullptr, nullptr, SleepCancelled};
 #endif
     power_hw_configure(&callbacks);
+    bsp_power_register_battery_shutdown_cb(PowerLifecycleBeginBatteryShutdown);
 }
 
 #if !CONFIG_METALIO_READER

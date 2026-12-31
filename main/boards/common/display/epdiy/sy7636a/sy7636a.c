@@ -1,5 +1,5 @@
  #include <esp_log.h>
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
+#include "drivers/bus/shared_i2c_bus.h"
 #include "sy7636a.h"
 
 static const char* TAG = "sy7636a";

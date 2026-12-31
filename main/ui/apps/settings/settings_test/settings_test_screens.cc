@@ -19,9 +19,9 @@
 #include "boards/common/board/board.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
-#include "boards/common/power/cx25601n/cx25601n.h"
-#include "boards/common/rtc/pcf8563/pcf8563.h"
-#include "boards/common/sensor/sc7a20h/sc7a20h.h"
+#include "drivers/power/bsp_power_common.h"
+#include "drivers/rtc/pcf8563/pcf8563.h"
+#include "drivers/sensor/sc7a20h/sc7a20h.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "business/diagnostics/panel_vcom.h"
 #include "config.h"
@@ -437,7 +437,8 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
     }
 
     {
-        const bool ok = cx25601n_is_ready();
+        const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+        const bool ok = charger != nullptr && charger->is_ready != nullptr && charger->is_ready();
         set_row("CX25601N", ok, ok ? "" : LangString_SETTINGS_TEST_NOT_DETECTED);
     }
 

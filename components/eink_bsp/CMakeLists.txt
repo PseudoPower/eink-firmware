@@ -36,7 +36,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION)
     endif()
     list(REMOVE_DUPLICATES _bsp_requires)
     idf_component_register(
-        INCLUDE_DIRS "include"
+        INCLUDE_DIRS "include" "."
         REQUIRES ${_bsp_requires}
     )
     return()
@@ -83,12 +83,12 @@ if(NOT "${BSP_BOARD_TARGET}" STREQUAL "${IDF_TARGET}")
         "eink_bsp: board '${_bsp_active_board}' requires IDF_TARGET='${BSP_BOARD_TARGET}', got '${IDF_TARGET}'")
 endif()
 
-set(_bsp_srcs "src/bsp_defaults.c" ${BSP_BOARD_SRCS})
+set(_bsp_srcs ${BSP_BOARD_SRCS} "src/bsp_defaults.c")
 list(REMOVE_DUPLICATES _bsp_srcs)
 
 set(_bsp_register_args
     SRCS ${_bsp_srcs}
-    INCLUDE_DIRS "include"
+    INCLUDE_DIRS "include" "."
     REQUIRES ${BSP_BOARD_REQUIRES}
 )
 if(BSP_BOARD_LDFRAGMENTS)

@@ -1,7 +1,7 @@
 
 #include "tps65185.h"
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
-#include "boards/common/io/pca9555/pca9555.h"
+#include "drivers/bus/shared_i2c_bus.h"
+#include "drivers/io_expander/pca9555/pca9555.h"
 #include "boards/common/display/epdiy/panel/epd_board.h"
 #include "esp_err.h"
 #include "esp_log.h"

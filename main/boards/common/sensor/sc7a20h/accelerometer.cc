@@ -6,8 +6,8 @@
 #include <freertos/task.h>
 #include "accelerometer.h"
 #include "infra/tasks/task_create.h"
-#include "boards/common/bus/i2c/power_i2c.h"
-#include "sc7a20h.h"
+#include "drivers/bus/power_i2c.h"
+#include "drivers/sensor/sc7a20h/sc7a20h.h"
 
 #define TAG "Accelerometer"
 static power_i2c_t s_bus{};

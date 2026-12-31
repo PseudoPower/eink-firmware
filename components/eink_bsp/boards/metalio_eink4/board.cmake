@@ -4,13 +4,35 @@ set(BSP_BOARD_TARGET "esp32s3")
 
 set(BSP_BOARD_SRCS
     "boards/metalio_eink4/board_profile.c"
+    "boards/metalio_eink4/board_power.cc"
+    "drivers/bus/bsp_bus_quiesce.c"
+    "drivers/bus/power_i2c.c"
+    "drivers/bus/peripheral_i2c_bus.c"
+    "drivers/bus/i2c_device_adapters.c"
+    "drivers/io_expander/tca95xx/tca95xx_driver.c"
+    "drivers/rtc/pcf8563/pcf8563.cc"
+    "drivers/sensor/sc7a20h/sc7a20h.cc"
+    "drivers/power/bsp_power_common.c"
+    "drivers/power/cx25601n/cx25601n.cc"
+    "drivers/power/bq27220/bq27220_driver.cc"
 )
 
 set(BSP_BOARD_REQUIRES
     esp_common
+    esp_driver_gpio
+    esp_driver_i2c
+    esp_driver_uart
     esp_hw_support
+    esp_io_expander_tca95xx_16bit
+    esp_lcd
+    esp_pm
+    esp_rom
+    esp_system
     esp_timer
+    freertos
+    hal
     log
+    soc
 )
 
 set(BSP_BOARD_LDFRAGMENTS "")

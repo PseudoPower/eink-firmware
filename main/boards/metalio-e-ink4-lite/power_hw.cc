@@ -1,10 +1,13 @@
+/**
+ * @brief 397-Lite 板型的原厂蓝牙模式 4 / P10 / UART GPIO 过渡钩子；
+ *        启动引脚准备、ADC 充电检测与 GPIO15 关机脉冲由 eink_bsp 提供。
+ */
 #include <stdio.h>
 #include <atomic>
 #include <chrono>
 #include <mutex>
 #include <driver/gpio.h>
 #include <driver/uart.h>
-#include <esp_adc/adc_oneshot.h>
 #include <esp_check.h>
 #include <esp_lcd_touch_cst816s.h>
 #include <esp_log.h>
@@ -14,10 +17,10 @@
 #include <freertos/task.h>
 #include <iot_button.h>
 #include <hal/gpio_ll.h>
+#include "bsp_power.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/audio/bluetooth/simple_uart.hpp"
 #include "boards/common/bluetooth/ble_page_turner.h"
-#include "boards/common/bus/i2c/peripheral_i2c_bus.h"
 #include "boards/common/input/input.h"
 #include "boards/common/input/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
@@ -26,6 +29,8 @@
 #include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/sd_access.h"
 #include "config.h"
+#include "drivers/bus/peripheral_i2c_bus.h"
+#include "drivers/power/bsp_power_common.h"
 #include "infra/storage/key_bindings.h"
 #include "lite_power.h"
 
@@ -48,63 +53,13 @@ static std::atomic<bool> s_mode4_ack{false};
 static std::atomic<bool> s_bt_chip_sleeping{false};
 static bool s_wake_sent = false;
 static bool s_wake_retried = false;
-static std::atomic<int> s_pa_level{-1}; // 模式切换后原电平失效
-
-static adc_oneshot_unit_handle_t s_charge_adc = nullptr;
-static adc_channel_t s_charge_channel;
+static std::atomic<int> s_pa_level{-1};  // 模式切换后原电平失效
 
 static bool VolumeWakeEnabled() {
     return KeyBindingsNeedsWake(BindingKey::VolumeUp) || KeyBindingsNeedsWake(BindingKey::VolumeDown);
 }
 
-void LiteChargeInit() {
-    adc_unit_t unit;
-    ESP_RETURN_VOID_ON_ERROR(adc_oneshot_io_to_channel(BOARD_CHARGE_STAT_GPIO, &unit, &s_charge_channel), TAG,
-                             "charge ADC GPIO mapping");
-    gpio_config_t done = {
-        .pin_bit_mask = 1ULL << BOARD_CHARGE_DONE_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE, // DONE 开漏，低电平表示充满
-    };
-    ESP_RETURN_VOID_ON_ERROR(gpio_config(&done), TAG, "charge DONE gpio");
-
-    adc_oneshot_unit_init_cfg_t init = {.unit_id = unit, .clk_src = ADC_RTC_CLK_SRC_DEFAULT};
-    adc_oneshot_unit_handle_t adc = nullptr;
-    ESP_RETURN_VOID_ON_ERROR(adc_oneshot_new_unit(&init, &adc), TAG, "charge ADC unit");
-    adc_oneshot_chan_cfg_t channel = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
-    const esp_err_t err = adc_oneshot_config_channel(adc, s_charge_channel, &channel);
-    if (err != ESP_OK) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(adc_oneshot_del_unit(adc));
-        ESP_LOGE(TAG, "operation=charge_status stage=adc_config code=0x%x", static_cast<unsigned>(err));
-        return;
-    }
-    s_charge_adc = adc;
-}
-
-LiteChargeState LiteChargeGetStatus() {
-    if (!s_charge_adc) {
-        return LiteChargeState::Unavailable;
-    }
-    if (gpio_get_level(BOARD_CHARGE_DONE_GPIO) == 0) {
-        return LiteChargeState::Full;
-    }
-    int raw = 0;
-    static bool read_failed = false;
-    const esp_err_t err = adc_oneshot_read(s_charge_adc, s_charge_channel, &raw);
-    if (err != ESP_OK && !read_failed) {
-        ESP_LOGW(TAG, "operation=charge_status stage=adc_read code=0x%x", static_cast<unsigned>(err));
-    }
-    read_failed = err != ESP_OK;
-    if (read_failed) {
-        return LiteChargeState::Unavailable;
-    }
-    // 按 12 位 ADC 和 3.3 V 满量程估算电阻网络电压。
-    const int mv = raw * 3300 / 4095;
-    return mv > BOARD_CHARGE_USB_ABSENT_MAX_MV ? LiteChargeState::Charging : LiteChargeState::Discharging;
-}
-
 void LitePowerOnUartData(const std::vector<uint8_t>& data) {
-    // 串口接收任务可能分包交付同一行。
     static constexpr char ack[] = "SET MODE 4";
     static size_t matched = 0;
     for (uint8_t ch : data) {
@@ -138,7 +93,6 @@ static esp_err_t SetPeripheralPinsParked(bool park, LitePeripheralPin (&pins)[N]
             ESP_RETURN_ON_ERROR(gpio_output_disable(pin), TAG, "park peripheral IO");
             ESP_RETURN_ON_ERROR(gpio_set_pull_mode(pin, GPIO_FLOATING), TAG, "float peripheral IO");
         } else {
-            // 仅恢复输出使能，保留 UART 和 I2S 的 GPIO 矩阵路由。
             if (saved.oe) {
                 gpio_ll_output_enable(&GPIO, pin);
             }
@@ -174,7 +128,6 @@ static esp_err_t SleepBtChipLocked() {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (!s_mode4_ack.load()) {
-        // 兼容未实现模式 4 的固件，仍能响应时不得驱动正在输出时钟的 BCLK。
         if (IOExpander::getInstance().setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, false) == ESP_OK) {
             ESP_LOGW(TAG, "Bluetooth chip mode 4 unconfirmed, UART active");
             return ESP_OK;
@@ -190,7 +143,6 @@ static esp_err_t SleepBtChipLocked() {
 }
 
 esp_err_t LitePulseBtChipWake() {
-    // BCLK 在蓝牙芯片运行时是时钟输出，检测到活动时不能拉低。
     ESP_RETURN_ON_ERROR(gpio_set_direction(BT_CHIP_WAKE_GPIO, GPIO_MODE_INPUT), TAG, "sample BCLK");
     const int initial = gpio_get_level(BT_CHIP_WAKE_GPIO);
     for (int i = 0; i < 512; ++i) {
@@ -223,7 +175,6 @@ static esp_err_t WakeBtChip(std::unique_lock<std::mutex>& lock) {
         BluetoothAudio_OnPowerRestored();
         s_wake_sent = true;
     }
-    // 模式切换会重配扩展引脚。等待期间保持 GPIO 协议暂停，避免与电源策略互相等待。
     lock.unlock();
     const bool ready = BluetoothAudio_WaitModeReady(7000);
     lock.lock();
@@ -238,7 +189,6 @@ static esp_err_t WakeBtChip(std::unique_lock<std::mutex>& lock) {
     }
     const esp_err_t protocol = UartGpioResume();
     if (protocol != ESP_OK) {
-        // 音频与 GPIO 均无应答时只补一次完整唤醒，避免反复切换模式。
         if (!ready && protocol == ESP_ERR_TIMEOUT && !s_wake_retried) {
             s_wake_retried = true;
             ESP_LOGW(TAG, "Bluetooth wake timeout, retrying once RX=%d", gpio_get_level(BT_AUDIO_RX_PIN));
@@ -265,16 +215,13 @@ static esp_err_t RestoreSupplyLocked() {
     if (s_supply == PeripheralSupply::On) {
         return ESP_OK;
     }
-    // 蓝牙芯片退出模式 4 后引脚状态可能丢失，先保持触摸复位再接通共享供电。
     ESP_RETURN_ON_ERROR(LiteSetTouchReset(0), TAG, "hold touch before P10");
-    // P10 恢复期间固定 CLK，待 SDMMC 接管后再输出时钟。
     ESP_RETURN_ON_ERROR(gpio_set_level(SDMMC_CLK_PIN, 0), TAG, "preset SD CLK");
     gpio_config_t clock{};
     clock.pin_bit_mask = BIT64(SDMMC_CLK_PIN);
     clock.mode = GPIO_MODE_OUTPUT;
     ESP_RETURN_ON_ERROR(gpio_config(&clock), TAG, "hold SD CLK");
     ESP_RETURN_ON_ERROR(IOExpander::getInstance().setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, true), TAG, "restore P10");
-    // 卡上电后再使能上拉，避免信号线反向供电。DAT3 必须在首个命令前为高。
     gpio_config_t lines{};
     lines.pin_bit_mask = BIT64(SDMMC_CMD_PIN) | BIT64(SDMMC_D0_PIN) | BIT64(SDMMC_DAT3_PIN);
     lines.mode = GPIO_MODE_INPUT;
@@ -291,7 +238,6 @@ static esp_err_t RestoreSupplyLocked() {
 }
 
 static esp_err_t RecoverTouchBus() {
-    // RTC、加速度计与触摸共用总线。复位主机时保留已注册的设备句柄。
     if (!PeripheralI2cBus_Lock(200)) {
         return ESP_ERR_TIMEOUT;
     }
@@ -307,7 +253,6 @@ static esp_err_t RecoverTouchBus() {
     if (err != ESP_OK) {
         return err;
     }
-    // 与冷启动一致，验证寄存器读事务。部分屏幕返回 ID 0，不按数值筛选。
     constexpr uint8_t kChipIdReg = 0xA7;
     uint8_t id = 0;
     err = power_i2c_write_read(PeripheralI2cBus_PowerBus(), ESP_LCD_TOUCH_IO_I2C_CST816S_ADDRESS,
@@ -345,7 +290,6 @@ static esp_err_t RestorePanelLocked() {
     if (!s_panel_needs_init) {
         return ESP_OK;
     }
-    // SPI 总线和 IO 句柄仍有效，控制器寄存器及波形表已随 P10 掉电。
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "reset SSD1677");
     vTaskDelay(pdMS_TO_TICKS(100));
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "init SSD1677");
@@ -366,7 +310,6 @@ esp_err_t LiteSetTouchReset(int level) {
 }
 
 esp_err_t LiteWakeTouch() {
-    // 提前到达的按键事件不能在模式切换期间接通 P10，待机任务会继续恢复触摸。
     std::lock_guard<std::mutex> lock(s_peripheral_mutex);
     const esp_err_t err = RestoreSupplyLocked();
     if (err != ESP_OK) {
@@ -388,7 +331,6 @@ esp_err_t power_hw_pa_set(bool on) {
     return err;
 }
 
-// 主电源由开关机芯片保持，蓝牙芯片单独进入低功耗模式。
 bool power_hw_main_rail_is_on(void) {
     return true;
 }
@@ -401,36 +343,29 @@ esp_err_t power_hw_main_rail_set(bool on) {
     return on ? ESP_OK : ESP_ERR_NOT_SUPPORTED;
 }
 
-esp_err_t power_hw_prepare_power_off() {
+static bsp_err_t PreparePowerOffHook(void) {
     std::unique_lock<std::mutex> lock(s_peripheral_mutex);
-    ESP_RETURN_ON_ERROR(WakeBtChip(lock), TAG, "power off GPIO");
-    ESP_RETURN_ON_ERROR(power_hw_pa_set(false), TAG, "power off PA");
-    return RestorePanelLocked();
+    const esp_err_t wake = WakeBtChip(lock);
+    if (wake != ESP_OK) {
+        return bsp_err_from_esp(wake);
+    }
+    const esp_err_t pa = power_hw_pa_set(false);
+    if (pa != ESP_OK) {
+        return bsp_err_from_esp(pa);
+    }
+    return bsp_err_from_esp(RestorePanelLocked());
 }
 
-esp_err_t power_hw_power_off_pulse() {
-    const esp_err_t high = gpio_set_level(BOARD_POWER_OFF_GPIO, 1);
-    if (high != ESP_OK) {
-        ESP_LOGE(TAG, "operation=power_off stage=pulse_high code=%d", int(high));
-        return high;
+static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_t cancel_cb, void* cancel_ctx) {
+    const bool cancelled = (cancel_cb != nullptr && cancel_cb(cancel_ctx)) || power_hw_sleep_cancelled();
+    if (cancelled || !SdAccessIsQuiescing() || !SdAccessIsIdle()) {
+        return BSP_ERR_ABORTED;
     }
-    vTaskDelay(pdMS_TO_TICKS(100));
-    const esp_err_t low = gpio_set_level(BOARD_POWER_OFF_GPIO, 0);
-    if (low != ESP_OK) {
-        ESP_LOGE(TAG, "operation=power_off stage=pulse_low code=%d", int(low));
-    }
-    return low;
-}
-
-esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
-    if (power_hw_sleep_cancelled() || !SdAccessIsQuiescing() || !SdAccessIsIdle()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    #if CONFIG_PM_ENABLE
+#if CONFIG_PM_ENABLE
     const esp_err_t buttons = iot_button_stop();
     if (buttons != ESP_OK) {
         ESP_LOGW(TAG, "sleep button pause failed: code=%d", int(buttons));
-        return buttons;
+        return bsp_err_from_esp(buttons);
     }
 
     struct ButtonResume {
@@ -443,42 +378,55 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     } button_resume;
 
     if (InputHasStandbyKey()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_ABORTED;
     }
 
-    ESP_RETURN_ON_ERROR(esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL), TAG, "reset wake sources");
+    esp_err_t err = esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    if (err != ESP_OK) {
+        return bsp_err_from_esp(err);
+    }
     gpio_wakeup_disable(BOOT_BUTTON_GPIO);
     gpio_wakeup_disable(POWER_BUTTON_GPIO);
     if (KeyBindingsNeedsWake(BindingKey::Boot)) {
-        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(BOOT_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL), TAG, "arm boot key");
+        err = gpio_wakeup_enable(BOOT_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL);
+        if (err != ESP_OK) {
+            return bsp_err_from_esp(err);
+        }
     }
     if (KeyBindingsNeedsWake(BindingKey::Power)) {
-        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(POWER_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL), TAG, "arm power key");
+        err = gpio_wakeup_enable(POWER_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL);
+        if (err != ESP_OK) {
+            return bsp_err_from_esp(err);
+        }
     }
-    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), TAG, "enable GPIO wake");
+    err = esp_sleep_enable_gpio_wakeup();
+    if (err != ESP_OK) {
+        return bsp_err_from_esp(err);
+    }
     if (VolumeWakeEnabled()) {
-        // 无独立中断线：按原按键采样量级定时唤醒，读取电平后由策略决定继续睡眠。
         if (max_sleep_us == 0 || max_sleep_us > BOARD_STANDBY_KEY_POLL_US) {
             max_sleep_us = BOARD_STANDBY_KEY_POLL_US;
         }
     }
     if (max_sleep_us > 0) {
-        ESP_RETURN_ON_ERROR(esp_sleep_enable_timer_wakeup(max_sleep_us), TAG, "arm standby timer");
+        err = esp_sleep_enable_timer_wakeup(max_sleep_us);
+        if (err != ESP_OK) {
+            return bsp_err_from_esp(err);
+        }
     }
 
     fflush(stdout);
-    #if defined(CONFIG_ESP_CONSOLE_UART_NUM) && (CONFIG_ESP_CONSOLE_UART_NUM >= 0)
+#if defined(CONFIG_ESP_CONSOLE_UART_NUM) && (CONFIG_ESP_CONSOLE_UART_NUM >= 0)
     uart_wait_tx_idle_polling(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
-    #endif
+#endif
     if (!BlePageTurnerPrepareSleep()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
-    esp_err_t err;
     {
         auto& uart = SimpleUart::getInstance();
         std::unique_lock<std::recursive_timed_mutex> transaction(uart.commandMutex(), std::defer_lock);
         if (!transaction.try_lock_for(std::chrono::milliseconds(100))) {
-            return ESP_ERR_TIMEOUT;
+            return BSP_ERR_TIMEOUT;
         }
         err = esp_light_sleep_start();
     }
@@ -500,12 +448,12 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     s_key_wake_latch.store(latch);
     gpio_wakeup_disable(BOOT_BUTTON_GPIO);
     gpio_wakeup_disable(POWER_BUTTON_GPIO);
-    return err;
-    #else
+    return bsp_err_from_esp(err);
+#else
     (void)max_sleep_us;
     ESP_LOGW(TAG, "light sleep skipped (CONFIG_PM_ENABLE off)");
-    return ESP_ERR_NOT_SUPPORTED;
-    #endif
+    return BSP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
@@ -517,12 +465,7 @@ esp_err_t power_hw_sleep_init(void) {
 }
 
 void power_hw_report_sleep_reset(void) {
-    static bool reported = false;
-    if (reported) {
-        return;
-    }
-    reported = true;
-    ESP_LOGI(TAG, "reset reason=%d", int(esp_reset_reason()));
+    bsp_power_report_reset_common();
 }
 
 esp_err_t power_hw_sd_park(void) {
@@ -563,91 +506,105 @@ esp_err_t power_hw_sd_restore(void) {
     return ESP_OK;
 }
 
-esp_err_t power_hw_standby_rails_park(void) {
+static bsp_err_t StandbyRailsParkHook(void) {
     const esp_err_t err = power_hw_pa_set(false);
     if (err != ESP_OK) {
-        return err;
+        return bsp_err_from_esp(err);
     }
     if (!s_standby_rails_prepared) {
         power_hw_network_prepare_off();
         s_standby_rails_prepared = true;
     }
     if (power_hw_sleep_cancelled()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_ABORTED;
     }
     std::lock_guard<std::mutex> lock(s_peripheral_mutex);
     if (s_supply == PeripheralSupply::Off) {
-        return ESP_OK;
+        return BSP_OK;
     }
     if (!s_panel || !s_sd_parked || !SdAccessIsQuiescing() || !SdAccessIsIdle() ||
         SdCardManager::GetInstance().HasCard()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
-    // 屏幕已完成待机全刷，SD 已卸载。复位线保持低电平，避免掉电后反向供电。
     s_touch_held = true;
-    ESP_RETURN_ON_ERROR(LiteSetTouchReset(0), TAG, "hold touch reset");
+    if (LiteSetTouchReset(0) != ESP_OK) {
+        return BSP_ERR_IO;
+    }
     s_panel_needs_init = true;
-    ESP_RETURN_ON_ERROR(gpio_set_level(EPD_PIN_RST, 0), TAG, "hold SSD1677 reset");
+    if (gpio_set_level(EPD_PIN_RST, 0) != ESP_OK) {
+        return BSP_ERR_IO;
+    }
     gpio_config_t sd_pins{};
     sd_pins.pin_bit_mask = BIT64(SDMMC_CLK_PIN) | BIT64(SDMMC_CMD_PIN) |
                            BIT64(SDMMC_D0_PIN) | BIT64(SDMMC_DAT3_PIN);
     sd_pins.mode = GPIO_MODE_INPUT;
-    // 关电前撤销上拉并弱下拉，避免待机期间总线浮空。
     sd_pins.pull_down_en = GPIO_PULLDOWN_ENABLE;
     s_supply = PeripheralSupply::Unknown;
-    ESP_RETURN_ON_ERROR(gpio_config(&sd_pins), TAG, "park SD pins");
-    // 屏幕与 SD 卡共用 P10，断电前隔离 SPI 输出，避免信号线反向供电。
+    if (gpio_config(&sd_pins) != ESP_OK) {
+        return BSP_ERR_IO;
+    }
     for (auto& [pin, saved] : s_panel_pins) {
-        ESP_RETURN_ON_ERROR(gpio_get_io_config(pin, &saved), TAG, "save panel IO");
+        if (gpio_get_io_config(pin, &saved) != ESP_OK) {
+            return BSP_ERR_IO;
+        }
     }
     s_panel_pins_parked = true;
-    ESP_RETURN_ON_ERROR(SetPeripheralPinsParked(true, s_panel_pins), TAG, "park panel IO");
-    ESP_RETURN_ON_ERROR(IOExpander::getInstance().setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, false), TAG, "cut P10");
+    if (SetPeripheralPinsParked(true, s_panel_pins) != ESP_OK) {
+        return BSP_ERR_IO;
+    }
+    if (IOExpander::getInstance().setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, false) != ESP_OK) {
+        return BSP_ERR_IO;
+    }
     s_supply = PeripheralSupply::Off;
     ESP_LOGI(TAG, "P10 off");
-    return SleepBtChipLocked();
+    return bsp_err_from_esp(SleepBtChipLocked());
 }
 
-esp_err_t power_hw_standby_rails_restore(void) {
+static bsp_err_t StandbyRailsRestoreHook(void) {
     {
         std::unique_lock<std::mutex> lock(s_peripheral_mutex);
         const esp_err_t wake = WakeBtChip(lock);
         if (wake != ESP_OK) {
-            return wake;
+            return bsp_err_from_esp(wake);
         }
-        ESP_RETURN_ON_ERROR(RestorePanelLocked(), TAG, "standby display");
+        const esp_err_t panel = RestorePanelLocked();
+        if (panel != ESP_OK) {
+            return bsp_err_from_esp(panel);
+        }
         if (s_touch_held) {
-            // 触摸故障不阻塞屏幕、SD 和实体键恢复，错误由触摸恢复流程记录。
             if (RestoreTouchLocked() == ESP_OK && s_after_touch_wake) {
                 s_after_touch_wake();
             }
         }
     }
     if (!s_standby_rails_prepared) {
-        return ESP_OK;
+        return BSP_OK;
     }
     s_standby_rails_prepared = false;
     power_hw_network_restored(true);
-    return ESP_OK;
+    return BSP_OK;
 }
 
-void power_hw_boot_prepare(void) {
-    power_hw_report_sleep_reset();
-    gpio_config_t config{};
-    config.pin_bit_mask = 1ULL << BOARD_POWER_OFF_GPIO;
-    config.mode = GPIO_MODE_OUTPUT;
-    // 先预置空闲高电平，再启用输出，避免启动时产生关机低脉冲。
-    esp_err_t result = gpio_set_level(BOARD_POWER_OFF_GPIO, 1);
-    if (result == ESP_OK) {
-        result = gpio_config(&config);
+static bsp_err_t SetRailHook(bsp_power_rail_t rail, bool on) {
+    if (rail == BSP_RAIL_SCREEN) {
+        return bsp_err_from_esp(IOExpander::getInstance().setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, on));
     }
-    if (result != ESP_OK) {
-        ESP_LOGE(TAG, "operation=boot stage=power_pulse_gpio code=%d", int(result));
-    }
+    return BSP_OK;
+}
+
+void power_hw_register_topology_hooks(void) {
+    static const bsp_power_board_hooks_t kHooks = {
+        .set_rail = SetRailHook,
+        .prepare_light_sleep = StandbyRailsParkHook,
+        .light_sleep_cycle = LightSleepCycleHook,
+        .resume_from_sleep = StandbyRailsRestoreHook,
+        .prepare_power_off = PreparePowerOffHook,
+        .power_off = nullptr,  // 由 eink_bsp/boards/metalio_eink4_lite/board_power.cc 直接经 GPIO15 执行
+    };
+    bsp_power_register_board_hooks(&kHooks);
 }
 
 esp_err_t power_hw_bt_power_reset(void) {
-    // 397没有独立蓝牙复位脚，共享电源轨不可用于单独复位。
     ESP_LOGW(TAG, "BT hardware reset unsupported on this board");
     return ESP_ERR_NOT_SUPPORTED;
 }

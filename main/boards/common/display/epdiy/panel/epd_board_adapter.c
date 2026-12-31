@@ -23,8 +23,8 @@
 #include "boards/common/display/epdiy/sy7636a/sy7636a.h"
 #include "epd_board_adapter.h"
 #include "boards/common/storage/sdmmc/sdmmc_storage.h"
-#include "boards/common/io/pca9555/pca9555.h"
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
+#include "drivers/io_expander/pca9555/pca9555.h"
+#include "drivers/bus/shared_i2c_bus.h"
 #include "config.h"
 
 #define TAG "epd_eink4p"

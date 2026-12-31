@@ -9,7 +9,33 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-ALIASES = {"470": "metalio-e-ink4-plus", "397": "metalio-e-ink-4", "397-lite": "metalio-e-ink4-lite"}
+BSP_BOARDS_DIR = ROOT / "components/eink_bsp/boards"
+ALIASES = {
+    "470": "metalio_eink4_plus",
+    "397": "metalio_eink4",
+    "397-lite": "metalio_eink4_lite",
+    "metalio-e-ink4-plus": "metalio_eink4_plus",
+    "metalio-e-ink-4": "metalio_eink4",
+    "metalio-e-ink4-lite": "metalio_eink4_lite",
+}
+LEGACY_BOARD_TYPE = {
+    "metalio_eink4_plus": "CONFIG_BOARD_TYPE_METALIO_E_INK4_PLUS",
+    "metalio_eink4": "CONFIG_BOARD_TYPE_METALIO_E_INK_4",
+    "metalio_eink4_lite": "CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE",
+}
+
+
+def discover_bsp_boards():
+    """Auto-discover boards under components/eink_bsp/boards/<board>/."""
+    boards = {}
+    if not BSP_BOARDS_DIR.is_dir():
+        return boards
+    for entry in sorted(BSP_BOARDS_DIR.iterdir()):
+        if not entry.is_dir():
+            continue
+        if (entry / "board.cmake").is_file() and (entry / "sdkconfig.defaults").is_file():
+            boards[entry.name] = entry
+    return boards
 
 
 def board_target(defaults):
@@ -21,8 +47,13 @@ def board_target(defaults):
 
 
 def main():
+    discovered = discover_bsp_boards()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("board", help="470-reader-single, 470-reader-linkui, 470-reader, 470, 397-reader, 397, 397-lite, or a board directory name; append -global for Global")
+    parser.add_argument(
+        "board",
+        help="470-reader-single, 470-reader-linkui, 470-reader, 470, 397-reader, 397, 397-lite, "
+             "or a BSP board directory name under components/eink_bsp/boards/; append -global for Global",
+    )
     parser.add_argument("action", choices=["build", "reconfigure", "menuconfig"], nargs="?", default="build")
     parser.add_argument("--build-dir", type=Path)
     args = parser.parse_args()
@@ -35,10 +66,13 @@ def main():
     reader_397 = args.board == "397-reader"
     reader = linkui or single or args.board == "470-reader" or reader_397
     name = "397" if reader_397 else ("470" if reader else (args.board[:-7] if international else args.board))
-    directory = ALIASES.get(name, name)
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", directory):
+    bsp_board = ALIASES.get(name, name)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", bsp_board):
         parser.error("Invalid board directory name")
-    board_dir = ROOT / "main/boards" / directory
+    board_dir = discovered.get(bsp_board)
+    if board_dir is None:
+        available = ", ".join(sorted(discovered))
+        parser.error(f"Unknown board '{bsp_board}' (discovered under components/eink_bsp/boards/: {available})")
     try:
         target = board_target(board_dir / "sdkconfig.defaults")
     except (OSError, ValueError) as error:
@@ -50,20 +84,49 @@ def main():
     if marker.exists() and marker.read_text(encoding="utf-8").strip() != args.board:
         parser.error("Build directory belongs to another board; choose a separate directory")
     config = build / "sdkconfig"
-    selection = "CONFIG_BOARD_TYPE_" + directory.replace("-", "_").upper()
-    choices = re.findall(r"^\s*config (BOARD_TYPE_\w+)",
-                         (ROOT / "main/Kconfig.projbuild").read_text(encoding="utf-8"), re.MULTILINE)
-    choices = [choice for choice in choices if not choice.endswith("_GLOBAL")]
-    if selection.removeprefix("CONFIG_") not in choices:
+
+    bsp_selection = "CONFIG_BSP_BOARD_" + bsp_board.upper()
+    bsp_choices = re.findall(
+        r"^\s*config (BSP_BOARD_\w+)",
+        (ROOT / "components/eink_bsp/Kconfig").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    if bsp_selection.removeprefix("CONFIG_") not in bsp_choices:
+        parser.error(f"BSP board symbol {bsp_selection} is not registered in components/eink_bsp/Kconfig")
+
+    legacy_selection = LEGACY_BOARD_TYPE.get(bsp_board)
+    legacy_choices = re.findall(
+        r"^\s*config (BOARD_TYPE_\w+)",
+        (ROOT / "main/Kconfig.projbuild").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    legacy_choices = [choice for choice in legacy_choices if not choice.endswith("_GLOBAL")]
+    if legacy_selection is not None and legacy_selection.removeprefix("CONFIG_") not in legacy_choices:
         parser.error("Board/product selection is not registered in Kconfig.projbuild")
-    if config.exists() and not any(key + "=y" in config.read_text(encoding="utf-8").splitlines()
-                                   for key in (selection, selection + "_GLOBAL")):
-        parser.error("Existing sdkconfig selects a different board or product variant")
+
+    if config.exists():
+        existing_lines = set(config.read_text(encoding="utf-8").splitlines())
+        if bsp_selection + "=y" not in existing_lines:
+            parser.error("Existing sdkconfig selects a different BSP board")
+        if legacy_selection is not None and not any(
+            key + "=y" in existing_lines for key in (legacy_selection, legacy_selection + "_GLOBAL")
+        ):
+            parser.error("Existing sdkconfig selects a different board or product variant")
+
     if not marker.exists():
         marker.write_text(args.board + "\n", encoding="utf-8")
+
     selected_defaults = build / "board-selection.defaults"
-    selected_text = "".join("CONFIG_" + choice + "=y\n" if "CONFIG_" + choice == selection
-                            else "# CONFIG_" + choice + " is not set\n" for choice in choices)
+    selected_text = "".join(
+        "CONFIG_" + choice + "=y\n" if "CONFIG_" + choice == bsp_selection else "# CONFIG_" + choice + " is not set\n"
+        for choice in bsp_choices
+    )
+    if legacy_selection is not None:
+        selected_text += "".join(
+            "CONFIG_" + choice + "=y\n" if "CONFIG_" + choice == legacy_selection
+            else "# CONFIG_" + choice + " is not set\n"
+            for choice in legacy_choices
+        )
     selected_text += ("CONFIG_PRODUCT_GLOBAL=y\n# CONFIG_PRODUCT_DOMESTIC is not set\n" if international
                       else "CONFIG_PRODUCT_DOMESTIC=y\n# CONFIG_PRODUCT_GLOBAL is not set\n")
     if reader:
@@ -93,11 +156,15 @@ def main():
     if not selected_defaults.exists() or selected_defaults.read_text(encoding="utf-8") != selected_text:
         selected_defaults.write_text(selected_text, encoding="utf-8")
     defaults.append(selected_defaults)
-    command = [sys.executable, str(Path(idf) / "tools/idf.py"), "-B", str(build),
-               "-D", "IDF_TARGET=" + target,
-               "-D", "METALIO_WEREAD=" + ("ON" if reader else "OFF"),
-               "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
-               "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults), args.action]
+    command = [
+        sys.executable, str(Path(idf) / "tools/idf.py"), "-B", str(build),
+        "-D", "IDF_TARGET=" + target,
+        "-D", "BSP_BOARD=" + bsp_board,
+        "-D", "METALIO_WEREAD=" + ("ON" if reader else "OFF"),
+        "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
+        "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults),
+        args.action,
+    ]
     if linkui and args.action == "build":
         # IDF's standard success footer recommends overwriting the bootloader,
         # partition table and OTA data. Do not offer it for single-slot devices.

@@ -4,15 +4,15 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include "boards/common/bus/i2c/power_i2c.h"
+#include "bsp_power.h"
+#include "drivers/bus/power_i2c.h"
 #include "config.h"
-#if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-#include "lite_power.h"
-#endif
 
-// 共用电量计采样和电量显示，板级配置决定可识别的芯片。
+// 共用电量计采样和电量显示；硬件芯片访问委派给 eink_bsp 驱动。
 class BatteryGauge {
 public:
+    using ExternalVoltagePollerFn = int64_t (*)(uint16_t& percent, uint16_t& mv);
+
     /** @brief 获取板级电量计的常驻实例 */
     static BatteryGauge& GetInstance() {
         static BatteryGauge instance;
@@ -24,6 +24,9 @@ public:
      * @note 探测或初始化失败时暂不显示电量，后续采样限频重试
      */
     void Begin(const power_i2c_t* bus);
+
+    /** @brief 为无独立 I2C 电量计的板卡登记外部电压轮询源（如串口蓝牙芯片） */
+    void SetExternalVoltagePoller(ExternalVoltagePollerFn poller);
 
     /** @brief 待机或关机期间暂停新的探测，已启动的配置继续收尾 */
     void SetInitializationPaused(bool paused) {
@@ -52,29 +55,20 @@ public:
         bool chip_soc = false;
         uint16_t mv = 0;
         int16_t ma = 0;
-        uint16_t percent = 0; // 芯片或 AT 应答的原始 SOC
+        uint16_t percent = 0;  // 芯片或外部电压源返回的原始 SOC
         uint16_t design_mah = 0;
         uint16_t full_mah = 0;
         uint16_t remaining_mah = 0;
-        #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-        LiteChargeState charge = LiteChargeState::Unavailable;
-        #endif
+        bsp_charge_state_t charge = BSP_CHARGE_UNKNOWN;
     };
 
     /**
      * @brief 电量与充放电状态（对齐 Board::GetBatteryLevel）
-     * @param level 0..100，按实际启用的算法计算
-     * @param charging 电流 > +5mA 且 level < 100；Lite 根据供电和 DONE 信号判断
-     * @param discharging 电流 < -5mA；Lite 根据供电状态判断
-     * @param sample 可选的同次采样，电量无效时仍可查看模式和有效电压
-     * @return 采样尚未就绪或读取失败时返回 false
      */
     bool GetBatteryLevel(int& level, bool& charging, bool& discharging, Sample* sample = nullptr);
 
-    #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-    /** @brief 读取最近一次电池测试数据，不触发串口查询或 ADC 采样。 */
+    /** @brief 读取最近一次电池测试数据，不触发外部查询或 ADC 采样。 */
     Sample GetCachedSample();
-    #endif
 
     /** @brief 返回后台最近一次采样结果，不等待 I²C 或采样锁；未就绪时返回 false。 */
     bool GetCachedBatteryLevel(int& level, bool& charging, bool& discharging) const;
@@ -90,14 +84,9 @@ private:
     BatteryGauge(const BatteryGauge&) = delete;
     BatteryGauge& operator=(const BatteryGauge&) = delete;
 
-    #if BOARD_BATTERY_USE_CHIP_SOC
-    bool WriteWord(uint8_t reg, uint16_t value);
-    bool WaitOperationStatus(uint16_t mask, uint16_t expected, uint16_t& status);
-    bool UpdateDataWord(uint16_t address, uint16_t value);
+    void RegisterBspReader();
     bool ConfigureBq27220();
     bool SampleBq27220();
-    #endif
-
     void ResetDisplay();
     void PublishLevel(int level, bool charging, bool discharging);
     bool SampleLevel(int32_t initial_mv = 0);
@@ -120,30 +109,20 @@ private:
     static constexpr uint16_t kBatteryEmptyMv = 3300;
     static_assert(BOARD_BATTERY_FULL_MV > kBatteryEmptyMv && BOARD_BATTERY_FULL_MV <= UINT16_MAX);
     static constexpr uint16_t kFullConfirmMv = BOARD_BATTERY_FULL_MV;
-    #if !CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-    static_assert(BOARD_BATTERY_FULL_EXIT_MV > 0 && BOARD_BATTERY_FULL_EXIT_MV < BOARD_BATTERY_FULL_MV);
-    static constexpr uint16_t kFullExitMv = BOARD_BATTERY_FULL_EXIT_MV;
-    #endif
-    #ifdef BOARD_CX2271_SENSE_MILLIOHM
-    static_assert(BOARD_CX2271_SENSE_MILLIOHM > 0, "CX2271 sense resistance must be positive");
-    #endif
 
     Sample sample_{};
-    #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
     int64_t voltage_valid_until_us_ = 0;
-    #endif
+    ExternalVoltagePollerFn external_poller_ = nullptr;
     power_i2c_t bus_{};
-    #if BOARD_BATTERY_USE_CHIP_SOC
-    bool deferred_config_ = false; // 欠压启动时推迟芯片配置
-    #endif
+    bool deferred_config_ = false;  // 欠压启动时推迟芯片配置
     std::atomic<bool> initialization_paused_{false};
     std::atomic<bool> initializing_{false};
     uint8_t addr_ = 0x55;
     std::atomic<bool> ready_{false};
-    std::atomic<const char*> model_name_{nullptr}; // 仅发布已识别型号，界面读取无需等待采样锁
-    std::mutex mutex_; // 串行化初始化、采样及显示状态，锁顺序为状态锁 → I²C
+    std::atomic<const char*> model_name_{nullptr};  // 仅发布已识别型号，界面读取无需等待采样锁
+    std::mutex mutex_;  // 串行化初始化、采样及显示状态，锁顺序为状态锁 → I²C
     int64_t retry_at_us_ = 0;
-    int64_t next_error_us_ = 0; // 连续故障按时间限频，避免多调用方重复输出
+    int64_t next_error_us_ = 0;  // 连续故障按时间限频，避免多调用方重复输出
 
     int consecutive_err_ = 0;
 
@@ -159,7 +138,7 @@ private:
     int64_t sample_ready_at_us_ = kStartupDelayUs;
     int64_t last_soc_step_us_ = 0;
     int64_t full_above_since_us_ = 0;
-    bool full_confirmed_ = false;  // 唤醒后按电压或 Lite 的 DONE 信号校验满电状态
+    bool full_confirmed_ = false;
     int last_charge_dir_ = 0;
 };
 

@@ -1,5 +1,5 @@
 /**
- * @brief S31板型的供电、引脚保持与唤醒时序
+ * @brief S31 板型的原厂音频/蜂窝/蓝牙/SD/屏幕过渡钩子；核心电源机制由 eink_bsp 提供。
  */
 #include <atomic>
 #include <stdio.h>
@@ -10,6 +10,7 @@
 #include <esp_sleep.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include "bsp_power.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/audio/bluetooth/simple_uart.hpp"
 #include "boards/common/bluetooth/ble_page_turner.h"
@@ -20,12 +21,13 @@
 #include "boards/common/input/buttons/io_expander/expander_button_input.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/power_hw.h"
-#include "boards/common/power/s31_sleep/s31_sleep.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/sd_access.h"
 #include "boards/common/storage/sdmmc/sdmmc_storage.h"
 #include "config.h"
+#include "drivers/power/bsp_power_common.h"
 #include "infra/storage/key_bindings.h"
+#include "soc/esp32s31/s31_sleep.h"
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
 #include <hal/usb_serial_jtag_ll.h>
@@ -43,12 +45,6 @@ static std::atomic<int> s_main_rail_state{-1};  // -1=未知，0=关闭，1=开�
 static bool s_sd_parked = false;
 static bool s_standby_rails_prepared = false;  // 首次断电尝试后登记，退出待机或关机绘图前恢复
 static std::atomic<uint32_t> s_key_wake_latch{0};
-
-// Keep board-facing entry points stable; SDK details live in s31_sleep.
-void power_hw_boot_prepare(void) {
-    S31SleepCaptureReset();
-    epd_board_adapter_boot_release_holds();
-}
 
 void power_hw_report_sleep_reset(void) {
     S31SleepReportReset();
@@ -89,22 +85,17 @@ static bool EnableGpio2Wake(void) {
     return true;
 }
 
-// 浅睡硬件停用范围；SD/CNNT 恢复后确认副控制台时钟与 PHY。
 enum : unsigned {
-    kLsSd = 1u << 0,     // HoldPinsLow + Latch；退出待机或关机绘图前 Sd_Init
-    kLsPmic = 1u << 1,    // pmic_enter_sleep
-    kLsBus = 1u << 2,    // bus_hold_low + latch；退出待机或关机绘图前 bus_restore
-    kLsRails = 1u << 3,  // sleep_cut_rails；退出待机或关机绘图前 restore_rails
+    kLsSd = 1u << 0,
+    kLsPmic = 1u << 1,
+    kLsBus = 1u << 2,
+    kLsRails = 1u << 3,
 };
 
 constexpr unsigned kLightSleepHw = kLsSd | kLsPmic | kLsBus | kLsRails;
 
-/**
- * @brief SD/CNNT 恢复后恢复副控制台时钟与 PHY
- * @note 在 SdmmcStorage_Init 之后调用，保持已有 USB 配置。
- */
 static void ReviveUsjAfterSdRestore(void) {
-    #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
     usb_serial_jtag_ll_enable_bus_clock(true);
     usb_serial_jtag_ll_phy_set_defaults();
     usb_serial_jtag_ll_phy_enable_pad(true);
@@ -117,7 +108,7 @@ static void ReviveUsjAfterSdRestore(void) {
     esp_rom_printf("PowerHw: usj revive after SD conn=%d wait=%d\n", usb_serial_jtag_is_connected() ? 1 : 0, waited);
     ESP_LOGI(TAG, "usj revive after SD conn=%d waited=%dms", usb_serial_jtag_is_connected() ? 1 : 0, waited);
     fflush(stdout);
-    #endif
+#endif
 }
 
 esp_err_t power_hw_sd_park(void) {
@@ -159,7 +150,6 @@ esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
     return epd_board_adapter_audio_route_set(cellular);
 }
 
-// 待机和关机前恢复默认通路；硬件尚未就绪时无需操作。
 static void ResetAudioRouteToBluetooth() {
     const esp_err_t err = power_hw_cellular_voice_route_set(false);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -171,7 +161,6 @@ static esp_err_t CutStandbyRails(void) {
     if (!s_standby_rails_prepared) {
         Frontlight::GetInstance().ForceAllLow();
         power_hw_network_prepare_off();
-        // 写失败也可能已改变部分输出，首次尝试前即登记恢复责任。
         s_standby_rails_prepared = true;
     }
     return epd_board_adapter_sleep_cut_rails();
@@ -190,24 +179,24 @@ static esp_err_t RestoreStandbyRails(void) {
     return err;
 }
 
-esp_err_t power_hw_standby_rails_park(void) {
+static bsp_err_t StandbyRailsParkHook(void) {
     ResetAudioRouteToBluetooth();
     if (!s_standby_rails_prepared) {
         const esp_err_t err = epd_board_adapter_pmic_enter_sleep();
         if (err != ESP_OK) {
-            return err;
+            return bsp_err_from_esp(err);
         }
         epd_board_adapter_bus_hold_low();
     }
-    return CutStandbyRails();
+    return bsp_err_from_esp(CutStandbyRails());
 }
 
-esp_err_t power_hw_standby_rails_restore(void) {
+static bsp_err_t StandbyRailsRestoreHook(void) {
     const esp_err_t err = RestoreStandbyRails();
     if (err == ESP_OK) {
         epd_board_adapter_bus_restore();
     }
-    return err;
+    return bsp_err_from_esp(err);
 }
 
 static void SleepAbort(const char* why, unsigned applied) {
@@ -236,7 +225,6 @@ esp_err_t power_hw_pa_set(bool on) {
 #if !CONFIG_METALIO_READER
     return BluetoothAudio_SetPa(on);
 #else
-    // The reader never enables the amplifier on the shared power rail.
     return on ? ESP_ERR_NOT_SUPPORTED : epd_board_adapter_pa_set(false);
 #endif
 }
@@ -247,15 +235,12 @@ esp_err_t power_hw_bt_power_reset(void) {
     power_hw_network_prepare_off();
     esp_err_t err;
     {
-        // 等当前波形结束，并阻止 P14 断电期间探测/启动屏幕电源。
-        // 4G 清理与恢复可能更新 UI，必须放在此锁之外。
         FlashCacheGuard panel_guard;
         Vibration_Set(false);
         BluetoothAudio_SetPa(false);
         BluetoothAudio_OnPowerOff();
         err = epd_board_adapter_bt_power_reset();
         if (err == ESP_OK) {
-            // 与开机 P14 恢复路径一致，待电源稳定后才允许下一次刷屏。
             vTaskDelay(pdMS_TO_TICKS(POWER_RAIL_SETTLE_MS));
         }
     }
@@ -270,7 +255,6 @@ esp_err_t power_hw_bt_power_reset(void) {
 }
 
 esp_err_t power_hw_main_rail_set(bool on) {
-    // S31 无独立 MAIN_PWR；保持策略态幂等
     const int next = on ? 1 : 0;
     if (s_main_rail_state.exchange(next) == next) {
         return ESP_OK;
@@ -290,42 +274,50 @@ bool power_hw_main_rail_is_known(void) {
     return s_main_rail_state.load() >= 0;
 }
 
-esp_err_t power_hw_prepare_power_off() {
+static bsp_err_t PreparePowerOffHook(void) {
     ResetAudioRouteToBluetooth();
-    return power_hw_standby_rails_restore();
+    return StandbyRailsRestoreHook();
 }
 
-esp_err_t power_hw_power_off_pulse() {
+static bsp_err_t PowerOffHook(void) {
     Frontlight::GetInstance().ForceAllLow();
     epd_board_adapter_pwr_key_pulse_train();
-    return ESP_OK;
+    return BSP_OK;
 }
 
-/** @brief 待机浅睡保留 SD/CNNT hold；成功返回仅恢复按键，外围在退出待机或关机绘图前恢复。 */
-esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
-    // No timeout may force power removal with live files or boot hardware work.
-    if (!SdAccessIsQuiescing() || !SdAccessIsIdle() || power_hw_sleep_cancelled()) {
-        return ESP_ERR_INVALID_STATE;
+static bsp_err_t SetRailHook(bsp_power_rail_t rail, bool on) {
+    if (rail == BSP_RAIL_SCREEN) {
+        return bsp_err_from_esp(on ? epd_board_adapter_sleep_restore_rails() : epd_board_adapter_sleep_cut_rails());
+    }
+    return BSP_OK;
+}
+
+static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_t cancel_cb, void* cancel_ctx) {
+    const auto is_cancelled = [&]() -> bool {
+        return (cancel_cb != nullptr && cancel_cb(cancel_ctx)) || power_hw_sleep_cancelled();
+    };
+    if (!SdAccessIsQuiescing() || !SdAccessIsIdle() || is_cancelled()) {
+        return BSP_ERR_ABORTED;
     }
 #if !CONFIG_METALIO_READER
     if (!BlePageTurnerPrepareSleep()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
 #endif
     SdAccessTransition transition;
     if (!transition) {
-        return ESP_ERR_TIMEOUT;
+        return BSP_ERR_TIMEOUT;
     }
     unsigned applied = s_standby_rails_prepared ? kLsPmic | kLsBus | kLsRails : 0;
     S31SleepBeginCycle();
-    S31SleepCheckpoint(S31SleepPhase::Admission, applied);  // admission passed
+    S31SleepCheckpoint(S31SleepPhase::Admission, applied);
     ESP_LOGI(TAG, "light sleep once max_us=%llu hw=0x%x (sd=%d pmic=%d bus=%d rails=%d)",
              (unsigned long long)max_sleep_us, kLightSleepHw, (kLightSleepHw & kLsSd) ? 1 : 0,
              (kLightSleepHw & kLsPmic) ? 1 : 0, (kLightSleepHw & kLsBus) ? 1 : 0, (kLightSleepHw & kLsRails) ? 1 : 0);
 
     if ((kLightSleepHw & kLsSd) != 0) {
         if (power_hw_sd_park() != ESP_OK) {
-            return ESP_ERR_INVALID_STATE;
+            return BSP_ERR_INVALID_STATE;
         }
         applied |= kLsSd;
     }
@@ -333,7 +325,7 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
         const esp_err_t err = epd_board_adapter_pmic_enter_sleep();
         if (err != ESP_OK) {
             SleepAbort("abort light sleep: PMIC sleep failed", applied);
-            return err;
+            return bsp_err_from_esp(err);
         }
         applied |= kLsPmic;
     }
@@ -343,15 +335,15 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     }
 
     Accelerometer_ReleaseIntLine();
-    S31SleepCheckpoint(S31SleepPhase::HardwareParked, applied);  // SD/PMIC/bus parked
+    S31SleepCheckpoint(S31SleepPhase::HardwareParked, applied);
     const esp_err_t mask_err = ExpanderButtonInput_MaskForSleep();
     if (mask_err != ESP_OK) {
         SleepAbort("abort light sleep: key mask failed", applied);
-        return mask_err;
+        return bsp_err_from_esp(mask_err);
     }
-    if (InputHasStandbyKey() || power_hw_sleep_cancelled()) {
+    if (InputHasStandbyKey() || is_cancelled()) {
         SleepAbort("abort light sleep: pending key", applied);
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_ABORTED;
     }
 
     uint8_t wake_inputs = 0;
@@ -360,17 +352,17 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     if (KeyBindingsNeedsWake(BindingKey::VolumeDown)) wake_inputs |= 1u << (EPD_IO_VOL_DOWN & 7);
     if (!epd_board_adapter_ioexp_enable_key_wake_pins(wake_inputs)) {
         SleepAbort("abort light sleep: key inputs failed", applied);
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
     if (!WaitIntLineHigh()) {
         SleepAbort("abort light sleep: GPIO2 low", applied);
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     if (!EnableGpio2Wake()) {
         SleepAbort("abort light sleep: wake cfg fail", applied);
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
     const bool boot_armed = KeyBindingsNeedsWake(BindingKey::Boot);
     if (boot_armed) {
@@ -381,12 +373,12 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
         if (boot_error != ESP_OK) {
             ESP_LOGE(TAG, "operation=arm_keys stage=boot code=%d", int(boot_error));
             SleepAbort("abort light sleep: BOOT wake", applied);
-            return boot_error;
+            return bsp_err_from_esp(boot_error);
         }
         if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
             s_key_wake_latch.store(1u << InputKeyBoot);
             SleepAbort("abort light sleep: BOOT pressed", applied);
-            return ESP_ERR_INVALID_STATE;
+            return BSP_ERR_ABORTED;
         }
     }
     if (max_sleep_us > 0) {
@@ -394,18 +386,17 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
         if (terr != ESP_OK) {
             ESP_LOGW(TAG, "timer wake cfg failed: %s", esp_err_to_name(terr));
             SleepAbort("abort light sleep: timer", applied);
-            return terr;
+            return bsp_err_from_esp(terr);
         }
     }
 
     if ((kLightSleepHw & kLsRails) != 0) {
-        S31SleepCheckpoint(S31SleepPhase::WakeArmed, applied);  // wake sources armed; about to cut rails
-        // 写失败也可能已改变部分输出，恢复责任在首次关轨尝试前登记。
+        S31SleepCheckpoint(S31SleepPhase::WakeArmed, applied);
         applied |= kLsRails;
         const esp_err_t err = CutStandbyRails();
         if (err != ESP_OK) {
             SleepAbort("abort light sleep: rail cut failed", applied);
-            return err;
+            return bsp_err_from_esp(err);
         }
     }
     if ((kLightSleepHw & kLsBus) != 0) {
@@ -413,11 +404,10 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     }
 
     fflush(stdout);
-    S31SleepCheckpoint(S31SleepPhase::BeforeSleep, applied);  // last checkpoint before the CPU sleeps
+    S31SleepCheckpoint(S31SleepPhase::BeforeSleep, applied);
     esp_err_t err = S31SleepLightSleep(applied);
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
 
-    // 蜂窝已停放，只有 BOOT 使用普通 GPIO 唤醒；扩展器走 EXT1。
     const bool boot_woke = boot_armed && err == ESP_OK &&
                            (esp_sleep_get_wakeup_causes() & (1u << ESP_SLEEP_WAKEUP_GPIO));
     const bool boot_low = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
@@ -450,8 +440,7 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
         }
     }
     if (err == ESP_OK) {
-        // 定时及共享 INT 唤醒只恢复按键采样；确认退出或绘制关机画面时再恢复外围。
-        return ESP_OK;
+        return BSP_OK;
     }
     if ((applied & kLsRails) != 0) {
         const esp_err_t rail_err = RestoreStandbyRails();
@@ -460,18 +449,29 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
         }
     }
     if ((applied & kLsSd) != 0) {
-        S31SleepCheckpoint(S31SleepPhase::BeforeSdRestore,
-                           applied);  // rails restored; about to restore SD/USB console
+        S31SleepCheckpoint(S31SleepPhase::BeforeSdRestore, applied);
         power_hw_sd_restore();
     }
     if ((applied & kLsBus) != 0) {
-        S31SleepCheckpoint(S31SleepPhase::BeforeBusRestore, applied);  // about to reinitialize display bus
+        S31SleepCheckpoint(S31SleepPhase::BeforeBusRestore, applied);
         epd_board_adapter_bus_restore();
     }
     ESP_LOGI(TAG, "light_sleep wake err=%s cause=%d power_low=%d restore result applied=0x%x", esp_err_to_name(err),
              (int)cause, power_low ? 1 : 0, applied);
     S31SleepCheckpoint(S31SleepPhase::Restored, applied);
-    return err;
+    return bsp_err_from_esp(err);
+}
+
+void power_hw_register_topology_hooks(void) {
+    static const bsp_power_board_hooks_t kHooks = {
+        .set_rail = SetRailHook,
+        .prepare_light_sleep = StandbyRailsParkHook,
+        .light_sleep_cycle = LightSleepCycleHook,
+        .resume_from_sleep = StandbyRailsRestoreHook,
+        .prepare_power_off = PreparePowerOffHook,
+        .power_off = PowerOffHook,
+    };
+    bsp_power_register_board_hooks(&kHooks);
 }
 
 uint32_t power_hw_take_key_wake_latch(void) {

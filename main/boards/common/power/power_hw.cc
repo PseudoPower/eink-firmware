@@ -1,67 +1,119 @@
-#include <esp_pm.h>
-#include <esp_private/esp_clk.h>
 #include <esp_log.h>
+#include "bsp_power.h"
+#include "bsp_profile.h"
 #include "power_hw.h"
 
-static constexpr const char* TAG = "PowerHw";
-
 static PowerHardwareCallbacks s_callbacks{};  // 启动时绑定，后台任务启动后只读
+
+static esp_err_t BspErrToEsp(bsp_err_t err) {
+    switch (err) {
+        case BSP_OK:                return ESP_OK;
+        case BSP_ERR_INVALID_ARG:   return ESP_ERR_INVALID_ARG;
+        case BSP_ERR_INVALID_STATE: return ESP_ERR_INVALID_STATE;
+        case BSP_ERR_NOT_SUPPORTED: return ESP_ERR_NOT_SUPPORTED;
+        case BSP_ERR_NOT_FOUND:     return ESP_ERR_NOT_FOUND;
+        case BSP_ERR_NO_MEM:        return ESP_ERR_NO_MEM;
+        case BSP_ERR_TIMEOUT:       return ESP_ERR_TIMEOUT;
+        case BSP_ERR_ABORTED:       return ESP_ERR_INVALID_STATE;
+        default:                    return ESP_FAIL;
+    }
+}
+
+static bool SleepCancelledCb(void*) {
+    return power_hw_sleep_cancelled();
+}
 
 void power_hw_configure(const PowerHardwareCallbacks* callbacks) {
     if (callbacks) {
         s_callbacks = *callbacks;
     }
+    power_hw_register_topology_hooks();
 }
+
 void power_hw_network_prepare_off() {
     if (s_callbacks.prepare_network_power_off) {
         s_callbacks.prepare_network_power_off();
     }
 }
+
 void power_hw_network_restored(bool recover) {
     if (s_callbacks.network_power_restored) {
         s_callbacks.network_power_restored(recover);
     }
 }
+
 void power_hw_network_resume() {
     if (s_callbacks.resume_network) {
         s_callbacks.resume_network();
     }
 }
+
 bool power_hw_sleep_cancelled() {
     return !s_callbacks.sleep_cancelled || s_callbacks.sleep_cancelled();
 }
 
-static int s_cpu_failed_mhz = 0;
-static esp_err_t s_cpu_last_error = ESP_OK;
+void power_hw_boot_prepare(void) {
+    bsp_power_t* pwr = bsp_power_get();
+    if (pwr && pwr->ops && pwr->ops->boot_prepare) {
+        (void)pwr->ops->boot_prepare(pwr->ctx);
+    }
+}
 
-static esp_err_t ApplyCpuFreq(int mhz) {
-    #if CONFIG_PM_ENABLE
-    esp_pm_config_t cfg = {
-        .max_freq_mhz = mhz,
-        .min_freq_mhz = mhz,
-        .light_sleep_enable = false,
-    };
-    return esp_pm_configure(&cfg);
-    #else
-    (void)mhz;
-    return ESP_ERR_NOT_SUPPORTED;
-    #endif
+esp_err_t power_hw_prepare_power_off(void) {
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->prepare_power_off) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return BspErrToEsp(pwr->ops->prepare_power_off(pwr->ctx));
+}
+
+esp_err_t power_hw_power_off_pulse(void) {
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->power_off) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return BspErrToEsp(pwr->ops->power_off(pwr->ctx));
+}
+
+esp_err_t power_hw_standby_rails_park(void) {
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->prepare_light_sleep) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return BspErrToEsp(pwr->ops->prepare_light_sleep(pwr->ctx));
+}
+
+esp_err_t power_hw_standby_rails_restore(void) {
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->resume_from_sleep) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return BspErrToEsp(pwr->ops->resume_from_sleep(pwr->ctx));
+}
+
+esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->enter_light_sleep) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return BspErrToEsp(pwr->ops->enter_light_sleep(pwr->ctx, max_sleep_us, SleepCancelledCb, nullptr));
 }
 
 esp_err_t power_hw_cpu_freq_set(int mhz) {
-    const esp_err_t err = ApplyCpuFreq(mhz);
-    const bool failed = err != ESP_OK && (s_cpu_last_error != err || s_cpu_failed_mhz != mhz);
-    if (err != ESP_OK) {
-        s_cpu_failed_mhz = mhz;
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->set_cpu_freq_mhz) {
+        return ESP_ERR_NOT_SUPPORTED;
     }
-    s_cpu_last_error = err;
-    if (failed) {
-        ESP_LOGE(TAG, "operation=cpu_frequency target_mhz=%d actual_mhz=%d code=%d", mhz,
-                 power_hw_cpu_freq_get(), static_cast<int>(err));
+    if (mhz <= 0 || mhz > 65535) {
+        return ESP_ERR_INVALID_ARG;
     }
-    return err;
+    return BspErrToEsp(pwr->ops->set_cpu_freq_mhz(pwr->ctx, static_cast<uint16_t>(mhz)));
 }
 
 int power_hw_cpu_freq_get() {
-    return esp_clk_cpu_freq() / 1000000;
+    bsp_power_t* pwr = bsp_power_get();
+    if (!pwr || !pwr->ops || !pwr->ops->get_cpu_freq_mhz) {
+        return 0;
+    }
+    return static_cast<int>(pwr->ops->get_cpu_freq_mhz(pwr->ctx));
 }

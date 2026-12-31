@@ -8,18 +8,18 @@
 #include "boards/common/audio/bluetooth/bt_audio_codec.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/board/dual_network_board.h"
-#include "boards/common/bus/i2c/peripheral_i2c_bus.h"
+#include "drivers/bus/peripheral_i2c_bus.h"
 #include "boards/common/camera/uvc/uvc_still_camera.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/input/buttons/gpio/gpio_button_input.h"
 #include "boards/common/input/touch/cst816s/touch_input.h"
 #include "boards/common/io/IOExpander.hpp"
-#include "boards/common/io/tca95xx/io_expander_setup.h"
+#include "drivers/io_expander/tca95xx/tca95xx_driver.h"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/cx25601n/charger_control.h"
 #include "boards/common/power/power_hw.h"
-#include "boards/common/rtc/pcf8563/pcf8563.h"
+#include "drivers/rtc/pcf8563/pcf8563.h"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/storage/usb_virtual_disk.h"
@@ -33,6 +33,46 @@
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 
 #define TAG "MetalioEInk4Board"
+
+static esp_err_t SetTouchResetLevel(int level) {
+    return IOExpander::getInstance().setLevel(IOExpander::Pin::TOUCH_RST, level != 0);
+}
+
+static bool InitBoardIoExpander(i2c_master_bus_handle_t* bus) {
+    if (bus == nullptr) {
+        return false;
+    }
+    auto& io = IOExpander::getInstance();
+    esp_err_t err = io.begin(*bus, IO_EXPANDER_I2C_ADDR);
+    if (err != ESP_OK && io.handle() == nullptr) {
+        ESP_LOGW(TAG, "TCA9555 begin failed (%s), recreate I2C bus and retry", esp_err_to_name(err));
+        PeripheralI2cBus_Recreate(bus);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        err = io.begin(*bus, IO_EXPANDER_I2C_ADDR);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TCA9555 unavailable (%s); continue without IO expander", esp_err_to_name(err));
+        return false;
+    }
+    ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::MAIN_PWR, true));
+    power_hw_main_rail_set(true);
+    ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, true));
+    ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::PA_SWITCH, false));
+    ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::PA, false));
+    ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::PWR_KEY_PULSE, true));
+    ESP_ERROR_CHECK(io.setLevel(IOExpander::Pin::USB_MUX_SEL, true));
+    ESP_ERROR_CHECK(touch_input_hw_reset_power_on(SetTouchResetLevel));
+    ESP_LOGI(TAG, "MAIN_PWR + SCREEN_SOCKET_PWR on; PA off (policy); USB_MUX=flash; TP_RST L->H; PWR_KEY=H");
+
+    const esp_err_t int_err = Tca95xx_ConfigureIntGpio(IO_EXPANDER_INT_GPIO);
+    if (int_err != ESP_OK) {
+        ESP_LOGW(TAG, "IO expander INT GPIO%d config failed: %s", static_cast<int>(IO_EXPANDER_INT_GPIO),
+                 esp_err_to_name(int_err));
+    } else {
+        ESP_LOGI(TAG, "IO expander INT on GPIO%d; ACCEL_INT on TCA9555 P1.4", static_cast<int>(IO_EXPANDER_INT_GPIO));
+    }
+    return true;
+}
 
 static void InitializeBoardRtc(const power_i2c_t* bus) {
     auto& rtc = Pcf8563::GetInstance();
@@ -95,7 +135,7 @@ public:
         : DualNetworkBoard(NT26_TX_PIN, NT26_RX_PIN, NT26_MRDY_PIN, NT26_SRDY_PIN),
           boot_button_(BOOT_BUTTON_GPIO, false, kBootLongPressMs),
           power_button_(POWER_BUTTON_GPIO, false, kPowerLongPressMs) {
-        PeripheralI2cBus_Create(&i2c_bus_);
+        PeripheralI2cBus_Create(&i2c_bus_, I2C_SDA_PIN, I2C_SCL_PIN);
         const esp_err_t mapping = IOExpander::getInstance().setPinMap({
             {IOExpander::Pin::SCREEN_SOCKET_PWR, IOX_PIN_SCREEN_SOCKET_PWR},
             {IOExpander::Pin::MAIN_PWR, IOX_PIN_MAIN_PWR},
@@ -108,7 +148,7 @@ public:
             {IOExpander::Pin::ACCEL_INT, IOX_PIN_ACCEL_INT, IOExpander::Direction::kInput},
             {IOExpander::Pin::USB_MUX_SEL, IOX_PIN_USB_MUX_SEL},
         });
-        const bool io_ok = mapping == ESP_OK && IoExpanderSetup_Init(&i2c_bus_);
+        const bool io_ok = mapping == ESP_OK && InitBoardIoExpander(&i2c_bus_);
         InitializeBoardStorage();
         LoadPreferences();
         BatteryGauge::GetInstance().Begin(PeripheralI2cBus_PowerBus());
@@ -202,7 +242,7 @@ public:
         if (!io.isInitialized() || io.handle() == nullptr) {
             return ESP_ERR_INVALID_STATE;
         }
-        return touch_input_wake_by_reset(IoExpanderSetup_SetTouchReset, TouchInput_AfterWake);
+        return touch_input_wake_by_reset(SetTouchResetLevel, TouchInput_AfterWake);
     }
 
     // 联网且 OTA 写入 server_time 后：系统时间 → RTC → 再读回系统，以芯片为准。

@@ -4,7 +4,7 @@
 #pragma once
 
 #include <stdbool.h>
-#include "boards/common/bus/i2c/power_i2c.h"
+#include "drivers/bus/power_i2c.h"
 
 #ifdef __cplusplus
 extern "C" {

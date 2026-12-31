@@ -36,10 +36,6 @@
         "boards/common/display/frontlight.cc": [
           "sysmgmt/tasks/task_executor.h"
         ],
-        "boards/common/power/cx25601n/cx25601n.cc": [
-          "sysmgmt/power/policy/power_policy.h",
-          "sysmgmt/power/power_lifecycle.h"
-        ],
         "boards/common/storage/SdCardManager.cc": [
           "sysmgmt/tasks/task_executor.h"
         ],
@@ -113,13 +109,9 @@
     "files": {
       "boards/common/audio/bluetooth/bluetooth_audio.cc": 4,
       "boards/common/audio/bluetooth/bluetooth_audio.h": 1,
-      "boards/common/power/battery_gauge/battery_gauge.cc": 5,
-      "boards/common/power/battery_gauge/battery_gauge.h": 5,
-      "boards/common/power/cx25601n/charger_control.cc": 1,
       "boards/common/storage/sd_log_writer.cc": 2,
       "sysmgmt/storage/user_config.cc": 1,
       "ui/apps/settings/settings_frontlight_tab.cc": 3,
-      "ui/apps/settings/settings_test/settings_test_battery_screen.cc": 2,
       "ui/apps/settings/settings_test/settings_test_display_screen.cc": 3,
       "ui/apps/settings/settings_test/settings_test_screens.cc": 1,
       "ui/apps/weread/weread_screen.cc": 6,

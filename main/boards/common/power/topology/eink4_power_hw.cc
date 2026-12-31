@@ -1,3 +1,6 @@
+/**
+ * @brief 397 (E-Ink4) 板型的原厂音频/蜂窝/蓝牙/SD/按键过渡钩子；核心电源与关机脉冲由 eink_bsp 提供。
+ */
 #include <stdio.h>
 #include <atomic>
 #include <driver/gpio.h>
@@ -9,16 +12,17 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <iot_button.h>
+#include "bsp_power.h"
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/bluetooth/ble_page_turner.h"
 #include "boards/common/io/IOExpander.hpp"
-#include "boards/common/power/cx25601n/cx25601n.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "boards/common/sensor/sc7a20h/accelerometer.h"
 #include "boards/common/storage/sd_access.h"
 #include "config.h"
+#include "drivers/power/bsp_power_common.h"
 #include "infra/storage/key_bindings.h"
 
 static const char* TAG = "PowerHw";
@@ -27,7 +31,6 @@ static bool s_main_rail_known = false;
 static bool s_main_rail_on = false;
 static std::atomic<uint32_t> s_key_wake_latch{0};
 
-// 浅睡时 SPI 外设掉电，EPD_RST 易漂；钉住高电平，避免误复位导致墨水漂移
 static void EpdRstHoldForLightSleep(void) {
     gpio_set_level(EPD_PIN_RST, 1);
     esp_err_t err = gpio_hold_en(EPD_PIN_RST);
@@ -46,7 +49,6 @@ esp_err_t power_hw_cellular_voice_route_set(bool cellular) {
     return io.isInitialized() ? io.setLevel(IOExpander::Pin::PA_SWITCH, cellular) : ESP_ERR_INVALID_STATE;
 }
 
-// 待机和关机前恢复默认通路；硬件尚未就绪时无需操作。
 static void ResetAudioRouteToBluetooth() {
     const esp_err_t err = power_hw_cellular_voice_route_set(false);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -93,11 +95,9 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    // 仅「已知曾掉电后再上电」才重初始化外设；开机首次对齐 known 不重复发 AT
     const bool rising = on && s_main_rail_known && !s_main_rail_on;
     const bool falling = !on && (!s_main_rail_known || s_main_rail_on);
 
-    // 掉电前先停 4G（供电仍在），再拉低 MAIN_PWR；WiFi 模式 no-op
     if (falling) {
 #if !CONFIG_METALIO_READER
         BluetoothAudio_OnPowerOff();
@@ -108,7 +108,6 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
     esp_err_t err = io.setLevel(IOExpander::Pin::MAIN_PWR, on);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "MAIN_PWR %s failed: %s", on ? "on" : "off", esp_err_to_name(err));
-        // 已 TearDown 但 GPIO 掉电失败：轨仍上电、软件无 modem → 必须重建，否则永久失联
         if (falling) {
 #if !CONFIG_METALIO_READER
             BluetoothAudio_OnPowerRestored();
@@ -124,8 +123,6 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
     s_main_rail_on = on;
     ESP_LOGD(TAG, "MAIN_PWR %s", on ? "on" : "off");
 
-    // 掉电后模组状态丢失；上升沿异步恢复 BT 模式1 + 4G Start（不阻塞 Flush/定时器）
-    // reinit_peripherals_on_rise=false：关机 hold 上电，勿重拉模组
     if (rising && reinit_peripherals_on_rise) {
 #if !CONFIG_METALIO_READER
         BluetoothAudio_OnPowerRestored();
@@ -137,45 +134,36 @@ static esp_err_t MainRailSetImpl(bool on, bool reinit_peripherals_on_rise) {
 }
 
 esp_err_t power_hw_main_rail_set(bool on) {
-    // 对齐 470 的共享供电策略：空闲和待机请求不切断蓝牙与蜂窝的公共电源。
     return on ? MainRailSetImpl(true, true) : ESP_OK;
 }
 
-esp_err_t power_hw_prepare_power_off() {
+static bsp_err_t PreparePowerOffHook(void) {
     auto& io = IOExpander::getInstance();
     if (!io.isInitialized()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
     power_hw_pa_set(false);
     ResetAudioRouteToBluetooth();
-    // 关机刷图前须保证外设轨在位；同步 known 态，但不重发 BT（即将断电）
     esp_err_t err_main = MainRailSetImpl(true, false);
     esp_err_t err_sock = io.setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, true);
     if (err_sock != ESP_OK || err_main != ESP_OK) {
         ESP_LOGW(TAG, "power-off prep rails: sock=%s main=%s", esp_err_to_name(err_sock), esp_err_to_name(err_main));
-        return (err_sock != ESP_OK) ? err_sock : err_main;
+        return bsp_err_from_esp((err_sock != ESP_OK) ? err_sock : err_main);
     }
     ESP_LOGD(TAG, "power-off prep: PA off, MAIN/SCREEN rails held");
-    return ESP_OK;
+    return BSP_OK;
 }
 
-esp_err_t power_hw_power_off_pulse() {
-    auto& io = IOExpander::getInstance();
-    const esp_err_t high = io.setLevel(IOExpander::Pin::PWR_KEY_PULSE, true);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    const esp_err_t low = io.setLevel(IOExpander::Pin::PWR_KEY_PULSE, false);
-    return high != ESP_OK ? high : low;
-}
-
-esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
-    if (power_hw_sleep_cancelled() || !SdAccessIsQuiescing() || !SdAccessIsIdle()) {
-        return ESP_ERR_INVALID_STATE;
+static bsp_err_t LightSleepCycleHook(uint64_t max_sleep_us, bsp_sleep_cancel_fn_t cancel_cb, void* cancel_ctx) {
+    const bool cancelled = (cancel_cb != nullptr && cancel_cb(cancel_ctx)) || power_hw_sleep_cancelled();
+    if (cancelled || !SdAccessIsQuiescing() || !SdAccessIsIdle()) {
+        return BSP_ERR_ABORTED;
     }
-    #if CONFIG_PM_ENABLE
+#if CONFIG_PM_ENABLE
     const esp_err_t buttons = iot_button_stop();
     if (buttons != ESP_OK) {
         ESP_LOGW(TAG, "sleep button pause failed: code=%d", int(buttons));
-        return buttons;
+        return bsp_err_from_esp(buttons);
     }
 
     struct ButtonResume {
@@ -187,7 +175,7 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
         }
     } button_resume;
     if (InputHasStandbyKey()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_ABORTED;
     }
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
@@ -210,41 +198,43 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "operation=arm_keys code=%d", int(err));
-        return err;
+        return bsp_err_from_esp(err);
     }
     err = esp_sleep_enable_gpio_wakeup();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "gpio wake enable failed: %s", esp_err_to_name(err));
-        return err;
+        return bsp_err_from_esp(err);
     }
     if (max_sleep_us > 0) {
         err = esp_sleep_enable_timer_wakeup(max_sleep_us);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "timer wake cfg failed: %s", esp_err_to_name(err));
-            return err;
+            return bsp_err_from_esp(err);
         }
     }
 
     ESP_LOGD(TAG, "blocking light sleep; POWER GPIO%d%s", static_cast<int>(POWER_BUTTON_GPIO),
              max_sleep_us > 0 ? " + timer" : "");
-    // 浅睡后 UART 停：尽量刷出「即将入睡」日志
     fflush(stdout);
-    #if defined(CONFIG_ESP_CONSOLE_UART_NUM) && (CONFIG_ESP_CONSOLE_UART_NUM >= 0)
-
+#if defined(CONFIG_ESP_CONSOLE_UART_NUM) && (CONFIG_ESP_CONSOLE_UART_NUM >= 0)
     uart_wait_tx_idle_polling(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
-    #endif
+#endif
 #if !CONFIG_METALIO_READER
     if (!BlePageTurnerPrepareSleep()) {
-        return ESP_ERR_INVALID_STATE;
+        return BSP_ERR_INVALID_STATE;
     }
 #endif
     EpdRstHoldForLightSleep();
 
-    cx25601n_vreg_suspend_for_sleep();
+    const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+    if (charger && charger->vreg_suspend_for_sleep) {
+        charger->vreg_suspend_for_sleep();
+    }
     err = esp_light_sleep_start();
-    cx25601n_vreg_resume_after_sleep();
+    if (charger && charger->vreg_resume_after_sleep) {
+        charger->vreg_resume_after_sleep();
+    }
 
-    // 醒瞬间先锁存实体键电平，再打日志（UART 刷写会拖过短按）
     const bool boot_low = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
     const bool power_low = gpio_get_level(POWER_BUTTON_GPIO) == 0;
     uint32_t latch = (boot_low ? 1u : 0u) | (power_low ? 2u : 0u);
@@ -260,12 +250,12 @@ esp_err_t power_hw_light_sleep_once(uint64_t max_sleep_us) {
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     ESP_LOGD(TAG, "woke from light sleep: %s cause=%d power=%d wake_us=%llu", esp_err_to_name(err), (int)cause,
              power_low ? 1 : 0, static_cast<unsigned long long>(esp_timer_get_time()));
-    return err;
-    #else
+    return bsp_err_from_esp(err);
+#else
     (void)max_sleep_us;
     ESP_LOGW(TAG, "light sleep skipped (CONFIG_PM_ENABLE off)");
-    return ESP_ERR_NOT_SUPPORTED;
-    #endif
+    return BSP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 esp_err_t power_hw_sleep_init(void) {
@@ -273,12 +263,7 @@ esp_err_t power_hw_sleep_init(void) {
 }
 
 void power_hw_report_sleep_reset(void) {
-    static bool reported = false;
-    if (reported) {
-        return;
-    }
-    reported = true;
-    ESP_LOGI(TAG, "reset reason=%d", int(esp_reset_reason()));
+    bsp_power_report_reset_common();
 }
 
 static bool s_sd_parked = false;
@@ -315,36 +300,55 @@ esp_err_t power_hw_sd_restore(void) {
 
 static bool s_standby_rails_prepared = false;
 
-esp_err_t power_hw_standby_rails_park(void) {
+static bsp_err_t StandbyRailsParkHook(void) {
     const esp_err_t err = power_hw_pa_set(false);
     if (err != ESP_OK) {
-        return err;
+        return bsp_err_from_esp(err);
     }
     ResetAudioRouteToBluetooth();
     if (!s_standby_rails_prepared) {
         power_hw_network_prepare_off();
         s_standby_rails_prepared = true;
     }
-    return ESP_OK;
+    return BSP_OK;
 }
 
-esp_err_t power_hw_standby_rails_restore(void) {
+static bsp_err_t StandbyRailsRestoreHook(void) {
     if (!s_standby_rails_prepared) {
-        return ESP_OK;
+        return BSP_OK;
     }
     const esp_err_t err = power_hw_main_rail_set(true);
     if (err == ESP_OK) {
         s_standby_rails_prepared = false;
     }
-    return err;
+    return bsp_err_from_esp(err);
 }
 
-void power_hw_boot_prepare(void) {
-    power_hw_report_sleep_reset();
+static bsp_err_t SetRailHook(bsp_power_rail_t rail, bool on) {
+    if (rail == BSP_RAIL_PERIPH) {
+        return bsp_err_from_esp(power_hw_main_rail_set(on));
+    }
+    if (rail == BSP_RAIL_SCREEN) {
+        auto& io = IOExpander::getInstance();
+        return io.isInitialized() ? bsp_err_from_esp(io.setLevel(IOExpander::Pin::SCREEN_SOCKET_PWR, on))
+                                  : BSP_ERR_INVALID_STATE;
+    }
+    return BSP_OK;
+}
+
+void power_hw_register_topology_hooks(void) {
+    static const bsp_power_board_hooks_t kHooks = {
+        .set_rail = SetRailHook,
+        .prepare_light_sleep = StandbyRailsParkHook,
+        .light_sleep_cycle = LightSleepCycleHook,
+        .resume_from_sleep = StandbyRailsRestoreHook,
+        .prepare_power_off = PreparePowerOffHook,
+        .power_off = nullptr,  // 由 eink_bsp/boards/metalio_eink4/board_power.cc 直接经 TCA9555 执行
+    };
+    bsp_power_register_board_hooks(&kHooks);
 }
 
 esp_err_t power_hw_bt_power_reset(void) {
-    // 397没有独立蓝牙复位脚，共享电源轨不可用于单独复位。
     ESP_LOGW(TAG, "BT hardware reset unsupported on this board");
     return ESP_ERR_NOT_SUPPORTED;
 }

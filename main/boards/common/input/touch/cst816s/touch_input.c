@@ -7,7 +7,7 @@
 #include <freertos/task.h>
 #include "touch_input.h"
 #include "config.h"
-#include "boards/common/bus/i2c/i2c_device_adapters.h"
+#include "drivers/bus/i2c_device_adapters.h"
 #include "boards/common/display/ssd1677/esp_lcd_ssd1677_commands.h"
 
 static const char* TAG = "TouchInput";

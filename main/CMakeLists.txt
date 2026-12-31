@@ -28,23 +28,18 @@ set(BOARD_COMMON_SRCS
     "boards/common/board/uart_eth_modem.cc"
     "boards/common/board/wifi_board.cc"
     "boards/common/bus/flash_access.cc"
-    "boards/common/bus/i2c/power_i2c.c"
     "boards/common/display/backlight.cc"
     "boards/common/display/frontlight.cc"
     "boards/common/haptics/vibration.cc"
     "boards/common/input/input.cc"
     "boards/common/monitor/system_monitor.cc"
     "boards/common/power/battery_gauge/battery_gauge.cc"
-    "boards/common/power/battery_gauge/bq27220_soc.cc"
-    "boards/common/power/cx25601n/cx25601n.cc"
     "boards/common/power/cx25601n/charger_control.cc"
     "boards/common/power/power_hw.cc"
     "sysmgmt/power/policy/power_policy.cc"
     "sysmgmt/power/policy/power_policy_cpu.cc"
     "sysmgmt/power/policy/power_policy_standby_lp.cc"
-    "boards/common/rtc/pcf8563/pcf8563.cc"
     "boards/common/sensor/sc7a20h/accelerometer.cc"
-    "boards/common/sensor/sc7a20h/sc7a20h.cc"
     "boards/common/storage/SdCardManager.cc"
     "boards/common/storage/sd_access.cc"
     "boards/common/storage/sd_directory_page.cc"
@@ -58,7 +53,6 @@ set(BOARD_INCLUDE_DIRS
     "boards/common/bluetooth"
     "boards/common/board"
     "boards/common/bus"
-    "boards/common/bus/i2c"
     "boards/common/camera"
     "boards/common/display"
     "boards/common/haptics"
@@ -71,7 +65,6 @@ set(BOARD_INCLUDE_DIRS
     "boards/common/power/cx25601n"
     "boards/common/power/topology"
     "sysmgmt/power/policy"
-    "boards/common/power/s31_sleep"
     "boards/common/rtc/pcf8563"
     "boards/common/sensor/sc7a20h"
     "boards/common/storage"
@@ -90,8 +83,6 @@ if(_board_ssd1677)
     endif()
     set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/${BOARD_TYPE}")
     set(BOARD_SRCS
-        "boards/common/bus/i2c/peripheral_i2c_bus.c"
-        "boards/common/bus/i2c/i2c_device_adapters.c"
         "boards/common/display/ssd1677/epd_gray_aa.cc"
         "boards/common/display/ssd1677/esp_lcd_panel_ssd1677.c"
         "ui/common/drawing/adapter/ssd1677/lv_adapter_ssd1677.cc"
@@ -109,7 +100,6 @@ if(_board_ssd1677)
         )
     else()
         list(APPEND BOARD_SRCS
-            "boards/common/io/tca95xx/io_expander_setup.cc"
             "boards/common/power/topology/eink4_power_hw.cc"
             "boards/metalio-e-ink-4/metalio_e_ink_4_board.cc"
         )
@@ -121,7 +111,6 @@ if(_board_ssd1677)
         "boards/common/display/ssd1677/lut"
         "boards/common/input/buttons/gpio"
         "boards/common/input/touch/cst816s"
-        "boards/common/io/tca95xx"
         "boards/${BOARD_TYPE}"
     )
     list(APPEND BOARD_SRCS
@@ -137,7 +126,6 @@ if(_board_ssd1677)
         esp_lvgl_port
         esp_lcd_touch
         esp_lcd_touch_cst816s
-        esp_io_expander_tca95xx_16bit
         usb_host_uvc
         usb
     )
@@ -177,7 +165,6 @@ else()
     set(BOARD_TYPE metalio-e-ink4-plus)
     set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/metalio-e-ink4-plus")
     set(BOARD_SRCS
-        "boards/common/bus/i2c/shared_i2c_bus.c"
         "boards/common/display/epdiy/panel/board_specific.c"
         "boards/common/display/epdiy/builtin_waveforms.c"
         "boards/common/display/epdiy/displays.c"
@@ -207,7 +194,6 @@ else()
         "boards/common/input/buttons/io_expander/expander_button_input.cc"
         "boards/common/input/touch/ft6336u/touch_input.c"
         "boards/common/input/touch/ft6336u/touch_firmware.cc"
-        "boards/common/io/pca9555/pca9555.c"
         "boards/common/power/topology/eink4_plus_power_hw.cc"
         "boards/common/rtc/pcf8563/rtc_service.cc"
         "boards/common/storage/sdmmc/sdmmc_storage.cc"
@@ -225,7 +211,6 @@ else()
         "boards/common/display/epdiy/waveforms"
         "boards/common/input/buttons/io_expander"
         "boards/common/input/touch/ft6336u"
-        "boards/common/io/pca9555"
         "boards/metalio-e-ink4-plus"
     )
     list(APPEND BOARD_SRCS
@@ -600,7 +585,6 @@ idf_component_register(
         app_update spi_flash esp_psram esp_wifi esp_netif esp_http_client esp_http_server
         mbedtls esp_timer efuse espcoredump 78__uart-uhci espressif__iot_eth esp_driver_i2c ${BOARD_REQUIRES}
         driver esp_driver_gpio esp_driver_i2s esp_driver_uart esp_driver_rmt esp_driver_ledc esp_driver_sdmmc esp_adc esp_lcd esp_hw_support esp_mm esp_event freertos log sdmmc
-    LDFRAGMENTS "boards/common/bus/i2c/i2c_critical.lf"
     PRIV_REQUIRES
         esp_driver_usb_serial_jtag
         bt elf_loader minimp3 espressif__zlib espressif__freetype espressif__esp_new_jpeg
@@ -609,10 +593,6 @@ idf_component_register(
 
 idf_component_get_property(_wifi_connect_lib esp-wifi-connect COMPONENT_LIB)
 target_include_directories(${_wifi_connect_lib} PRIVATE "${BOARD_CONFIG_DIR}")
-
-if(CONFIG_IDF_TARGET_ESP32S31)
-    include("${CMAKE_CURRENT_LIST_DIR}/boards/common/power/s31_sleep/s31_sleep_sdk.cmake")
-endif()
 
 if(TARGET freetype)
     target_compile_definitions(freetype PRIVATE

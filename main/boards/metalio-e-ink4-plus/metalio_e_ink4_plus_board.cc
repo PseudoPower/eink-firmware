@@ -11,7 +11,7 @@
 #include "boards/common/audio/bluetooth/simple_uart.hpp"
 #endif
 #include "boards/common/board/dual_network_board.h"
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
+#include "drivers/bus/shared_i2c_bus.h"
 #include "boards/common/camera/dvp/dvp_camera.h"
 #include "boards/common/camera/dvp/dvp_camera_adapter.h"
 #include "boards/common/display/epdiy/panel/epd_board_adapter.h"

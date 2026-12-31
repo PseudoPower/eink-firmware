@@ -15,7 +15,7 @@
 #include "boards/common/display/epdiy/epdiy.h"
 #include "touch_input.h"
 #include "config.h"
-#include "boards/common/bus/i2c/shared_i2c_bus.h"
+#include "drivers/bus/shared_i2c_bus.h"
 
 #define TAG "touch_input"
 

@@ -18,7 +18,7 @@
 #endif
 #include "infra/tasks/task_create.h"
 #include "boards/common/io/IOExpander.hpp"
-#include "boards/common/power/cx25601n/cx25601n.h"
+#include "drivers/power/bsp_power_common.h"
 #include "boards/common/storage/usb_role.h"
 #include "boards/common/storage/usb_virtual_disk.h"
 #include "usb_uvc_still.h"
@@ -1053,7 +1053,8 @@ esp_err_t UsbUvcStill::CaptureManaged(JpegBuffer* jpeg, uint32_t timeout_ms, con
             }
             if (powered) {
                 vTaskDelay(pdMS_TO_TICKS(50));
-                const esp_err_t result = cx25601n_enable_otg(false);
+                const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+                const esp_err_t result = (charger && charger->enable_otg) ? charger->enable_otg(false) : ESP_OK;
                 if (result != ESP_OK) {
                     ESP_LOGW(TAG, "operation=capture stage=release_otg code=%d", result);
                 }
@@ -1077,8 +1078,9 @@ esp_err_t UsbUvcStill::CaptureManaged(JpegBuffer* jpeg, uint32_t timeout_ms, con
     if (request && request->cancelled && request->cancelled(request->context)) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (cx25601n_is_ready()) {
-        const esp_err_t result = cx25601n_enable_otg(true);
+    const bsp_charger_ops_t* charger = bsp_charger_get_ops();
+    if (charger && charger->is_ready && charger->is_ready() && charger->enable_otg) {
+        const esp_err_t result = charger->enable_otg(true);
         if (result != ESP_OK) {
             ESP_LOGE(TAG, "operation=capture stage=enable_otg code=%d", result);
             return result;
