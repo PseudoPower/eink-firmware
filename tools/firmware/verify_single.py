@@ -49,6 +49,8 @@ def main():
         ("BT_ENABLED", False),
         ("BT_NIMBLE_ENABLED", False),
         ("ESP_WIFI_NVS_ENABLED", True),
+        ("LV_USE_FS_FROGFS", False),
+        ("LV_USE_DRAW_VG_LITE", False),
     ):
         require((f"CONFIG_{key}=y" in config) == expected, f"Unexpected CONFIG_{key}")
 
@@ -90,9 +92,9 @@ def main():
 
     symbols = subprocess.check_output(["riscv32-esp-elf-nm", "-C", "--defined-only", str(elf)], text=True)
     touch = ROOT / "main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin"
+    require(not touch.exists(), "Proprietary touch binary ft6336u_v04_app.bin must not exist in repo")
     require("_binary_ft6336u_" not in symbols and "Ft6336uUpgradeRun" not in symbols,
             "Touch updater still linked")
-    require(touch.read_bytes() not in app.read_bytes(), "Touch firmware still embedded")
 
     for name in READER_ONLY + (
         "RomFontInstallFromFile",

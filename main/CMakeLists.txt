@@ -224,7 +224,6 @@ else()
         "boards/common/display/panel_calibration_storage.cc"
         "ui/common/drawing/rendering/panel_vcom_notice.cc"
         "boards/common/input/buttons/io_expander/expander_button_input.cc"
-        "boards/common/input/touch/ft6336u/touch_firmware.cc"
         "boards/common/power/topology/eink4_plus_power_hw.cc"
         "boards/common/rtc/pcf8563/rtc_service.cc"
         "boards/metalio-e-ink4-plus/metalio_e_ink4_plus_board.cc"
@@ -232,7 +231,6 @@ else()
     list(APPEND BOARD_INCLUDE_DIRS
         "ui/common/drawing/adapter/epdiy"
         "boards/common/input/buttons/io_expander"
-        "boards/common/input/touch/ft6336u"
         "boards/metalio-e-ink4-plus"
     )
     list(APPEND BOARD_SRCS
@@ -326,7 +324,6 @@ file(GLOB FEATURE_SERVICE_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/business/cloud/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/haptics/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/network/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/business/ime/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/transfer/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/wallpaper/*.cc"
 )
@@ -396,7 +393,7 @@ set(FIRMWARE_SRCS
         "ui/common/drawing/font/ttf_convert.cc"
         "ui/common/drawing/font/ttf_face.cc"
         "ui/common/drawing/font/ttf_runtime.cc"
-        "ui/common/drawing/font/font_misans_regular_160_2.c"
+        "ui/common/drawing/font/font_digits_160_2.c"
         "ui/common/drawing/font/font_awesome_30_1.c"
         "infra/image/image_decode.cc"
         "infra/image/image_process.cc"
@@ -587,7 +584,7 @@ endif()
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     BOARD_TYPE="${BOARD_TYPE}"
-    BOARD_NAME="${BOARD_TYPE}"
+    BOARD_NAME="${CMAKE_PROJECT_NAME}"
     LV_LVGL_H_INCLUDE_SIMPLE
 )
 

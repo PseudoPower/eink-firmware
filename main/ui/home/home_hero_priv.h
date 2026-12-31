@@ -7,7 +7,7 @@
 #include "ui/common/widgets/date_row.h"
 #include "ui/common/drawing/ui_scale.h"
 
-LV_FONT_DECLARE(font_misans_regular_160_2);
+LV_FONT_DECLARE(font_digits_160_2);
 
 enum class HeroKind : uint8_t { Classic = 0, Slash = 1 };
 

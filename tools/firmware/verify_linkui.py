@@ -113,7 +113,7 @@ def check_build(build):
     require(not re.search(r" [Tt] (?:esp_flash_(?:write|erase)|esp_partition_(?:write|erase)|"
                           r"nvs_flash_(?:init$|erase))", symbols, re.M), "Flash writer still linked")
     touch = ROOT / "main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin"
-    require(touch.read_bytes() not in app, "Embedded touch updater")
+    require(not touch.exists(), "Proprietary touch binary ft6336u_v04_app.bin must not exist in repo")
     require(b"/metalio/linkui-reader" in app and b"/.linkui-test" in app, "Missing SD isolation")
     check_assets(build, app)
     print(f"{PROFILE} {len(app):,} bytes, {SLOT_SIZE - len(app):,} bytes free, SHA256 {hashlib.sha256(app).hexdigest()}")

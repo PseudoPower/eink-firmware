@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PORT="${1:-/dev/ttyACM0}"
-PACK="${2:-$(cd "$(dirname "$0")" && pwd)/fonts.fontpack}"
+PACK="${2:-${ROOT}/main/assets/fonts/font.fontpack}"
 
 if [[ ! -f "$PACK" ]]; then
   echo "fontpack not found: $PACK" >&2

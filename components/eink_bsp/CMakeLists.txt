@@ -97,6 +97,17 @@ endif()
 
 idf_component_register(${_bsp_register_args})
 
+# LGPL-3.0 Scheme B compliance boundary: keep eink_bsp and all EPDiy objects
+# strictly non-LTO so libeink_bsp.a remains relinkable even when app LTO is on.
+set_property(TARGET ${COMPONENT_LIB} PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+foreach(_src IN LISTS _bsp_srcs)
+    if(_src MATCHES "^drivers/display/epdiy/.*\\.c$")
+        set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/${_src}"
+            TARGET_DIRECTORY ${COMPONENT_LIB}
+            APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    endif()
+endforeach()
+
 foreach(_soc_hook IN LISTS BSP_BOARD_SOC_HOOKS)
     include("${CMAKE_CURRENT_LIST_DIR}/${_soc_hook}")
 endforeach()

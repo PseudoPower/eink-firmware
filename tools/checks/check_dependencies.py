@@ -274,6 +274,49 @@ def check_eink_bsp_headers_host(root):
     return errors, len(headers)
 
 
+def check_license_assets(root):
+    """Fail if removed proprietary/MiSans assets reappear or required license files are missing."""
+    errors = []
+    skip_dirs = {".git", "build"}
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        if rel_dir.parts and rel_dir.parts[0] in skip_dirs:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fname in filenames:
+            if fname == "ft6336u_v04_app.bin":
+                errors.append(
+                    f"{(rel_dir / fname).as_posix()}: forbidden proprietary FocalTech binary ft6336u_v04_app.bin"
+                )
+
+    for scope_name in ("tools", "main"):
+        scope = root / scope_name
+        if not scope.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(scope):
+            rel_dir = Path(dirpath).relative_to(root)
+            for name in list(dirnames) + list(filenames):
+                if "misans" in name.lower():
+                    errors.append(
+                        f"{(rel_dir / name).as_posix()}: forbidden Xiaomi MiSans asset/file under {scope_name}/"
+                    )
+
+    required_docs = (
+        "THIRD_PARTY_LICENSES.md",
+        "LICENSES/LGPL-3.0.txt",
+        "LICENSES/GPL-3.0.txt",
+        "LICENSES/OFL-1.1.txt",
+    )
+    for rel in required_docs:
+        doc = root / rel
+        if not doc.is_file() or doc.stat().st_size == 0:
+            errors.append(f"{rel}: required license/compliance document is missing or empty")
+
+    return errors, len(required_docs)
+
+
 def check(root, databases=()):
     root = root.resolve()
     main = root / "main"
@@ -365,9 +408,11 @@ def check(root, databases=()):
     bsp_errors, bsp_src_count, bsp_build_count = check_eink_bsp(root)
     ratchet_errors, ratchet_actual, ratchet_limit, ratchet_files = check_board_macro_ratchet(main, files, policy)
     header_errors, header_count = check_eink_bsp_headers_host(root)
+    license_errors, license_doc_count = check_license_assets(root)
     errors.extend(bsp_errors)
     errors.extend(ratchet_errors)
     errors.extend(header_errors)
+    errors.extend(license_errors)
 
     stats = {
         "files": len(files),
@@ -381,6 +426,7 @@ def check(root, databases=()):
         "ratchet_limit": ratchet_limit,
         "ratchet_files": ratchet_files,
         "header_count": header_count,
+        "license_doc_count": license_doc_count,
     }
     return errors, stats
 
@@ -405,6 +451,8 @@ def main():
     print(f"Board/display macro ratchet: PASS ({stats['ratchet_actual']}/{stats['ratchet_limit']} occurrences "
           f"across {stats['ratchet_files']} files)")
     print(f"eink_bsp host headers: PASS ({stats['header_count']} headers checked in pure C11 + C++20)")
+    print(f"License/asset compliance: PASS (0 ft6336u binaries, 0 MiSans files, "
+          f"{stats['license_doc_count']} license docs verified)")
     print(f"Unresolved external/toolchain includes: {len(stats['unresolved'])} (outside boundary coverage)")
     if args.show_unresolved:
         print("\n".join(stats["unresolved"]))

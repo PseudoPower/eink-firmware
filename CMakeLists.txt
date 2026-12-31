@@ -84,16 +84,15 @@ if(DEFINED BSP_BOARD AND NOT "${BSP_BOARD}" STREQUAL ""
    AND NOT BSP_BOARD STREQUAL "metalio_eink4"
    AND NOT BSP_BOARD STREQUAL "metalio_eink4_lite"
    AND NOT BSP_BOARD STREQUAL "metalio_eink4_plus")
-    string(REPLACE "_" "-" _generic_project_name "${BSP_BOARD}")
-    project(${_generic_project_name})
+    project(EInk-Reader-Generic)
 elseif(IDF_TARGET STREQUAL "esp32s3")
     if(_lite_selected)
-        project(Metalio-E-Ink4-Lite)
+        project(EInk-Reader-397-Lite)
     else()
-        project(Metalio-E-Ink4)
+        project(EInk-Reader-397)
     endif()
 else()
-    project(Metalio-E-Ink4-Plus)
+    project(EInk-Reader-470)
 endif()
 # 记录 SDK 处理依赖和取值范围后的配置，未变化时下次不重写文件。
 execute_process(COMMAND "${PYTHON}" "${_board_sync}" record

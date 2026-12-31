@@ -388,6 +388,8 @@ extern const char* LangString_SETTINGS_ABOUT_MAC;
 extern const char* LangString_SETTINGS_ABOUT_FLASH;
 extern const char* LangString_SETTINGS_ABOUT_PSRAM;
 extern const char* LangString_SETTINGS_ABOUT_NONE;
+extern const char* LangString_SETTINGS_ABOUT_LICENSES;
+extern const char* LangString_SETTINGS_ABOUT_LICENSES_BODY;
 extern const char* LangString_SETTINGS_TEST_AUTO;
 extern const char* LangString_SETTINGS_TEST_TOUCH;
 extern const char* LangString_SETTINGS_TEST_BATTERY;

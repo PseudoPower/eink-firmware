@@ -106,4 +106,4 @@ target_add_binary_data(${COMPONENT_LIB} "${AP_FILEMAN_EN_GZ}" BINARY)
 target_add_binary_data(${COMPONENT_LIB} "${AP_FILEMAN_JS_GZ}" BINARY)
 
 # 中英文页面共用同一份标识图片。
-target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/cloud/ap/cloudzao-logo.png" BINARY)
+target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/cloud/ap/reader-logo.png" BINARY)

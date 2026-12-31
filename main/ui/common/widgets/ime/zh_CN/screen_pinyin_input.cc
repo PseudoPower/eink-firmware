@@ -17,8 +17,6 @@
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
 #include "boards/common/storage/sd_access.h"
-#include "business/ime/dictionary_download.h"
-#include "ui/common/runtime/page_lifecycle.h"
 #include "infra/diagnostics/firmware_memory.h"
 #include "infra/storage/sd_paths.h"
 #include "infra/ime/zh_CN/pinyin_composition.h"
@@ -150,22 +148,11 @@ static void RunPinyinLookup(const std::shared_ptr<PinyinLookupSession>& session)
     ESP_LOGE(TAG, "operation=lookup_dictionary stage=allocate result=no_memory");
 }
 
-struct ScreenPinyinInput;
-static ScreenPinyinInput* s_download_owner = nullptr; // 仅 UI 线程访问当前下载弹窗
-static UiPageLifecycle s_download_lifecycle;
-
 struct ScreenPinyinInput {
     lv_obj_t* root = nullptr;  // 包含候选顶部部件和原四行键盘
     lv_obj_t* textarea = nullptr;  // 原页面的输入框
     lv_obj_t* form_footer = nullptr;  // 可收起键盘的表单提交栏
     lv_obj_t* keyboard = nullptr;  // 系统键盘
-    lv_obj_t* dictionary_notice = nullptr; // 文件缺失或损坏时的下载入口
-    lv_obj_t* dictionary_message = nullptr; // 词表状态提示
-    lv_obj_t* download_dialog = nullptr; // 现有公共居中弹窗
-    lv_obj_t* download_progress = nullptr; // 弹窗进度标签
-    std::shared_ptr<DictionaryDownloadRequest> download; // 页面退出后由工作任务继续收尾
-    uint32_t download_tick = 0; // 墨水屏进度最多每秒更新一次
-    int download_percent = -1; // 最近绘制的下载进度
     lv_obj_t* candidates = nullptr;  // 按需出现的键盘顶部部件
     lv_obj_t* words = nullptr;  // 不截断词条的候选行
     lv_obj_t* previous = nullptr;  // 上一组完整词条
@@ -188,9 +175,6 @@ struct ScreenPinyinInput {
     uint32_t changed_after_submit = 0;  // 拒绝尚未落墨的新候选被旧画面选中
     std::function<void()> confirm;  // 没有待选内容时才提交页面
 
-    void StartDownload();
-    void PollDownload();
-    void CloseDownloadDialog();
     void Query();
     void Refresh();
     void Resize(lv_coord_t candidate_height);
@@ -241,94 +225,7 @@ static lv_obj_t* PinyinButton(lv_obj_t* parent, const char* text, lv_event_cb_t 
 }
 
 void ScreenPinyinInput::Resize(lv_coord_t candidate_height) {
-    const lv_coord_t notice_height = dictionary_notice && !lv_obj_has_flag(dictionary_notice, LV_OBJ_FLAG_HIDDEN)
-        ? 2 * UiFont()->line_height + UiSy(12) : 0;
-    lv_obj_set_height(root, ScreenPinyinInputPreferredHeight() + candidate_height + notice_height);
-}
-
-void ScreenPinyinInput::CloseDownloadDialog() {
-    CancelDictionaryDownload(download);
-    if (download_dialog) {
-        lv_obj_delete(download_dialog);
-    }
-}
-
-void ScreenPinyinInput::StartDownload() {
-    if (download && !download->completed.load(std::memory_order_acquire)) {
-        if (!download_dialog) {
-            ScreenShowToast(LangString_TRANSFER_CANCELLING);
-        }
-        return;
-    }
-    const char* error = nullptr;
-    download = StartDictionaryDownload("pinyin-dictionary.bin", SD_PATH_PINYIN_DICT, [](FILE* file) {
-        size_t bytes = 0;
-        char empty = 0;
-        return PinyinDictionary::Lookup(file, "", &empty, bytes) == PinyinDictionary::Result::Ready;
-    }, error);
-    if (!download) {
-        ScreenShowToast(error);
-        return;
-    }
-    ScreenDialogAction actions[] = {{LangString_COMMON_CANCEL, {}}};
-    download_dialog = ScreenShowChoiceDialog(lv_obj_get_screen(root), "", actions, 1, &download_progress);
-    if (!download_dialog) {
-        CancelDictionaryDownload(download);
-        ScreenShowToast(LangString_COMMON_MEMORY_RETRY);
-        return;
-    }
-    s_download_owner = this;
-    download_tick = lv_tick_get();
-    download_percent = 0;
-    lv_label_set_text_fmt(download_progress, LangString_DICTIONARY_PROGRESS_FMT, 0);
-    lv_obj_add_event_cb(download_dialog, [](lv_event_t* event) {
-        auto* input = static_cast<ScreenPinyinInput*>(lv_event_get_user_data(event));
-        if (lv_event_get_target(event) != input->download_dialog) {
-            return;
-        }
-        input->download_dialog = nullptr;
-        input->download_progress = nullptr;
-        CancelDictionaryDownload(input->download);
-        if (s_download_owner == input) {
-            s_download_owner = nullptr;
-        }
-    }, LV_EVENT_DELETE, this);
-    s_download_lifecycle.Bind(download_dialog, {nullptr, [](UiPagePowerEvent event) {
-        if (s_download_owner && (event == UiPagePowerEvent::StopTransfers || event == UiPagePowerEvent::PauseApplications)) {
-            s_download_owner->CloseDownloadDialog();
-        }
-    }}, true);
-    lv_timer_resume(poll);
-}
-
-void ScreenPinyinInput::PollDownload() {
-    if (!download) {
-        return;
-    }
-    if (!download->completed.load(std::memory_order_acquire)) {
-        if (!download->gate.IsCancelled() &&
-            (SdAccessIsQuiescing() || download->mount != SdAccessMountGeneration() || SdAccessStatus())) {
-            CloseDownloadDialog();
-        }
-        const int percent = download->percent.load();
-        if (download_progress && percent != download_percent && lv_tick_elaps(download_tick) >= 1000) {
-            download_tick = lv_tick_get();
-            download_percent = percent;
-            lv_label_set_text_fmt(download_progress, LangString_DICTIONARY_PROGRESS_FMT, percent);
-        }
-        return;
-    }
-    auto result = std::move(download);
-    CloseDownloadDialog();
-    if (result->saved) {
-        dictionary_warning = false;
-        lv_obj_add_flag(dictionary_notice, LV_OBJ_FLAG_HIDDEN);
-        Resize(lv_obj_has_flag(candidates, LV_OBJ_FLAG_HIDDEN) ? 0 : lv_obj_get_height(candidates));
-        ScreenShowToast(LangString_CLOUD_DOWNLOADED);
-    } else if (!SdAccessIsQuiescing() && lv_obj_is_visible(root)) {
-        ScreenShowToast(result->gate.IsCancelled() ? LangString_CLOUD_CANCELLED : result->error);
-    }
-    lv_timer_pause(poll);
+    lv_obj_set_height(root, ScreenPinyinInputPreferredHeight() + candidate_height);
 }
 
 void ScreenPinyinInput::FormatCandidate(std::string_view word, char (&text)[257]) const {
@@ -649,7 +546,6 @@ static void PinyinInputDeleted(lv_event_t* event) {
     if (lv_event_get_target_obj(event) != input->root) {
         return;
     }
-    input->CloseDownloadDialog();
     input->lookup->cancelled.store(true);
     ++input->lookup->generation;
     if (input->textarea) {
@@ -689,24 +585,6 @@ lv_obj_t* ScreenPinyinInputCreate(lv_obj_t* parent, lv_obj_t* textarea, std::fun
         ESP_LOGE(TAG, "operation=create stage=input_callback result=no_memory");
         return nullptr;
     }
-    input->dictionary_notice = lv_obj_create(root);
-    PinyinContainer(input->dictionary_notice);
-    lv_obj_set_height(input->dictionary_notice, 2 * UiFont()->line_height + UiSy(12));
-    lv_obj_set_flex_flow(input->dictionary_notice, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(input->dictionary_notice, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    input->dictionary_message = lv_label_create(input->dictionary_notice);
-    lv_obj_set_width(input->dictionary_message, 0);
-    lv_obj_set_flex_grow(input->dictionary_message, 1);
-    lv_label_set_long_mode(input->dictionary_message, LV_LABEL_LONG_WRAP);
-    auto* download_button = PinyinButton(input->dictionary_notice, LangString_CLOUD_DOWNLOAD, [](lv_event_t* event) {
-        static_cast<ScreenPinyinInput*>(lv_event_get_user_data(event))->StartDownload();
-    }, input);
-    lv_obj_set_width(download_button, UiSx(76));
-    lv_obj_set_height(download_button, UiSy(42));
-    lv_obj_set_style_border_width(download_button, 1, 0);
-    lv_obj_set_style_border_color(download_button, UiColorForeground(), 0);
-    lv_obj_set_style_radius(download_button, UiSx(6), 0);
-    lv_obj_add_flag(input->dictionary_notice, LV_OBJ_FLAG_HIDDEN);
     input->candidates = lv_obj_create(root);
     PinyinContainer(input->candidates);
     lv_obj_set_style_border_side(input->candidates, LV_BORDER_SIDE_TOP, 0);
@@ -770,7 +648,6 @@ lv_obj_t* ScreenPinyinInputCreate(lv_obj_t* parent, lv_obj_t* textarea, std::fun
     input->UpdateLanguageKey();
     input->poll = lv_timer_create([](lv_timer_t* timer) {
         auto* input = static_cast<ScreenPinyinInput*>(lv_timer_get_user_data(timer));
-        input->PollDownload();
         std::shared_ptr<char> data;
         size_t bytes;
         PinyinDictionary::Result status;
@@ -790,20 +667,20 @@ lv_obj_t* ScreenPinyinInputCreate(lv_obj_t* parent, lv_obj_t* textarea, std::fun
         if (!valid && status == PinyinDictionary::Result::Ready) {
             status = PinyinDictionary::Result::Invalid;
         }
-        const bool downloadable = status == PinyinDictionary::Result::Missing || status == PinyinDictionary::Result::Invalid;
-        lv_obj_set_flag(input->dictionary_notice, LV_OBJ_FLAG_HIDDEN, !downloadable);
-        if (downloadable) {
-            lv_label_set_text(input->dictionary_message, status == PinyinDictionary::Result::Missing
-                ? LangString_PINYIN_DICT_MISSING : LangString_PINYIN_DICT_INVALID);
-        }
         if (!valid) {
-            if (status == PinyinDictionary::Result::Invalid && !input->dictionary_warning) {
+            input->composition.SetCandidates({});
+            if (status == PinyinDictionary::Result::Missing) {
+                // SD 卡未放置用户自备拼音词典时平滑退回 ASCII 键盘，不尝试访问外部下载服务。
+                if (input->chinese) {
+                    input->chinese = false;
+                    input->uppercase = false;
+                    input->UpdateLanguageKey();
+                }
+            } else if (status == PinyinDictionary::Result::Invalid && !input->dictionary_warning) {
                 input->dictionary_warning = true;
                 ESP_LOGE(TAG, "operation=lookup_dictionary stage=validate result=invalid");
-            }
-            input->composition.SetCandidates({});
-            if (!downloadable && status != PinyinDictionary::Result::Cancelled &&
-                !input->dictionary_warning && !SdAccessIsQuiescing()) {
+            } else if (status != PinyinDictionary::Result::Cancelled &&
+                       !input->dictionary_warning && !SdAccessIsQuiescing()) {
                 input->dictionary_warning = true;
                 const auto storage = SdAccessStatus();
                 ScreenShowToast(storage ? StorageErrorText(storage) : LangString_PINYIN_DICT_UNAVAILABLE);
@@ -812,9 +689,7 @@ lv_obj_t* ScreenPinyinInputCreate(lv_obj_t* parent, lv_obj_t* textarea, std::fun
         input->candidate_data = std::move(data);
         input->ready = true;
         input->Refresh();
-        if (!input->download) {
-            lv_timer_pause(timer);
-        }
+        lv_timer_pause(timer);
     }, 50, input);
     if (!input->poll) {
         ESP_LOGE(TAG, "operation=create stage=timer result=failed");

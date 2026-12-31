@@ -63,6 +63,8 @@ def verify(build, pt):
         ("METALIO_LINKUI", False),
         ("BT_ENABLED", False),
         ("BT_NIMBLE_ENABLED", False),
+        ("LV_USE_FS_FROGFS", False),
+        ("LV_USE_DRAW_VG_LITE", False),
     ):
         require((f"CONFIG_{key}=y" in config) == expected, f"{profile} unexpected CONFIG_{key}")
 
@@ -94,9 +96,9 @@ def verify(build, pt):
     require(hashlib.sha256(elf.read_bytes()).hexdigest() in info, f"{profile} ELF and binary mismatch")
     symbols = subprocess.check_output(["riscv32-esp-elf-nm", "-C", "--defined-only", str(elf)], text=True)
     touch = ROOT / "main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin"
+    require(not touch.exists(), f"{profile} proprietary touch binary ft6336u_v04_app.bin must not exist in repo")
     require("_binary_ft6336u_" not in symbols and "Ft6336uUpgradeRun" not in symbols,
             f"{profile} still links the touch controller updater")
-    require(touch.read_bytes() not in app.read_bytes(), f"{profile} still embeds the touch firmware")
     for name in READER_ONLY + SHARED:
         require(name in symbols, f"{profile} missing expected symbol {name}")
     for name in STOCK_ONLY:

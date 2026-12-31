@@ -35,39 +35,33 @@
 
 ---
 
-## 2. 清理原厂 Metalio 历史包袱（待专项推进）
+## 2. 清理原厂 Metalio 历史包袱（Wave 6.1–6.2 已收口；实机回归待验证）
 
-当前仓库仍保留了大量原厂全功能分支（`470` / `397`）中与纯粹墨水屏阅读器无关的业务模块、资源与构建复杂度，后续统一清理：
+当前仓库已完成原厂全功能分支（`470` / `397`）无关业务裁剪与 2026-12-30 开源合规清理：
 
-- [ ] **移除云端绑定与对话/助手业务**：
+- [x] **移除云端绑定与对话/助手业务**（Wave 6.1）：
   - `main/business/yunxin_binding/`、`main/infra/network/endpoints/cloudzao_endpoints.c`、`main/infra/network/device_config_client.cc`
   - `main/business/conversation/`、`main/ui/apps/assistant/`、`main/business/workbuddy/`、`main/ui/apps/workbuddy/`
   - `main/business/mcp_tool/`、`main/infra/protocols/`（WebSocket / MQTT / MCP Server）
   - `main/ui/common/drawing/a2ui/`
-- [ ] **移除蜂窝通信、电话短信与音频/蓝牙子系统**：
+- [x] **移除蜂窝通信、电话短信与音频/蓝牙子系统**（Wave 6.1）：
   - `main/business/telephony/`、`main/business/sms/`、`main/ui/apps/{telephony,sms}/`、`nt26_board` / `uart_eth_modem`
   - `main/infra/audio/`、`main/sysmgmt/audio/`、`main/boards/common/audio/`、`main/business/{audiobook,bluetooth}/`
-- [ ] **移除冗余应用与重资产**：
-  - 原厂 `app_store` / `tools/elf_app/` 小游戏与工具集（评估是否保留 `components/elf_loader` 仅用于未来阅读器原生 C 插件，其余全部裁撤）
-  - `checklist` / `weather` 等原厂附属卡片及 `main/assets/` 下未使用的图标、音频与多主题像素资源
-- [ ] **精简构建配置与依赖**：
-  - 收敛 `CMakeLists.txt` 与 `build_board.py`，不再维护「原厂全功能版 vs 阅读裁剪版」双轨条件分支，全仓统一为纯净阅读器固件（支持 `s31-470` 双槽/单槽 10M ROM 字库版，以及 `s3-397` 版）；
-  - 清理 `managed_components` / `components/` 中不再需要的 `esp-opus`、`minimp3`、`esp-ml307` 等依赖，进一步释放 Flash 与静态 DIRAM。
-- [ ] **清理原厂商标、专有资产与开源协议边界（2026-12-30 许可审计）**：
-  > 根目录 `LICENSE` 为原厂 `CloudZao/Metalio-E-INK4-Plus`（基于 `78/xiaozhi-esp32`）的 **MIT**，但仅覆盖其有权许可的部分，**不能覆盖仓内第三方驱动、专有二进制和字体的原始协议**。`397`（SSD1677，Apache-2.0 / MIT）协议较干净；`470`（EPDiy）需重点处理前两项。
-  - [ ] **处理 470 并行屏驱动 `EPDiy`（`LGPL-3.0`）**：`main/boards/common/display/epdiy/` 上游为 `vroland/epdiy`（LGPL-3.0），当前直接静态链接进 470 主固件且开启整机 LTO（`397` 的 `ssd1677` 不受影响）。若后续有闭源分发需求，二选一：
-    - 方案 A（彻底解耦）：基于 ESP-IDF `esp_lcd`（Apache-2.0）重写 470 并行驱动，并核清/替换随 EPDiy 带入的内置波形（如 `epdiy_ED047TC2.h`；注：`my_gray8_gc16.h`/`gl16.h` 标注为 Apache-2.0）；
-    - 方案 B（LGPL-3.0 合规保留）：开源对 EPDiy 本身的修改，附带 LGPL-3.0 + GPL-3.0 全文，将闭源部分拆为可重链接的目标文件/静态库 `.a` 并关闭跨边界 LTO，允许用户自行重链接刷入（不可用不可解锁的 Secure Boot 锁死）。
-  - [ ] **处理触控芯片专有二进制 `ft6336u_v04_app.bin`**：`main/boards/common/input/touch/ft6336u/firmware/ft6336u_v04_app.bin` 为 FocalTech 供应商闭源固件，不受 MIT 覆盖；清理时评估设为 `BOARD_TOUCH_UPGRADE_ON_BOOT=0` 移除内嵌，或对外分发前向供应链取得合法授权。
-  - [ ] **替换小米 `MiSans` 字体并移除仓内源 `.ttf`**：`MiSans-License.pdf` 为可撤销授权，且第 2(2)/(3) 条禁止改编/二次开发与单独再分发字体文件（当前 `tools/ttf-fonts/MiSans/` 存有原始 `.ttf`，且默认 `main/assets/fonts/font.fontpack` 将 MiSans 抽子集并与 Noto Emoji、Latin Modern Math 混包）。建议清理时统一换为 **SIL OFL-1.1** 字体（如思源黑体 / Noto Sans SC、霞鹜臻楷、遍黑体 Plangothic）重建默认字库并删除仓内 `MiSans` `.ttf`。
-  - [ ] **清理拼音输入法词库（`CC BY-SA 4.0`）与历史脚手架**：`tools/ime/` 生成的词库派生自 `wordfreq 3.1.1`（CC BY-SA 4.0），虽不传染固件代码，但随包分发该词库须保持 CC BY-SA 4.0 并附带 `pinyin-licenses`；若无需原厂拼音词库则与 `tools/firmware-pocket-skill/` 等原厂历史目录一并评估清理。
-  - [ ] **去除原厂商标与专属视觉/设备标识**：MIT 不含商标授权；清理所有 `Metalio`、`墨塔`、`CloudZao`、`WorkBuddy`、`百问` 文案、USB 描述符（如 `Metalio Ink SD`）、原厂图标与关机壁纸（`main/assets/device/`、`main/assets/embedded/`）。
-  - [ ] **整理保留依赖的第三方许可声明（`THIRD_PARTY_LICENSES` /「关于」页）**：
-    - `ESP-IDF`、`ssd1677`、`esp_lvgl_adapter`、`esp_lvgl_port`、`elf_loader`、`esp_tinyusb` 等（**Apache-2.0**）：保留版权声明、协议与 `NOTICE`；
-    - `LVGL`、`TinyUSB`、`cJSON`、`QOI`、`stb_image`、`esp-wifi-connect`、`zlib`、`libpng`（**MIT / zlib / libpng-2.0**）：保留声明；确保 `sdkconfig` 不误开启 LVGL 可选的 `frogfs`（MPL-2.0）或 `vg_lite`（GPL）；
-    - `espressif__freetype`（**FTL / GPLv2 双许可**）：闭源使用须选择 **FTL** 并在文档/「关于」页注明 FreeType 版权；
-    - `espressif__esp_new_jpeg`（**ESPRESSIF MIT License**）：允许闭源商用但**仅限乐鑫芯片**（ESP32-S3 / S31 合规，迁移非乐鑫芯片需替换）；
-    - 备注：`external/libweread` / `weread-app` 为自研代码无开源协议限制，但若面向公众公开商业售卖预装硬件，需另行评估微信读书服务条款与业务合规风险。
+- [x] **移除冗余应用与重资产**（Wave 6.1–6.2）：
+  - 原厂 `app_store` / `tools/elf_app/` 小游戏与工具集、Windows 工具 `tools/a2i1/A2I1_GUI.exe` 与 `tools/firmware-pocket-skill/`
+  - `checklist` / `weather` 等原厂附属卡片及 `main/assets/` 下未使用的天气、助手、待办、旧应用图标与原厂关机壁纸
+- [x] **精简构建配置与依赖**（Wave 6.1）：
+  - 收敛 `CMakeLists.txt` 与 `build_board.py`，统一为纯净 Wi-Fi 墨水屏阅读器固件（支持 `s31-470` 双槽/单槽 10M ROM 字库版、`s3-397`/`397-lite` 与 `generic_s3_spi_epd`）；
+  - 清理 `managed_components` / `components/` 中不再需要的 `esp-opus`、`minimp3`、`esp-ml307` 等依赖，释放 Flash 与静态 DIRAM。
+- [x] **清理原厂商标、专有资产与开源协议边界（2026-12-30 许可审计，Wave 6.2）**：
+  > 根目录 `LICENSE` 为原厂 `CloudZao/Metalio-E-INK4-Plus`（基于 `78/xiaozhi-esp32`）的 **MIT**，仅覆盖其有权许可的部分；所有第三方组件、字体与驱动许可见根目录 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) 与 [`LICENSES/`](LICENSES/)。
+  - [x] **470 并行屏驱动 `EPDiy`（`LGPL-3.0`）方案 B 合规隔离**：`components/eink_bsp/CMakeLists.txt` 显式对 `eink_bsp` 关闭 `INTERPROCEDURAL_OPTIMIZATION` 并为全部 `drivers/display/epdiy/*.c` 追加 `-fno-lto`，附带 `LICENSES/{LGPL-3.0.txt,GPL-3.0.txt}` 与 [`components/eink_bsp/drivers/display/epdiy/README.md`](components/eink_bsp/drivers/display/epdiy/README.md) 重链接与修改说明（`397` 的 `ssd1677` 不受影响）。
+    - [ ] *（可选未来硬件工作，待实机验证）* 方案 A：基于 ESP-IDF `esp_lcd`（Apache-2.0）重写 470 并行驱动并替换 EPDiy 内置波形。
+  - [x] **移除触控芯片专有二进制 `ft6336u_v04_app.bin`**：已删除 `main/boards/common/input/touch/ft6336u/` 与 `BOARD_TOUCH_UPGRADE_ON_BOOT`，`verify_470.py`、`verify_single.py` 与 `check_dependencies.py` 强制门禁零残留。
+  - [x] **替换小米 `MiSans` 字体并移除仓内源 `.ttf`**：已基于 **SIL OFL-1.1**（`LXGW ZhenKai` + `Noto Emoji`）与 **GUST Font License**（`Latin Modern Math`）重建 `main/assets/fonts/font.fontpack` 与 `main/ui/common/drawing/font/font_digits_160_2.c`，删除仓内全部 `MiSans` 源/派生文件并更新默认阅读字体与 `build_ofl_mixed.sh`。
+  - [x] **清理拼音输入法词库（`CC BY-SA 4.0`）与历史脚手架**：已删除 `tools/ime/`、`tools/firmware-pocket-skill/`、`tools/a2i1/A2I1_GUI.exe` 与死链词典下载器 `main/business/ime/dictionary_download.*`；`screen_pinyin_input.cc` 保留用户自备 SD 词典加载并平滑回退 ASCII 键盘。
+  - [x] **去除原厂商标与专属视觉/设备标识**：已替换 `reader-logo.png` 与中英/470/397 极简黑白墨水屏关机图，中和 `BOARD_USB_MANUFACTURER`/`BOARD_AP_SSID_PREFIX`（`InkBook`）、TinyUSB 描述符（`InkBook SD`）、工程名（`EInk-Reader-*`）与全部用户可见文案。
+  - [x] **整理保留依赖的第三方许可声明（`THIRD_PARTY_LICENSES.md` /「关于」页 / CI 门禁）**：已落地根目录 `THIRD_PARTY_LICENSES.md` 与 `LICENSES/{LGPL-3.0.txt,GPL-3.0.txt,OFL-1.1.txt}`，明确 FreeType **FTL** 选型、`espressif__esp_new_jpeg` 乐鑫芯片限定、`LVGL` 禁用 `frogfs`/`vg_lite`（由 `verify_470.py`/`verify_single.py` 校验），并在设置「关于」页展示精简许可声明。
 
 ---
 

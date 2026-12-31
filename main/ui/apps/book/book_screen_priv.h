@@ -22,7 +22,7 @@ constexpr const char* kScreenLibrary = "book";          // 阅读首页
 constexpr const char* kScreenBookshelf = "book_shelf";  // 我的书架网格
 constexpr const char* kScreenRead = "book_read";
 // 轻量 epdfont：索引常驻 + 按页预热位图（替代整库 lv_binfont）
-// 命名：misans_{px}_{bpp}.ef ，默认 25px / 2bpp；实际路径由 NVS 偏好决定
+// 命名：xiawuzhenkai_{px}_{bpp}.ef ，默认 25px / 2bpp；实际路径由 NVS 偏好决定
 constexpr const char* kBookFontPath = SD_PATH_BOOK_FONT;
 constexpr const char* kBookFontPathAlt = SD_PATH_BOOK_FONT_ALT;
 // 源值对齐 397 book_screen；经 UiSx/UiSy 同比例到 470

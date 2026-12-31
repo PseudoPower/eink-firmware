@@ -164,13 +164,7 @@ static const uint8_t s_msc_hs_config_desc[] = {
 static const char* const s_string_desc[] = {
     (const char[]){0x09, 0x04},
     BOARD_USB_MANUFACTURER,
-    #if CONFIG_IDF_TARGET_ESP32S3
-    "ESP32-S3 SD Reader",
-    #elif CONFIG_IDF_TARGET_ESP32S31
-    "ESP32-S31 SD Reader",
-    #else
-    "ESP32-P4 SD Reader",
-    #endif
+    "InkBook SD",
     "123456",
     "MSC",
 };

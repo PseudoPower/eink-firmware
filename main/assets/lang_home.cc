@@ -171,8 +171,8 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(BOOK_INDENT_TWO, "2字", "2 chars")                                                                                                                                                   \
     X(BOOK_INDENT_THREE, "3字", "3 chars")                                                                                                                                                 \
     X(SETTINGS_TEST_FRONTLIGHT_START, "点击开启", "Tap to turn on")                                                                                                                        \
-    X(DEVICE_ACTIVATE_FIRST, "请先前往 CloudZao App 或小程序绑定设备", "Link your device in the CloudZao app or mini program first.") \
-    X(DEVICE_LINK_APP_FIRST, "请先前往 CloudZao App 绑定设备", "Link your device in the CloudZao app first.")                                                                          \
+    X(DEVICE_ACTIVATE_FIRST, "请先前往配套应用绑定设备", "Link your device in the companion app first.") \
+    X(DEVICE_LINK_APP_FIRST, "请先前往配套应用绑定设备", "Link your device in the companion app first.")                                                                          \
     X(STORAGE_IO_ERROR, "SD 卡读写异常，请检查后重试", "SD card read/write error. Check it and retry.")                                                                                                                       \
     X(AUDIO_SERVICE_NOT_READY, "音频服务尚未就绪，请稍后重试", "Audio service is not ready. Try again shortly.")                                                                           \
     X(AUDIO_CALLBACK_UNAVAILABLE, "录音回调不可用，请重新进入应用", "Recording is unavailable. Reopen the app.")                                                                           \
@@ -393,14 +393,14 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(WB_STATUS_ONLINE, "（在线）", "(Online)")                                                                                                                                            \
     X(WB_STATUS_OFFLINE, "（离线）", "(Offline)")                                                                                                                                          \
     X(WB_STATUS_UNKNOWN, "（未知）", "(Unknown)")                                                                                                                                          \
-    X(WB_AUTH_CHECKING, "正在检查 WorkBuddy 授权…", "Checking WorkBuddy authorization...")                                                                                                 \
+    X(WB_AUTH_CHECKING, "正在检查远程助理授权…", "Checking remote assistant authorization...")                                                                                                 \
     X(WB_SYNC_MESSAGES, "同步消息", "Sync messages")                                                                                                                                       \
     X(WB_REFRESHING, "刷新中", "Refreshing")                                                                                                                                               \
     X(WB_AUTH_SAVED_CHECKING, "设备授权已保存，正在确认电脑连接…",                                                                                                                         \
       "Authorization saved. Checking the computer connection...")                                                                                                                          \
     X(WB_CONNECTED, "电脑已连接，可以开始使用。", "Computer connected. Ready to use.")                                                                                                     \
-    X(WB_BOUND_OFFLINE, "设备已绑定，电脑暂未连接。\n请在电脑打开对应账号的 WorkBuddy，连接后从菜单“同步消息”重试。",                                                                      \
-      "Device linked; computer is offline.\nOpen WorkBuddy on your computer with the linked account, then choose Sync messages from the menu.")                                            \
+    X(WB_BOUND_OFFLINE, "设备已绑定，电脑暂未连接。\n请在电脑打开对应账号的配套程序，连接后从菜单“同步消息”重试。",                                                                      \
+      "Device linked; computer is offline.\nOpen the companion app on your computer with the linked account, then choose Sync messages from the menu.")                                            \
     X(WB_BOUND_CONNECT_FAILED, "设备已绑定，暂时无法连接电脑：\n", "Device linked. Cannot connect to the computer:\n")                                                                     \
     X(WB_RELINK_HINT, "\n\n处理提示中的问题后，再点击右上角菜单“重新绑定”。",                                                                                                              \
       "\n\nResolve the issue, then choose Relink from the top-right menu.")                                                                                                                \
@@ -414,8 +414,8 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(WB_QR_EXPIRED, "二维码已过期，请点击刷新", "Code expired. Tap Refresh.")                                                                                                             \
     X(WB_AUTH_RECONNECTING, "网络暂时中断，正在重新查询授权…",                                                                                                                             \
       "Connection interrupted. Checking authorization again...")                                                                                                                           \
-    X(WB_AUTHORIZE_PHONE, "请在手机上完成腾讯 WorkBuddy 授权",                                                                                                                             \
-      "Complete Tencent WorkBuddy authorization on your phone.")                                                                                                                           \
+    X(WB_AUTHORIZE_PHONE, "请在手机上完成远程助理授权",                                                                                                                             \
+      "Complete remote assistant authorization on your phone.")                                                                                                                           \
     X(WB_WAIT_CLOSE, "正在等待上一次连接关闭…", "Waiting for the previous connection to close...")                                                                                         \
     X(WB_WAIT_MEMORY, "内存不足，正在等待资源释放…", "Not enough memory. Waiting for resources...")                                                                                        \
     X(WB_RELINK_PREPARING, "正在准备重新绑定…", "Preparing to relink...")                                                                                                                  \
@@ -477,7 +477,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(AUDIO_SERVICE_START_FAILED, "音频服务启动失败，请稍后重试", "Audio service failed to start. Try again shortly.")                                                                     \
     X(WB_STORAGE_TASK_BUSY, "设备存储任务暂忙，请稍后重试", "Device storage task is busy. Try again shortly.")                                                                             \
     X(WB_STORAGE_BUSY, "设备存储暂忙，请稍后重试", "Device storage is busy. Try again shortly.")                                                                                           \
-    X(WB_ENDPOINT_MISSING, "尚未配置 WorkBuddy 服务地址", "WorkBuddy service address is not configured.")                                                                                  \
+    X(WB_ENDPOINT_MISSING, "尚未配置远程助理服务地址", "Remote assistant service address is not configured.")                                                                                  \
     X(WB_NETWORK_SETTINGS_HINT, "网络未连接，请先在设置中连接网络", "No network. Connect in Settings first.")                                                                              \
     X(WB_CONNECTION_CREATE_FAILED, "无法创建网络连接，请稍后再试",                                                                                                                         \
       "Cannot create a network connection. Try again shortly.")                                                                                                                            \
@@ -513,7 +513,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(WB_ENTER_QUESTION, "请先输入问题", "Enter a question first.")                                                                                                                        \
     X(WB_QUESTION_INVALID, "问题过长或包含无效字符，请缩短后重试",                                                                                                                         \
       "Question is too long or contains invalid characters. Shorten it and retry.")                                                                                                        \
-    X(WB_AUTHORIZE_FIRST, "请先扫码登录并授权 WorkBuddy", "Scan to sign in and authorize WorkBuddy first.")                                                                                \
+    X(WB_AUTHORIZE_FIRST, "请先扫码登录并授权远程助理", "Scan to sign in and authorize the remote assistant first.")                                                                                \
     X(WB_TEXT_MEMORY, "内存不足，暂时无法发送文字", "Not enough memory to send text.")                                                                                                     \
     X(WB_MESSAGE_INVALID, "消息格式不正确，请更新服务后重试", "Invalid message format. Update the service and retry.")                                                                     \
     X(WB_REQUEST_ID_INVALID, "电脑受理编号无效，无法自动读取回复",                                                                                                                         \
@@ -897,11 +897,11 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(DEVICE_BOUND, "已绑定", "Linked")                                                                                                                                                    \
     X(DEVICE_UNBOUND, "未绑定", "Not linked")                                                                                                                                              \
     X(DEVICE_CODE, "绑定码", "Linking code")                                                                                                                                                   \
-    X(DEVICE_CODE_HINT, "请在 CloudZao App 或小程序中输入以上绑定码。", "Enter the code above in the CloudZao app or mini program.")                                                                                                \
+    X(DEVICE_CODE_HINT, "请在配套应用中输入以上绑定码。", "Enter the code above in the companion app.")                                                                                                \
     X(DEVICE_DOWNLOAD_APP, "扫码下载 App：", "Scan to download the app:")                                                                                                                                            \
     X(DEVICE_DOWNLOAD_APP_STEP, "1. 扫码下载 App：", "1. Scan to download the app:")                                                                                                                                 \
     X(DEVICE_SCAN_LINK, "2. 使用 App 扫码绑定设备：", "2. Scan with the app to link your device:")                                                                                                                       \
-    X(DEVICE_DOWNLOAD_CLOUDZAO, "扫码下载 CloudZao App：", "Scan to download the CloudZao app:")                                                                                                                     \
+    X(DEVICE_DOWNLOAD_CLOUDZAO, "扫码下载配套应用：", "Scan to download the companion app:")                                                                                                                     \
     X(SETTINGS_ONBOARDING, "开机引导", "Setup guide")                                                                                                                                      \
     X(ONBOARDING_LANG_HINT, "请选择系统语言。", "Select your system language.")                                                                                                            \
     X(ONBOARDING_NETWORK_HINT, "请连接网络，也可稍后在设置中连接。", "Connect now or later in Settings.")                                                                                  \
@@ -1083,6 +1083,16 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(SETTINGS_ABOUT_FLASH, "Flash 容量", "Flash")                                                                                                                                         \
     X(SETTINGS_ABOUT_PSRAM, "PSRAM 总大小", "PSRAM")                                                                                                                                       \
     X(SETTINGS_ABOUT_NONE, "无", "None")                                                                                                                                                   \
+    X(SETTINGS_ABOUT_LICENSES, "开源许可", "Open-source licenses")                                                                                                                         \
+    X(SETTINGS_ABOUT_LICENSES_BODY,                                                                                                                                                        \
+      "FreeType (FTL): Portions (c) The FreeType Project (www.freetype.org).\n"                                                                                                            \
+      "EPDiy (LGPL-3.0, non-LTO relinkable) · LXGW ZhenKai & Noto Emoji (SIL OFL-1.1) · "                                                                                                  \
+      "Latin Modern Math (GUST) · ESP-IDF / TinyUSB / LVGL / cJSON (Apache-2.0 / MIT). "                                                                                                   \
+      "完整声明见仓库 THIRD_PARTY_LICENSES.md。",                                                                                                                                          \
+      "FreeType (FTL): Portions (c) The FreeType Project (www.freetype.org).\n"                                                                                                            \
+      "EPDiy (LGPL-3.0, non-LTO relinkable) · LXGW ZhenKai & Noto Emoji (SIL OFL-1.1) · "                                                                                                  \
+      "Latin Modern Math (GUST) · ESP-IDF / TinyUSB / LVGL / cJSON (Apache-2.0 / MIT). "                                                                                                   \
+      "See THIRD_PARTY_LICENSES.md for full notices.")                                                                                                                                     \
     X(SETTINGS_TEST_AUTO, "自动测试", "Auto test")                                                                                                                                         \
     X(SETTINGS_TEST_TOUCH, "触摸测试", "Touch test")                                                                                                                                       \
     X(SETTINGS_TEST_BATTERY, "电池测试", "Battery test")                                                                                                                                   \
@@ -1551,7 +1561,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(SETTINGS_DEVICE_INFORMATION, "用户信息", "User information") \
     X(SETTINGS_CONVERSATION_SPEECH_SETTINGS, "语音设置", "Speech settings") \
     X(SETTINGS_CONVERSATION_CLOUD_SERVICE, "云服务", "Cloud service") \
-    X(SETTINGS_CONVERSATION_BAIWEN_AI, "百问AI", "Baiwen AI") \
+    X(SETTINGS_CONVERSATION_BAIWEN_AI, "智能助理 A", "Assistant A") \
     X(SETTINGS_CONVERSATION_NETEASE_AI, "网易AI", "NetEase AI") \
     X(SETTINGS_FONT_DEFAULT_FONT, "默认字体", "Default font") \
     X(SETTINGS_FONT_LOAD_FORMAT, "字体格式无效或不支持，请选择其他字体", "Invalid or unsupported font. Choose another font.") \
@@ -1696,7 +1706,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(ASSISTANT_LET_S_CHAT, "陪伴聊天", "Let's chat") \
     X(ASSISTANT_RELAX_SHARE_FEELINGS_AND_PASS_THE_TIME, "放松交流、分享心情、打发时间", "Relax, share feelings and pass the time") \
     X(ASSISTANT_NE_AI, "网易AI", "NE AI") \
-    X(ASSISTANT_BW_AI, "百问AI", "BW AI") \
+    X(ASSISTANT_BW_AI, "智能助理", "Assistant") \
     X(ASSISTANT_HOLD_TO_TALK, "长\n按\n对\n话", "Hold\nto talk") \
     X(ASSISTANT_HELLO_I_M_YOUR_AI_ASSISTANT, "你好，\n我是你的智能助手", "Hello,\nI'm your AI assistant") \
     X(ASSISTANT_HOW_CAN_I_HELP_YOU, "有什么可以帮你？", "How can I help you?") \
@@ -1724,7 +1734,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(FILES_SORT_SIZE_ASC, "按文件大小（从小到大）", "File size (smallest first)") \
     X(FILES_NAME_INVALID, "文件名含无效字符", "File name contains invalid characters") \
     X(FILES_NAME_TOO_LONG, "文件名超过 246 字节，请缩短名称（中文通常占 3 字节）", "File name exceeds 246 bytes. Shorten it (a Chinese character usually uses 3 bytes).") \
-    X(WORKBUDDY_TITLE, "WorkBuddy", "WorkBuddy")
+    X(WORKBUDDY_TITLE, "远程助理", "Remote Assistant")
 
 // 构建时导出，网页及协议文案不进入固件运行时语言指针表。
 #define LANG_EXTERNAL_LITERAL_LIST(X) \
@@ -1753,7 +1763,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
 
 // X(name, zh, en)
 #define LANG_WEB_STRING_LIST(X) \
-    X(WEB_FILEMAN_CLOUDZAO_FILE_MANAGER, "CloudZao文件管理", "CloudZao File Manager") \
+    X(WEB_FILEMAN_FILE_MANAGER, "InkBook 文件管理", "InkBook File Manager") \
     X(WEB_FILEMAN_SWITCH_THEME, "切换外观", "Switch theme") \
     X(WEB_FILEMAN_READING_SD_CARD_STATUS, "正在读取 SD 卡状态…", "Reading SD card status...") \
     X(WEB_FILEMAN_UPLOAD_FILES_TO_THEIR_DESIGNATED_FOLDERS, "需注意上传的文件需放在指定目录下", "Upload files to their designated folders") \

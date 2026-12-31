@@ -57,7 +57,7 @@
 #define BOARD_READER_FONT_SIZE 25
 #define BOARD_READER_FONT_MIN 20
 #define BOARD_READER_FONT_MAX 40
-#define BOARD_READER_FONT_FILE "misans_25_2.ef"
+#define BOARD_READER_FONT_FILE "xiawuzhenkai_25_2.ef"
 
 /* Safe ESP32-S3 CPU frequency rails and neutral battery/charger placeholders. */
 #define BOARD_CPU_PERFORMANCE_MHZ {240, 240, 240}

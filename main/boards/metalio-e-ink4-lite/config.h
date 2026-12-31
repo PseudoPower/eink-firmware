@@ -23,7 +23,7 @@
 #define NT26_MRDY_PIN GPIO_NUM_21  // NT26 MRDY
 #define NT26_SRDY_PIN GPIO_NUM_5   // NT26 SRDY
 
-#define BOARD_BT_DEVICE_NAME "METALIO-E-INK4-LITE" // 蓝牙设备名称
+#define BOARD_BT_DEVICE_NAME "INKBOOK-EINK4-LITE" // 蓝牙设备名称
 #define BT_CHIP_WAKE_GPIO AUDIO_I2S_SPK_GPIO_BCLK // 蓝牙芯片 GPIO20，模式 4 下复用为低有效唤醒输入
 #define BT_AUDIO_UART_PORT UART_NUM_2
 #define BT_AUDIO_TX_PIN GPIO_NUM_48  // 蓝牙音频 UART TX
@@ -128,7 +128,7 @@
 #define BOARD_READER_FONT_SIZE 25                          // 默认阅读字号
 #define BOARD_READER_FONT_MIN 20 // 阅读矢量字号下限，像素
 #define BOARD_READER_FONT_MAX 40                           // 阅读矢量字号上限
-#define BOARD_READER_FONT_FILE "misans_25_2.ef"            // 默认阅读位图字体
+#define BOARD_READER_FONT_FILE "xiawuzhenkai_25_2.ef"      // 默认阅读位图字体
 #define BOARD_READER_MARGIN_MAX 64                         // Lite 屏幕尺寸覆盖：覆盖 sysmgmt/product_defaults.h 默认 128
 #define BOARD_SUPPORTS_READING_THEME 0                     // 是否允许选择和恢复阅读主题
 

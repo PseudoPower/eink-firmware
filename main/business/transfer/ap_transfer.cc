@@ -176,8 +176,8 @@ static ApTransferUploadState UploadSnapshot() {
     return result;
 }
 
-extern const uint8_t kLogoStart[] asm("_binary_cloudzao_logo_png_start");
-extern const uint8_t kLogoEnd[] asm("_binary_cloudzao_logo_png_end");
+extern const uint8_t kLogoStart[] asm("_binary_reader_logo_png_start");
+extern const uint8_t kLogoEnd[] asm("_binary_reader_logo_png_end");
 extern const uint8_t kPageStart[] asm("_binary_ap_fileman_html_gz_start");
 extern const uint8_t kPageEnd[] asm("_binary_ap_fileman_html_gz_end");
 extern const uint8_t kPageEnStart[] asm("_binary_ap_fileman_en_html_gz_start");
@@ -1365,7 +1365,7 @@ static bool StartHttp() {
         return false;
     }
     static const ApTransferRequestRoute routes[] = {
-        {"/cloudzao-logo.png", HTTP_GET, HandleLogo},
+        {"/reader-logo.png", HTTP_GET, HandleLogo},
         {"/fileman.js", HTTP_GET, HandlePageScript},
         {"/", HTTP_GET, HandlePage},
         {"/files", HTTP_GET, HandlePage},

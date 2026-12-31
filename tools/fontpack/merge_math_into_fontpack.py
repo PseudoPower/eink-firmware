@@ -6,8 +6,8 @@
 
 示例：
   .venv/bin/python merge_math_into_fontpack.py \\
-    --base fonts/MiSans-Mixed/fonts_misans_25_30.fontpack \\
-    -o fonts/MiSans-Mixed/fonts_misans_25_30.fontpack --verify
+    --base fonts/OFL-Mixed/.build_emoji.fontpack \\
+    -o fonts/OFL-Mixed/fonts_ofl_25_30.fontpack --verify
 """
 
 from __future__ import annotations

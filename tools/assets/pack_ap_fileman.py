@@ -31,7 +31,7 @@ def pack(source: Path, output: Path, catalog: Path) -> None:
 
     style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
     body, script = re.search(r"<body>(.*?)<script>(.*?)</script>", page, re.S).groups()
-    body = body.replace('src="cloudzao-logo.png"', 'src="/cloudzao-logo.png"', 1)
+    body = body.replace('src="reader-logo.png"', 'src="/reader-logo.png"', 1)
     title = re.search(r"<title>(.*?)</title>", page, re.S).group(1)
     # 当前页面只使用单双引号字符串；新增模板字符串时须同步扩展打包规则。
     if "`" in script:

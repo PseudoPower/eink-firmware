@@ -9,7 +9,6 @@
 #include "boards/common/display/panel_calibration_storage.h"
 #include "boards/common/haptics/vibration.h"
 #include "boards/common/input/buttons/io_expander/expander_button_input.h"
-#include "boards/common/input/touch/ft6336u/touch_firmware.h"
 #include "boards/common/io/simple_uart.hpp"
 #include "boards/common/monitor/system_monitor.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
@@ -62,6 +61,43 @@ static void ApplySavedFrontlight() {
     ESP_LOGI(TAG, "frontlight cct=%d brightness=%u", static_cast<int>(cct), fl.target_brightness());
 }
 
+static bool PrepareTouchControllerOnBoot() {
+    // 仅复位并确认 FT6336U 控制器就绪、配置中断触发模式，不内嵌或刷写专有触控固件。
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) {
+            ESP_LOGW(TAG, "touch init failed, resetting before retry");
+        }
+        epd_board_adapter_tp_reset();
+        if (!shared_i2c_bus_lock(1000)) {
+            ESP_LOGW(TAG, "touch init I2C lock timeout");
+            continue;
+        }
+        const uint8_t id_reg = 0xa3;
+        const uint8_t id2_reg = 0x9f;
+        uint8_t chip = 0;
+        uint8_t chip2 = 0;
+        bool ready =
+            shared_i2c_bus_transmit_receive_locked(I2C_NUM_1, TOUCH_I2C_ADDR, &id_reg, 1, &chip, 1, 500) == ESP_OK &&
+            chip == 0x64 &&
+            shared_i2c_bus_transmit_receive_locked(I2C_NUM_1, TOUCH_I2C_ADDR, &id2_reg, 1, &chip2, 1, 500) == ESP_OK &&
+            chip2 == 0x26;
+        if (ready) {
+            const uint8_t mode = 0;
+            const esp_err_t err = shared_i2c_bus_write_reg_locked(I2C_NUM_1, TOUCH_I2C_ADDR, 0xa4, &mode, 1, 50);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "touch INT mode write failed (%s)", esp_err_to_name(err));
+                ready = false;
+            }
+        }
+        shared_i2c_bus_unlock();
+        if (ready) {
+            return true;
+        }
+    }
+    ESP_LOGE(TAG, "touch controller not ready, input disabled");
+    return false;
+}
+
 class MetalioEInk4PlusBoard : public WifiBoard {
 public:
     MetalioEInk4PlusBoard() : WifiBoard() {
@@ -90,7 +126,7 @@ public:
         SdCardManager::GetInstance().PrepareBootPins();
         SdCardManager::GetInstance().Mount();
         LoadPreferences();
-        const bool touch_ready = TouchFirmware_PrepareOnBoot();
+        const bool touch_ready = PrepareTouchControllerOnBoot();
         const power_i2c_t power_bus = {I2C_NUM_1, shared_i2c_bus_lock, shared_i2c_bus_unlock,
                                        shared_i2c_bus_device_locked};
         BatteryGauge::GetInstance().Begin(&power_bus);

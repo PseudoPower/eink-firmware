@@ -16,9 +16,9 @@
 
 示例：
   .venv/bin/python build_fontpack.py \\
-    --ttf /mnt/f/MiSans/ttf/MiSans-Regular.ttf \\
-    --sizes 16,20,24,32 --bpps 1,2 \\
-    --from-ef ../epdfont/misans/misans_25_1.ef \\
+    --ttf ../ttf-fonts/霞鹜臻楷.ttf \\
+    --sizes 25,30 --bpps 2 \\
+    --from-ef ../epdfont/XiaWuZhenKai/xiawuzhenkai_25_2.ef \\
     -o fonts.fontpack --verify
 """
 
@@ -494,7 +494,7 @@ def main() -> None:
     ttf: Path | None = args.ttf
     if variant_map is None:
         if ttf is None:
-            ttf = Path("/mnt/f/MiSans/ttf/MiSans-Regular.ttf")
+            ttf = Path(__file__).resolve().parent.parent / "ttf-fonts/霞鹜臻楷.ttf"
         if not ttf.is_file():
             raise SystemExit(f"TTF not found: {ttf}")
 
@@ -521,7 +521,7 @@ def main() -> None:
             f"{len(codepoints)} codepoints ({len(intervals)} ranges)"
         )
         print(
-            "  tip: 全量 CJK 很慢且体积大；生产建议 --from-ef ../epdfont/misans/misans_25_1.ef"
+            "  tip: 全量 CJK 很慢且体积大；生产建议 --from-ef ../epdfont/XiaWuZhenKai/xiawuzhenkai_25_2.ef"
         )
 
     if variant_map:

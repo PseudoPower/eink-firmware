@@ -532,7 +532,7 @@ epdfont_t* epdfont_open(const char* path) {
     name = name ? name + 1 : path;
     unsigned size = 0;
     int end = 0;
-    if (bpp == 2 && std::sscanf(name, "misans_%u_2.ef%n", &size, &end) == 1 && end > 0 && name[end] == '\0' &&
+    if (bpp == 2 && std::sscanf(name, "xiawuzhenkai_%u_2.ef%n", &size, &end) == 1 && end > 0 && name[end] == '\0' &&
         size >= 20 && size <= 50 && size % 5 == 0) {
         const lv_font_t* extension = fontpack_lv_font_sd(static_cast<uint16_t>(size), bpp);
         if (extension) {

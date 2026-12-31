@@ -87,7 +87,6 @@
 #define EPD_IO_MOTOR 3          // P03 震动马达，高有效
 #define VIBRATION_MOTOR_PULSE_MS 50                     // 短震脉宽 ms
 #define BOARD_VIBRATION_FEEDBACK_PULSE_MS {35, 50, 70}  // 弱、中、强触摸反馈脉宽，毫秒
-#define BOARD_TOUCH_UPGRADE_ON_BOOT 1 // 启动时检查并升级FT6336U固件；仅适用本板面板，升级期间保持供电
 #define TOUCH_I2C_ADDR 0x38  // FT6336U 地址，与 TPS65185、TCA9555 共用 I2C 总线
 #define TOUCH_INT_PIN GPIO_NUM_5
 #define TOUCH_VK_Y 1600      // 盖板虚拟键屏外 Y 坐标
@@ -164,7 +163,7 @@
 #define BOARD_READER_FONT_SIZE 40                          // 默认阅读字号
 #define BOARD_READER_FONT_MIN 20 // 阅读矢量字号下限，像素
 #define BOARD_READER_FONT_MAX 80                           // 阅读矢量字号上限
-#define BOARD_READER_FONT_FILE "misans_40_2.ef"            // 默认阅读位图字体
+#define BOARD_READER_FONT_FILE "xiawuzhenkai_40_2.ef"      // 默认阅读位图字体
 
 // 电池与充电
 #if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT

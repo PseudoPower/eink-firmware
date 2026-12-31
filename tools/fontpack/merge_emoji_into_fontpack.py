@@ -3,8 +3,8 @@
 
 示例：
   .venv/bin/python merge_emoji_into_fontpack.py \\
-    --base fonts/MiSans-Mixed/.build_base.fontpack \\
-    -o fonts/MiSans-Mixed/fonts_misans_25_30.fontpack
+    --base fonts/OFL-Mixed/.build_base.fontpack \\
+    -o fonts/OFL-Mixed/fonts_ofl_25_30.fontpack
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ def main() -> None:
     ap.add_argument(
         "--base",
         type=Path,
-        default=Path("fonts/MiSans-Mixed/fonts_misans_25_30.fontpack"),
+        default=Path("fonts/OFL-Mixed/fonts_ofl_25_30.fontpack"),
         help="源 fontpack",
     )
     ap.add_argument(
@@ -78,7 +78,7 @@ def main() -> None:
         "-o",
         "--output",
         type=Path,
-        default=Path("fonts/MiSans-Mixed/fonts_misans_25_30.fontpack"),
+        default=Path("fonts/OFL-Mixed/fonts_ofl_25_30.fontpack"),
         help="输出路径",
     )
     ap.add_argument("--verify", action="store_true", help="写完后抽检汉字/emoji")

@@ -160,8 +160,8 @@ static inline size_t SdUtf8PrefixLength(const char* text, size_t max_bytes) {
 #define SD_PATH_WALLPAPER_TEMP SD_PATH_WALLPAPER_APP_TEMP "/work"  // 图片解码系数后备文件
 #define SD_PATH_WALLPAPER_META SD_PATH_WALLPAPER_APP_TEMP "/meta"  // 壁纸名称元数据
 
-#define SD_PATH_BOOK_FONT SD_PATH_FONTS "/misans_40_2.ef"                   // 默认阅读字体
-#define SD_PATH_BOOK_FONT_ALT SD_PATH_FONTS "/font_misans_regular_25_2.ef"  // 备用阅读字体
+#define SD_PATH_BOOK_FONT SD_PATH_FONTS "/xiawuzhenkai_40_2.ef"             // 默认阅读字体
+#define SD_PATH_BOOK_FONT_ALT SD_PATH_FONTS "/xiawuzhenkai_25_2.ef"         // 备用阅读字体
 
 #define SD_PATH_BG_SHUTDOWN SD_PATH_WALLPAPER "/bg_shutdown.a2i1"  // 关机壁纸文件名
 

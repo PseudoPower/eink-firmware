@@ -119,7 +119,7 @@
 #define BOARD_READER_FONT_SIZE 25                          // 默认阅读字号
 #define BOARD_READER_FONT_MIN 20 // 阅读矢量字号下限，像素
 #define BOARD_READER_FONT_MAX 40                           // 阅读矢量字号上限
-#define BOARD_READER_FONT_FILE "misans_25_2.ef"            // 默认阅读位图字体
+#define BOARD_READER_FONT_FILE "xiawuzhenkai_25_2.ef"      // 默认阅读位图字体
 #define BOARD_CHARGE_CURRENT_OPTIONS_MA {500, 1000, 1500}  // 产品允许的充电电流档位
 #define BOARD_CHARGE_CURRENT_DEFAULT_MA 1000               // 默认充电电流，毫安
 #define BOARD_SUPPORTS_READING_THEME 0                     // 是否允许选择和恢复阅读主题

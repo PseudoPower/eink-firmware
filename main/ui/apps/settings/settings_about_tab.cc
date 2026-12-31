@@ -302,8 +302,8 @@ static void PollProfile() {
 }
 
 void SettingsCreateDeviceProfile(lv_obj_t* parent, lv_obj_t* name, int size, bool sync) {
-    extern const uint8_t start[] asm("_binary_cloudzao_logo_png_start");
-    extern const uint8_t end[] asm("_binary_cloudzao_logo_png_end");
+    extern const uint8_t start[] asm("_binary_reader_logo_png_start");
+    extern const uint8_t end[] asm("_binary_reader_logo_png_end");
     auto view = std::unique_ptr<SettingsProfileView>(new (std::nothrow) SettingsProfileView);
     if (!view || !DecodePngMemoryToL8(start, end - start, size * 2 / 3, size * 2 / 3, view->logo)) {
         ESP_LOGW(TAG, "operation=logo stage=decode result=unavailable");
@@ -391,6 +391,14 @@ static void BuildHardwareInfo(lv_obj_t* page, const esp_app_desc_t* app) {
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_MAC, mac_result == ESP_OK ? value : LangString_COMMON_UNKNOWN);
     std::snprintf(value, sizeof(value), "%s %s", app->date, app->time);
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_BUILD, value);
+
+    auto* license_section = SettingsCreateSection(page, LangString_SETTINGS_ABOUT_LICENSES);
+    auto* license_label = lv_label_create(license_section);
+    lv_label_set_text(license_label, LangString_SETTINGS_ABOUT_LICENSES_BODY);
+    lv_obj_set_width(license_label, lv_pct(100));
+    lv_label_set_long_mode(license_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(license_label, UiFont(UiFontRole::Caption), 0);
+    lv_obj_set_style_text_color(license_label, UiColorForeground(), 0);
 }
 
 void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t /*open_binding*/) {
