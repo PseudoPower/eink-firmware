@@ -2258,16 +2258,17 @@ void Test4C_P1LateMaterializationNavigationGuard(const fs::path &root) {
     ba.format       = WR_FORMAT_EPUB;
     ba.chapter_size = 3;
 
-    /* Compute valid non-zero cloud UTF-16 offset in 102 */
+    /* Compute valid non-zero cloud UTF-16 offset in 102 (deep enough to land past page 0
+     * even with ibreader's tightened default E-Ink spacing/margin presets). */
     int32_t cloud_u16 = -1;
     uint32_t expected_u8 = 0u;
-    for (uint32_t cand = 1200u; cand < 1230u; ++cand) {
+    for (uint32_t cand = 3600u; cand < 3630u; ++cand) {
         if (wr_ikb_chapter_utf8_to_utf16(ic, &ba, 102, cand, &cloud_u16) == WR_OK && cloud_u16 > 0) {
             expected_u8 = cand;
             break;
         }
     }
-    assert(cloud_u16 > 0 && expected_u8 >= 1200u);
+    assert(cloud_u16 > 0 && expected_u8 >= 3600u);
 
     ba.progress_chapter_uid    = 102;
     ba.progress_chapter_idx    = 2;
@@ -3387,7 +3388,14 @@ void BuildTuned600To610Chapter(wr_client_t *ic, const wr_book_t *book, const ibr
     lcfg.viewport_w    = 684u;
     lcfg.viewport_h    = 1216u;
     lcfg.base_size_px  = 28u;
+    /* Match ibr_core default preset (line_gap=15%, para_gap=42%, margins=24/20, bottom>=44) */
+    lcfg.line_gap      = static_cast<int16_t>((28u * 15u + 50u) / 100u);
+    lcfg.para_gap      = static_cast<int16_t>((28u * 42u + 50u) / 100u);
+    lcfg.margin_left   = 24u;
+    lcfg.margin_right  = 24u;
+    lcfg.margin_top    = 20u;
     lcfg.margin_bottom = 44u;
+    lcfg.cjk_latin_gap = 0;
 
     std::string probe;
     for (int i = 0; i < 120; ++i) {
@@ -3995,8 +4003,9 @@ void RunP12OnScreenProfile(const fs::path &root, const char *label,
 }
 
 void Test5D_P12Wrq2Chinese1187DualScreenReopen(const fs::path &root) {
-    RunP12OnScreenProfile(root, "S31_I4", 684u, 1216u, 16u, IKB_PIX_I4, 28u);
-    RunP12OnScreenProfile(root, "S3_I1", 480u, 800u, 2u, IKB_PIX_I1, 24u);
+    /* Use 36px/30px so UTF-8 offset 1187 lands past page 0 under ibreader's tightened presets */
+    RunP12OnScreenProfile(root, "S31_I4", 684u, 1216u, 16u, IKB_PIX_I4, 36u);
+    RunP12OnScreenProfile(root, "S3_I1", 480u, 800u, 2u, IKB_PIX_I1, 30u);
 }
 
 /* ---- Test 5E (P1-3): Standby Wake + Single Storage Denial on UTF-16->UTF-8 Conversion + Retry + 3 Cycles ---- */
@@ -4032,7 +4041,7 @@ void Test5E_P13StandbyConversionDenialRetryAndCycles(const fs::path &root) {
     ibr_shell_cfg_default(&sh_cfg);
     sh_cfg.pal                  = &h.pal;
     sh_cfg.cache_dir            = cache_dir.c_str();
-    sh_cfg.default_font_size_px = 28u;
+    sh_cfg.default_font_size_px = 36u;
     sh_cfg.enable_prerender     = false;
 
     ibr_shell_t *shell = nullptr;
@@ -4415,6 +4424,158 @@ void Test5F_P21CorruptBookIkbIsolationAnd1000ChapterScan(const fs::path &root) {
         static_cast<unsigned>(pst1000.last_catalog_ikb_index_reads));
 }
 
+struct Test5GLargeCatHttpState {
+    std::string chapters_json;
+    uint32_t    chapter_info_calls = 0u;
+};
+
+static Test5GLargeCatHttpState *g_t5g_http = nullptr;
+
+static void *T5GHttpCreate() { return g_t5g_http; }
+static void  T5GHttpSetCancelled(void *, bool) {}
+static void  T5GHttpDestroy(void *) {}
+
+static wr_err_t T5GHttpRequest(void *ctx, const wr_http_req_t *req,
+                               wr_http_on_header_cb /*on_header*/,
+                               wr_http_on_body_cb on_body,
+                               void *cb_ctx, wr_http_resp_t *resp) {
+    auto *st = static_cast<Test5GLargeCatHttpState *>(ctx);
+    resp->status_code = 200;
+    if (req != nullptr && req->url != nullptr && std::strstr(req->url, "/book/chapterInfos") != nullptr) {
+        st->chapter_info_calls++;
+        if (on_body != nullptr &&
+            !on_body(reinterpret_cast<const uint8_t *>(st->chapters_json.data()),
+                     st->chapters_json.size(), cb_ctx)) {
+            return WR_ERR_ABORTED;
+        }
+        return WR_OK;
+    }
+    if (req != nullptr && req->url != nullptr &&
+        (std::strstr(req->url, "/book/getProgress") != nullptr ||
+         std::strstr(req->url, "/book/read") != nullptr)) {
+        const char *b = "{\"book\":null}";
+        if (on_body != nullptr) {
+            (void)on_body(reinterpret_cast<const uint8_t *>(b), std::strlen(b), cb_ctx);
+        }
+        return WR_OK;
+    }
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+static const wra_http_backend_t kT5GHttpBackend = {
+    T5GHttpCreate,
+    T5GHttpRequest,
+    T5GHttpSetCancelled,
+    T5GHttpDestroy,
+};
+
+/* ---- Test 5G: 3,000-chapter large catalog under ESP32 PAL PSRAM reserve ---- */
+void Test5G_Large3000ChapterCatalogUnderEsp32PsramBudget(const fs::path &root) {
+    constexpr uint32_t kChapters = 3000u;
+    const fs::path cache_dir = root / "test5g_large_cat_3000";
+    fs::create_directories(cache_dir);
+
+    wr_hal_t ihal{};
+    wr_client_t *ic = OpenTestInspectorClient(cache_dir, "92", &ihal);
+
+    char acc_dir[620]{};
+    assert(wr_store_account_dir(ic, acc_dir, sizeof(acc_dir)) == WR_OK);
+    fs::create_directories(acc_dir);
+    const std::string vid_marker = "92\n";
+    WriteBytesFile(fs::path(acc_dir) / ".vid", vid_marker.data(), vid_marker.size());
+
+    wr_book_t big{};
+    std::strcpy(big.book_id, "LARGE_3000");
+    std::strcpy(big.title, "末日家园");
+    std::strcpy(big.author, "测试作者");
+    std::strcpy(big.format_str, "txt");
+    big.format       = WR_FORMAT_TXT;
+    big.version      = 4;
+    big.chapter_size = static_cast<int32_t>(kChapters);
+    assert(wr_store_migrate_v2(ic) == WR_OK);
+    assert(wr_store_save_book_meta(ic, &big) == WR_OK);
+    assert(wr_store_save_shelf(ic, &big, 1u) == WR_OK);
+
+    Test5GLargeCatHttpState http_st;
+    http_st.chapters_json.reserve(kChapters * 128u + 256u);
+    http_st.chapters_json = "{\"data\":[{\"bookId\":\"LARGE_3000\",\"synckey\":1,\"updated\":[";
+    for (uint32_t i = 0u; i < kChapters; ++i) {
+        if (i > 0u) http_st.chapters_json.push_back(',');
+        http_st.chapters_json += "{\"chapterUid\":" + std::to_string(i + 1u) +
+                                 ",\"chapterIdx\":" + std::to_string(i + 1u) +
+                                 ",\"level\":1,\"wordCount\":2600,\"paid\":" +
+                                 (i >= 50u ? "true" : "false") +
+                                 ",\"title\":\"第" + std::to_string(i + 1u) + "章 末日家园\"}";
+    }
+    http_st.chapters_json += "]}]}";
+    g_t5g_http = &http_st;
+
+    TestSdPlatformHooks sd_hooks;
+    const wra_platform_hooks_t phooks = sd_hooks.Hooks();
+
+    Esp32PalHarness h;
+    /* Cap large_quota_bytes to 1.5 MiB on the real ESP32 PAL allocator:
+     * the old 772 B/item + 3x copies path needed > 7.5 MiB and failed with IKB_ERR_NOMEM! */
+    ibr_pal_mem_esp32_cfg_t mem_cfg{};
+    ibr_pal_mem_esp32_cfg_default(&mem_cfg);
+    mem_cfg.large_quota_bytes = 1536u * 1024u;
+    h.Init(540u, 960u, 2u, IKB_PIX_I1, &mem_cfg, /*manual_io=*/true);
+    h.net_online = true;
+
+    weread_provider_set_http_backend(&kT5GHttpBackend);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t sh_cfg{};
+    ibr_shell_cfg_default(&sh_cfg);
+    sh_cfg.pal              = &h.pal;
+    sh_cfg.cache_dir        = cache_dir.c_str();
+    sh_cfg.enable_prerender = false;
+
+    ibr_shell_t *shell = nullptr;
+    assert(ibr_shell_create(&shell, &sh_cfg) == IKB_OK);
+    void *wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(shell, weread_provider_get(), &wra_ctx) == IKB_OK);
+    assert(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    assert(weread_provider_get()->on_select_item(wra_ctx, 0u) == IKB_OK);
+    assert(http_st.chapter_info_calls == 1u);
+
+    char toc_path[620]{};
+    assert(wr_store_toc_path(ic, &big, toc_path, sizeof(toc_path)) == WR_OK);
+    assert(fs::exists(toc_path) && fs::file_size(toc_path) > 0u);
+
+    ibr_pal_mem_esp32_stats_t mstats{};
+    ibr_pal_mem_esp32_get_stats(h.mem, &mstats);
+    assert(mstats.large_oom_count == 0u);
+    assert(mstats.large_peak_bytes < 1200u * 1024u);
+
+    /* Open catalog and verify all 3,000 items without re-fetching chapterInfos */
+    assert(weread_provider_get()->on_action(wra_ctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    assert(http_st.chapter_info_calls == 1u);
+    ibr_view_desc_t vd{};
+    assert(weread_provider_get()->describe_view(wra_ctx, &vd) == IKB_OK &&
+           vd.kind == IBR_VIEW_LIST && vd.list.item_count == kChapters);
+    ibr_list_item_t last{};
+    assert(vd.list.get_item(wra_ctx, kChapters - 1u, &last) &&
+           last.title != nullptr && std::strstr(last.title, "第3000章") != nullptr);
+
+    DrainManualIoAndPoll(h.task, shell, 8);
+    ibr_shell_destroy(shell);
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(nullptr);
+    g_t5g_http = nullptr;
+    wr_client_destroy(ic);
+    h.DestroyAndAssertClean();
+
+    std::printf(
+        "PASS  Test 5G (Large3K): 3000ch opened & toc.jsonl saved under 1.5 MiB quota "
+        "(large_peak=%u KiB, oom=%u, http_calls=%u)\n",
+        static_cast<unsigned>(mstats.large_peak_bytes / 1024u),
+        static_cast<unsigned>(mstats.large_oom_count),
+        static_cast<unsigned>(http_st.chapter_info_calls));
+}
+
 }  // namespace
 
 int main() {
@@ -4439,6 +4600,7 @@ int main() {
     Test5D_P12Wrq2Chinese1187DualScreenReopen(work_root);
     Test5E_P13StandbyConversionDenialRetryAndCycles(work_root);
     Test5F_P21CorruptBookIkbIsolationAnd1000ChapterScan(work_root);
+    Test5G_Large3000ChapterCatalogUnderEsp32PsramBudget(work_root);
 
     fs::remove_all(work_root);
     WaitTaskExitsSettled();

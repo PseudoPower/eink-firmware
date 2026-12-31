@@ -11,6 +11,10 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 
+#ifdef ESP_PLATFORM
+#include "infra/diagnostics/firmware_memory.h"
+#endif
+
 namespace {
 
 constexpr const char *kTag = "IbrPalMem";
@@ -77,6 +81,39 @@ size_t ComputeLargeFreeUnlocked(const ibr_pal_mem_esp32_t *m) {
     return avail;
 }
 
+bool TryReclaimFirmwareCaches(size_t raw_need) {
+#ifdef ESP_PLATFORM
+    static thread_local bool s_in_reclaim = false;
+    if (s_in_reclaim) {
+        return false;
+    }
+    s_in_reclaim = true;
+    /* Pass at least psram_free so FirmwareMemoryDemand triggers cache reclaim
+     * even when failure is caused by fragmentation (largest_free_block < raw_need)
+     * rather than total free PSRAM alone. */
+    const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t trigger_bytes = std::max(raw_need, psram_free);
+    {
+        FirmwareMemoryDemand demand(trigger_bytes);
+    }
+    s_in_reclaim = false;
+    return true;
+#else
+    (void)raw_need;
+    return false;
+#endif
+}
+
+bool CheckLargeReserveUnlocked(const ibr_pal_mem_esp32_t *m, size_t raw_need) {
+    const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return !(int_free < m->cfg.internal_reserve_bytes ||
+             psram_free <= m->cfg.psram_reserve_bytes ||
+             raw_need > psram_free - m->cfg.psram_reserve_bytes ||
+             raw_need > psram_largest);
+}
+
 void *AllocImpl(ibr_pal_mem_esp32_t *m, uint32_t pool, size_t size) {
     if (m == nullptr) {
         return nullptr;
@@ -86,37 +123,62 @@ void *AllocImpl(ibr_pal_mem_esp32_t *m, uint32_t pool, size_t size) {
         return nullptr;
     }
     const size_t raw_need = sizeof(MemHeader) + eff_size;
+    bool reclaimed = false;
 
-    {
-        std::lock_guard<std::mutex> guard(m->lock);
-        if (pool == kPoolLarge) {
-            if (m->cfg.large_quota_bytes > 0u &&
-                eff_size > m->cfg.large_quota_bytes - std::min(m->stats.large_live_bytes, m->cfg.large_quota_bytes)) {
-                m->stats.large_oom_count++;
-                m->stats.reserve_throttled_count++;
-                return nullptr;
-            }
-            const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            const size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (int_free < m->cfg.internal_reserve_bytes ||
-                psram_free <= m->cfg.psram_reserve_bytes ||
-                raw_need > psram_free - m->cfg.psram_reserve_bytes ||
-                raw_need > psram_largest) {
-                m->stats.large_oom_count++;
-                m->stats.reserve_throttled_count++;
-                return nullptr;
-            }
-        } else {
-            if (m->cfg.fast_quota_bytes > 0u &&
-                eff_size > m->cfg.fast_quota_bytes - std::min(m->stats.fast_live_bytes, m->cfg.fast_quota_bytes)) {
-                return nullptr;
+    for (;;) {
+        bool need_reclaim = false;
+        {
+            std::lock_guard<std::mutex> guard(m->lock);
+            if (pool == kPoolLarge) {
+                if (m->cfg.large_quota_bytes > 0u &&
+                    eff_size > m->cfg.large_quota_bytes - std::min(m->stats.large_live_bytes, m->cfg.large_quota_bytes)) {
+                    m->stats.large_oom_count++;
+                    m->stats.reserve_throttled_count++;
+                    return nullptr;
+                }
+                if (!CheckLargeReserveUnlocked(m, raw_need)) {
+                    if (!reclaimed) {
+                        need_reclaim = true;
+                    } else {
+                        m->stats.large_oom_count++;
+                        m->stats.reserve_throttled_count++;
+                        return nullptr;
+                    }
+                }
+            } else {
+                if (m->cfg.fast_quota_bytes > 0u &&
+                    eff_size > m->cfg.fast_quota_bytes - std::min(m->stats.fast_live_bytes, m->cfg.fast_quota_bytes)) {
+                    return nullptr;
+                }
             }
         }
+        if (need_reclaim) {
+            reclaimed = true;
+            if (TryReclaimFirmwareCaches(raw_need)) {
+                continue;
+            }
+            std::lock_guard<std::mutex> guard(m->lock);
+            m->stats.large_oom_count++;
+            m->stats.reserve_throttled_count++;
+            return nullptr;
+        }
+        break;
     }
 
     MemHeader *hdr = static_cast<MemHeader *>(
         heap_caps_malloc(raw_need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (hdr == nullptr && pool == kPoolLarge && !reclaimed && TryReclaimFirmwareCaches(raw_need)) {
+        reclaimed = true;
+        bool ok_reserve = false;
+        {
+            std::lock_guard<std::mutex> guard(m->lock);
+            ok_reserve = CheckLargeReserveUnlocked(m, raw_need);
+        }
+        if (ok_reserve) {
+            hdr = static_cast<MemHeader *>(
+                heap_caps_malloc(raw_need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+    }
     if (hdr == nullptr && pool == kPoolFast && m->cfg.allow_internal_fast_fallback) {
         const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (int_free > m->cfg.internal_reserve_bytes + raw_need) {

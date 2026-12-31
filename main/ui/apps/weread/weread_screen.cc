@@ -194,17 +194,28 @@ struct Esp32HttpTransport {
 Esp32HttpTransport *g_active_transport = nullptr;
 
 /* Field diagnostics: one line per HTTPS request (path only, query stripped so no
- * tokens/vids are logged). grep "WeReadNet". */
-struct NetBodyCounter {
-    wr_http_on_body_cb inner = nullptr;
-    void              *inner_ctx = nullptr;
-    size_t             bytes = 0u;
+ * tokens/vids are logged). grep "WeReadNet".
+ * Both on_header and on_body share cb_ctx in wr_hal_t::http_request, so wrapping
+ * cb_ctx MUST forward BOTH callbacks with the original inner_ctx (otherwise
+ * header callbacks like on_dl_header / resource_header corrupt this struct!). */
+struct NetRequestCounter {
+    wr_http_on_header_cb inner_header = nullptr;
+    wr_http_on_body_cb   inner_body = nullptr;
+    void                *inner_ctx = nullptr;
+    size_t               bytes = 0u;
 };
 
+void ForwardNetHeader(const char *name, const char *value, void *raw) {
+    auto *nc = static_cast<NetRequestCounter *>(raw);
+    if (nc != nullptr && nc->inner_header != nullptr) {
+        nc->inner_header(name, value, nc->inner_ctx);
+    }
+}
+
 bool CountNetBody(const uint8_t *chunk, size_t len, void *raw) {
-    auto *nc = static_cast<NetBodyCounter *>(raw);
+    auto *nc = static_cast<NetRequestCounter *>(raw);
     nc->bytes += len;
-    return nc->inner != nullptr ? nc->inner(chunk, len, nc->inner_ctx) : true;
+    return nc->inner_body != nullptr ? nc->inner_body(chunk, len, nc->inner_ctx) : true;
 }
 
 void NetPathForLog(const char *url, char *out, size_t cap) {
@@ -252,9 +263,11 @@ wr_err_t WraBackendHttpRequest(void *backend_ctx,
         }
     }
     const int64_t t_req0 = esp_timer_get_time();
-    NetBodyCounter counter{on_body, cb_ctx, 0u};
-    const wr_err_t err = tr->wr_hal.http_request(tr->wr_hal.ctx, req, on_header,
-                                                 CountNetBody, &counter, resp);
+    NetRequestCounter counter{on_header, on_body, cb_ctx, 0u};
+    const wr_err_t err = tr->wr_hal.http_request(
+        tr->wr_hal.ctx, req,
+        on_header != nullptr ? ForwardNetHeader : nullptr,
+        CountNetBody, &counter, resp);
     const int64_t t_req1 = esp_timer_get_time();
     ESP_LOGI("WeReadNet", "%s %s err=%d status=%d bytes=%u net_wait_ms=%lld req_ms=%lld",
              method, path, static_cast<int>(err), resp != nullptr ? resp->status_code : -1,
