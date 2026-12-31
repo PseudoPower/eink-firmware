@@ -95,25 +95,31 @@
   - 扩展 `tools/checks/check_dependencies.py`：禁止 `components/eink_bsp/` 反向依赖 `main/`、`lvgl`、`external/`、`nvs*`、`esp_wifi*`、`esp_http*`、`esp_bt*` 及产品宏（0 例外）；`main/` 中板型/屏控宏已归零（0/0 across 0 files）；Host 纯 C11/C++20 头文件语法门禁通过；
   - 落地首块非 Metalio ESP32-S3 3.97" SPI 验证板 `components/eink_bsp/boards/generic_s3_spi_epd/`（零 I2C/IO 扩展器/充电/电量计/RTC/IMU/触控/前光/EPDiy），完成 6 目标洁净构建与静态符号验收（实机点亮与硬件回归：**`待实机验证`**）。
 
-### 第二步：何时抽为独立 `eink-bsp` 仓库（按需触发）
-满足以下任一条件时，通过 `git subtree split -P components/eink_bsp` 独立建仓，主仓通过 `idf_component.yml` 或 submodule 接入（业务代码零改动）：
+### 第二步：何时抽为独立 `eink-bsp` 仓库（按需触发；拆仓包与脚本已就绪）
+- [x] **独立仓库元数据、宿主契约测试与一键拆仓脚本已就绪（Wave 7.2）**：
+  - `components/eink_bsp/` 已补齐独立消费所需的 [`idf_component.yml`](components/eink_bsp/idf_component.yml)（`1.0.0`，`idf >=6.1.0,<6.2.0`，支持 `esp32s3`/`esp32s31`，已验证离线 ESP-IDF v6.1 重配与构建零网络告警）、[`README.md`](components/eink_bsp/README.md)、[`LICENSE`](components/eink_bsp/LICENSE)（MIT + `drivers/display/epdiy/` 可选 LGPL-3.0 Scheme B 与 `my_gray8_*` Apache-2.0 声明）以及纯 C11+C++20 宿主契约测试套件 [`components/eink_bsp/test_host/run_host_tests.sh`](components/eink_bsp/test_host/run_host_tests.sh)（4 块内置板卡 + ASan/UBSan + `<512 B` 栈帧门禁全部通过）；
+  - 已提供一键拆仓验证脚本 [`tools/firmware/split_eink_bsp.sh`](tools/firmware/split_eink_bsp.sh)（支持 `--verify-worktree` 预提交校验、`--dry-run` 无分支子树归档校验与 `--branch <name>` 本地拆仓分支生成）。
+
+满足以下任一条件时，直接执行 `tools/firmware/split_eink_bsp.sh --branch eink-bsp-split` 独立建仓，主仓通过 `idf_component.yml` 或 submodule 接入（业务代码零改动）：
 - 已稳定适配 ≥3 块不同厂商板卡，`eink_bsp` 四大契约基本收敛；
 - 需要按不同权限/开源协议维护（如 `eink-bsp` 开源供社区贡献新板卡，上层整机固件闭源或商业发布）；
 - 需要用同一套硬件 BSP 支撑第二个不同形态的产品固件。
 
 ---
 
-## 4. 全新系统 UI 设计与实现（待专项讨论后动工）
+## 4. 全新系统 UI 设计与实现（Wave 7.1 零 LVGL 实现已收口；实机点亮与视觉打磨待实机验证）
 
-在剥离原厂包袱后，放弃原厂厚重的 LVGL 多主题桌面卡片与深层设置页，围绕墨水屏物理特性重新设计一套**与 `ibreader` / `weread-app` 视觉和架构高度统一的全新极简系统 UI**：
+在剥离原厂包袱后，放弃原厂厚重的 LVGL 多主题桌面卡片与深层设置页，围绕墨水屏物理特性重新设计并落地了一套**与 `ibreader` / `weread-app` 视觉和架构高度统一的全新零 LVGL 极简系统 UI**（完整设计规范与实测数据见 [docs/minimal-ui-design.md](docs/minimal-ui-design.md)）：
 
-- [ ] **交互与视觉设计讨论**（待与架构对齐后细化）：
-  - 统一的纯墨水屏排版语言（高对比线框、零多余灰底残影、按物理屏幕宽高与 `1bpp / 4bpp` 自适应栅格、无滚动条离散翻页）；
-  - 极简主入口 / 启动器（如：最近阅读直达 +「本地书库 `ibreader`」+「微信读书 `weread-app`」+「传书」+「系统设置」）；
-  - 评估系统级页面（桌面、设置、虚拟键盘）是否完全脱离 LVGL，直接基于 `ibreader` 的墨水屏微 UI 画布构建，实现整机 **零 LVGL 依赖**。
-- [ ] **核心系统功能页重做**：
-  - [ ] Wi-Fi 扫描与轻量墨水屏密码输入键盘；
-  - [ ] 传书中心（USB 虚拟 U 盘开关 + 局域网 Wi-Fi 网页/直连传书 `.ikb`）；
-  - [ ] 显示与前光设置（冷暖前光、刷新档位、VCOM 校准入口、待机/关机锁屏壁纸）；
-  - [ ] 字库管理（SD 卡 `.ttf / .ef` 预览 + 单槽 `10 MiB` `user_font` ROM 分区一键烧录）；
-  - [ ] 电源、按键映射（含九宫格触控）、时间同步与本地 SD 卡固件升级。
+- [x] **零 LVGL 极简交互语言与多 Provider 架构定稿并落地（Wave 7.1）**：
+  - 统一纯墨水屏排版语言（纯黑白高对比线框、零多余灰底残影、按 `bsp_panel_geometry_t` / `bsp_has_cap()` / `bsp_display_caps_t` 运行时自适应裁剪、零滚动条离散翻页、触控与纯物理按键一等公民对等操作）；
+  - 极简主入口 / 书源切换器直接基于 `ibreader` `ibr_shell`（ABI V2）挂载 3 个 Provider：`本地书库`（`ibr_local_provider_get`）+ `微信读书`（`weread_provider_get`）+ `系统中心`（纯 C11 `<512 B/fn` 栈帧的 `minimal_system_provider_get`，含「继续阅读」直达入口）；
+  - 落地 `main/ui/minimal/minimal_font_pal.{h,cc}` 与 `minimal_shell_app.{h,cc}`，新增 `470-minimal` / `397-minimal` / `generic_s3_spi_epd-minimal` 构建配置：App Flash 实测缩减 **43.5%–44.8%**（`470-minimal` `2,062,464 B` `-44.6%`，`397-minimal` `1,849,456 B` `-44.8%`，`generic_s3_spi_epd-minimal` `1,826,464 B` `-43.5%`），`lv_*` / `esp_lv_*` 符号全部归零（**`0` 个**），主机 `test_minimal_ui.py`（ASan+UBSan，3 真实 BSP 档案）全过且 0 泄漏。
+- [x] **六大核心系统功能页零 LVGL 实现（Wave 7.1）**：
+  - [x] Wi-Fi 扫描与离散分页 ASCII 密码键盘（95 个可打印 ASCII 字符全覆盖、4 键纯物理按键设备可用）；
+  - [x] 传书中心（按 `BSP_CAP_USB_MSC` 条件显示 USB 虚拟 U 盘安全切换 + 局域网 Wi-Fi HTTP 网页传书 `.ikb` / 字体）；
+  - [x] 显示与前光设置（按 `BSP_CAP_FRONTLIGHT*` / `BSP_CAP_VCOM_CALIB` 条件裁剪冷暖前光、刷新档位、VCOM 校准与待机/关机锁屏壁纸）；
+  - [x] 字库管理（SD 卡 `.ttf/.otf/.ef` 扫描切换 + 单槽 `10 MiB` `user_font` ROM 分区一键 CRC32 烧录与清除）；
+  - [x] 电源、按键映射（含阅读页九宫格触控）、SNTP 时间同步、本地 SD 卡固件升级（`0xE9` 镜像校验 + 二次确认）与关于/开源许可声明页。
+- [ ] **真机硬件验收与视觉/交互细化打磨（`待实机验证`）**：
+  - 在 470（S31 `684×1216` 4bpp）、397（S3 `480×800` 1bpp）与 `generic_s3_spi_epd`（S3 纯按键）实机烧录验证点亮效果、刷新残影与排版留白、Wi-Fi 键盘输密、USB/Wi-Fi 传书、前光/VCOM 调节、待机唤醒与本地 SD OTA，并据此迭代视觉细节。

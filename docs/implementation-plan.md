@@ -206,3 +206,50 @@ flowchart LR
 | **Wave 3–4** | `check_dependencies.py`、`test_eink_pal_integration.py`（Test 1–5F）、`test_weread.py`、`test_lifecycle_fixes.py`；`build_board.py` 重编 `470`、`470-reader`、`470-reader-single`、`397-reader` | 全部主机注入与静态构建 PASS；三套阅读器启用 `CONFIG_WR_WITH_IKB=y`；实机表未跑项保持 `待实机验证` |
 | **Wave 5** | 扩展版 `check_dependencies.py` + Host C11/C++20 头文件门禁 + 既有 4 目标 + 1 块非 Metalio 验证板构建 | `components/eink_bsp/` 0 违规；`main/` 板型/屏控宏清零；验证板零改 `main/` 编译通过 |
 | **Wave 6–7** | 全仓关键字/许可/二进制扫描 + 纯净阅读器镜像体积与内存水位复核 + 实机测试矩阵 | 零残留原厂商标与未授权专有资产；`THIRD_PARTY_LICENSES` 完整；实机压测与 UI 走查通过 |
+
+---
+
+## 8. 执行收口总表（2026-12-31）
+
+> **口径说明**：本表严格区分 **已完成的主机测试 / 静态集成 / ESP-IDF v6.1 洁净构建 / CI 门禁证据** 与 **未连接物理硬件的 `待实机验证` 项**。所有四条主线（Track A–D）的软件架构重构、合规清理、零 LVGL 极简 UI、独立 `eink-bsp` 拆仓就绪与自动化门禁均已收口通过；物理板卡实机回归统一保持 **`待实机验证`**。
+
+### 8.1 全轨波次交付总览
+
+| 轨道 / 波次 | 涉及仓库与提交 | 核心交付内容 | 主机 / 构建 / 门禁验收结果 | 实机状态 |
+|---|---|---|---|---|
+| **Track A · Wave 1A** | `inkbook@f7d9246` | P2-1 格式隔离用例（独立 `.ikc` 不受损坏 `book.ikb` 头/CRC/读错影响） | **PASS**（空目录 CMake + `ctest`） | 无硬件依赖 |
+| **Track A · Wave 1B** | `libweread@e5a36f6` | P1-2 `WRQ2` 未换算云端目标持久化、P2-1 `wr_ikb_resolve_chapters_batch_ex`、P0-2 书架完整性校验 | **PASS**（`WR_WITH_IKB=OFF` 零依赖独立构建与 `ON` 构建全绿） | 无硬件依赖 |
+| **Track A · Wave 1C** | `ibreader@30f5b51` | Provider **ABI V2**（`api_version=2`, `struct_size`, `prepare_shutdown`）、P0-1 宿主取消顺序、P1-3 重载结果回报 | **PASS**（含 `5b51227`/`f6c91c5`/V2 四组合真实产物 ABI 矩阵 ASan+UBSan 全过） | 无硬件依赖 |
+| **Track A · Wave 2** | `weread-app@9640299` | 升级子模块 + 6 项第二轮回归（P0-1/P0-2/P1-1/P1-2/P1-3/P2-1）+ ABI V2 | **PASS**（静态 + `dlopen` 双入口连跑 3 轮 ASan+UBSan，`<512 B` 栈帧 0 告警） | 无硬件依赖 |
+| **Track A · Wave 3–4** | `eink-firmware@891ca7c`、`4078ba5` | 升级 4 子模块 + `test_eink_pal_integration.cc` Static ABI V2 & Test 5A–5F 故障注入 + 4 目标重编 + 五仓验收回填 | **PASS**（主机 Test 1–5F + 4 目标洁净构建全绿） | **`待实机验证`**（470 / 397） |
+| **Track B · Wave 5.1** | `eink-firmware@97b9d75` | `components/eink_bsp/` 骨架、7 个纯 C11 契约头、产品默认值剥离、`check_dependencies.py` 隔离与 Host 头门禁 | **PASS**（`eink_bsp` 0 违规、7/7 Host C11+C++20 头通过） | **`待实机验证`** |
+| **Track B · Wave 5.2** | `eink-firmware@0aee102` | 两阶段 `board.cmake` 自动发现、`bsp_bus_quiesce_for_flash`、`soc/esp32s31` 与电源驱动下沉 | **PASS**（全目标洁净构建 + 边界门禁全绿） | **`待实机验证`** |
+| **Track B · Wave 5.3** | `eink-firmware@6a3b1c6` | Display（`ssd1677`/`epdiy`）、Input/Touch、Frontlight、Storage 四大子系统下沉 | **PASS**（全目标洁净构建 + 边界门禁全绿） | **`待实机验证`** |
+| **Track B · Wave 5.4** | `eink-firmware@57a71f7` | `main/` 板型/屏控宏清零（`board_macro_ratchet: 0/0`）+ 首块非 Metalio 验证板 `generic_s3_spi_epd` | **PASS**（6 目标洁净构建、零改 `main/` 验证通过） | **`待实机验证`**（470 / 397 / `generic_s3_spi_epd`） |
+| **Track C · Wave 6.1** | `eink-firmware@59f48c2` | 裁撤原厂蜂窝/音频/蓝牙/助手/WorkBuddy/MCP/小游戏/冗余应用与组件，统一纯净 Wi-Fi 墨水屏阅读器 | **PASS**（`verify_470.py` 0 原厂膨胀符号残留） | **`待实机验证`** |
+| **Track C · Wave 6.2** | `eink-firmware@a1f0f8a` | 2026-12-30 许可合规收口：`EPDiy` LGPL-3.0 方案 B 非 LTO 隔离、删除 `ft6336u_v04_app.bin`、OFL-1.1 替换 `MiSans`、清理 `CC BY-SA` 词库与品牌标识、落地 `THIRD_PARTY_LICENSES.md` / `LICENSES/` 与 CI 门禁 | **PASS**（0 专有二进制、0 MiSans、4 份许可文档与 `LV_USE_FS_FROGFS/VG_LITE=n` 均过门禁） | **`待实机验证`** |
+| **Track D · Wave 7.1** | `eink-firmware@2c30735` | 零 LVGL 极简墨水屏系统 UI（[minimal-ui-design.md](minimal-ui-design.md)）：纯 C11 `<512 B` `minimal_system_provider`（ABI V2）、`minimal_font_pal`、`minimal_shell_app` 与 `*-minimal` 构建配置 | **PASS**（App Flash 缩减 **43.5%–44.8%**，**0 个 `lv_*`/`esp_lv_*` 符号**，`test_minimal_ui.py` 3 档案 0 泄漏） | **`待实机验证`**（470 / 397 / `generic_s3_spi_epd`） |
+| **Track D · Wave 7.2** | `eink-firmware`（Wave 7.2 收口批） | `components/eink_bsp/` 独立建仓包（`idf_component.yml` v1.0.0、`README.md`、`LICENSE`、`test_host/run_host_tests.sh`）+ 一键拆仓验证脚本 [`split_eink_bsp.sh`](../tools/firmware/split_eink_bsp.sh) + 全量离线构建与文档收口 | **PASS**（4 板 Host 契约测试、worktree & subtree split dry-run、离线 IDF v6.1 四目标构建、5 项 `check_dependencies.py` 门禁与 4 套主机回归全绿） | 无新增硬件依赖（物理板卡项保持 **`待实机验证`**） |
+
+### 8.2 Wave 7.2 最终自动化验收基线
+
+| 门禁 / 验证命令 | 结果 | 关键实测指标 |
+|---|---|---|
+| `bash components/eink_bsp/test_host/run_host_tests.sh` | **PASS** | `7/7` 公开头纯 Host C11 + C++20（`-U ESP_PLATFORM`）通过；`-O2 -Wframe-larger-than=512` 与 ASan+UBSan 全 4 板卡档案（`metalio-eink4-plus` / `metalio-eink4` / `metalio-eink4-lite` / `generic-s3-spi-epd`）通过 |
+| `bash tools/firmware/split_eink_bsp.sh --verify-worktree` & `--dry-run` | **PASS** | 独立目录完整性（7 公开头、4 `board.cmake`、打包文件）、0 禁用引用扫描（148 源码/头 + 13 构建/清单）、独立树内 Host 测试全部通过；0 临时分支残留 |
+| `470-reader` + `verify_470.py`（ESP-IDF v6.1 空目录） | **PASS** | `3,720,976 B` App（5 MiB 槽余 `1,521,904 B`），6 分区镜像、SHA256、符号表与 `verify_470.py` 全过 |
+| `470-minimal` + `esptool --chip esp32s31 image-info` | **PASS** | **`2,062,464 B`** App（5 MiB 槽余 `61%`，较 `470-reader` 省 **44.6%**），Checksum & Validation hash valid，**`0` 个 LVGL 符号** |
+| `397-reader` + `esptool --chip esp32s3 image-info` | **PASS** | `3,433,301 B` OTA（App `0x332230`，5 MiB 槽余 `36%`），Checksum & Validation hash valid |
+| `generic_s3_spi_epd-minimal` + `esptool --chip esp32s3 image-info` | **PASS** | **`1,826,464 B`** App（5 MiB 槽余 `65%`，较同板 LVGL 省 **43.5%**），Checksum & Validation hash valid，**`0` 个 LVGL 符号** |
+| `check_dependencies.py`（跨 `470-reader` / `397-reader` / `470-minimal` 3 编译库） | **PASS** | 5 项全过：依赖边界（607 文件、34 既有装配例外）、`eink_bsp` 隔离（148 源码/头 + 7 CMake/Kconfig，**0 例外**）、宏棘轮（**`0/0`**）、Host 头（**`7/7`**）、许可/资产合规（0 专有二进制、0 MiSans、4 文档） |
+| 全部 4 套主机回归（`test_minimal_ui.py` / `test_eink_pal_integration.py` / `test_weread.py` / `test_lifecycle_fixes.py`） | **PASS** | 3 档案零 LVGL 回归、Test 1–5F PAL 故障注入、13 项 `libweread` 回归、`render_lcd` 生命周期注入全部通过 |
+
+### 8.3 待执行物理硬件项清单（全部标记 `待实机验证`）
+
+1. **470（ESP32-S31）与 397（ESP32-S3）`*-reader` 实机回归（`待实机验证`）**：真机验证微信读书扫码/取消/重登、两批书架同步、慢网翻页与同书跨章晚到通知、落盘未消费即休眠/卸载/失败挂载/重挂唤醒，以及方案 B 第二轮 P0-1/P0-2/P1-1/P1-2/P1-3/P2-1 实机验收（详见 [weread-provider.md](weread-provider.md)）。
+2. **470 / 397 / `generic_s3_spi_epd` 零 LVGL `*-minimal` 实机点亮与交互打磨（`待实机验证`）**：真机验证黑白线框观感、刷新残影与留白、离散分页 ASCII 键盘 Wi-Fi 配网、USB MSC / 局域网 Wi-Fi 传书、前光/VCOM 调节、10 MiB `user_font` ROM 烧录、待机唤醒与本地 SD OTA。
+3. **`generic_s3_spi_epd` 非 Metalio 验证板实机点亮（`待实机验证`）**：在物理 ESP32-S3 + 3.97" SSD1677 + 1-bit SDMMC + 5 按键开发板上确认纯硬件 `eink_bsp` 驱动点亮与交互无误。
+4. **后续按需项（依赖上述实机验收或业务触发）**：
+   - 470/397 实机通过 `ibreader` + `weread-app` 验收后，删除旧 `main/business/{weread,reader}/` 与 `main/ui/apps/{weread,book}/` 重复管线；
+   - 按 [TODO.md](../TODO.md) §3 第二步触发条件，执行 `tools/firmware/split_eink_bsp.sh --branch eink-bsp-split` 推向独立 `eink-bsp` 仓库；
+   - *（可选未来硬件工作，`待实机验证`）* 若需脱离 `EPDiy` LGPL-3.0 方案 B，可基于 ESP-IDF `esp_lcd`（Apache-2.0）重写 470 并行屏驱动。

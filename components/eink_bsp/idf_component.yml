@@ -1,0 +1,8 @@
+version: "1.0.0"
+description: "Pure-hardware E-Ink Board Support Package (eink_bsp) providing C11 board profile, display, input, power, frontlight, and storage contracts"
+license: "MIT"
+targets:
+  - esp32s3
+  - esp32s31
+dependencies:
+  idf: ">=6.1.0,<6.2.0"

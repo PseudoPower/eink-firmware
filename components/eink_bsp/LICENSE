@@ -1,0 +1,51 @@
+MIT License
+
+Copyright (c) 2025 Shenzhen Xinzhi Future Technology Co., Ltd.
+Copyright (c) 2025-2026 eink-bsp / eink-firmware Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Third-Party & Optional Driver License Notices
+
+The MIT License above covers first-party eink_bsp contract headers, board
+profiles, build manifests, host tests, and glue code. It does not supersede
+the individual licenses of the optional or third-party hardware drivers below:
+
+1. Optional EPDiy Parallel E-Paper Driver (`drivers/display/epdiy/`):
+   - Derived from vroland/epdiy and licensed under the GNU Lesser General
+     Public License v3.0 (LGPL-3.0).
+   - Opt-in per board: compiled ONLY when explicitly listed in an active
+     parallel-panel board's `board.cmake` (such as `boards/metalio_eink4_plus/`).
+     SPI e-paper boards (`metalio_eink4`, `metalio_eink4_lite`,
+     `generic_s3_spi_epd`) compile zero objects from `drivers/display/epdiy/`.
+   - Scheme B compliance: `CMakeLists.txt` disables LTO on the `eink_bsp`
+     component (`INTERPROCEDURAL_OPTIMIZATION FALSE`) and passes `-fno-lto` on
+     every `drivers/display/epdiy/*.c` source file so `libeink_bsp.a` remains a
+     relinkable non-LTO archive boundary even when application LTO is enabled.
+   - See `drivers/display/epdiy/README.md` for modification notices and
+     relinking instructions.
+
+2. Custom Gray8 Waveforms (`drivers/display/epdiy/waveforms/my_gray8_*.h`):
+   - Licensed under the Apache License, Version 2.0 (Copyright 2026 mindreset).
+   - See `drivers/display/epdiy/waveforms/LICENSE.gray8`.
+
+3. SSD1677 SPI E-Paper Driver (`drivers/display/ssd1677/`):
+   - Licensed under Apache-2.0 / MIT.
