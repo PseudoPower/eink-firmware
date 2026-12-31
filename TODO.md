@@ -107,19 +107,12 @@
 
 ---
 
-## 4. 全新系统 UI 设计与实现（Wave 7.1 零 LVGL 实现已收口；实机点亮与视觉打磨待实机验证）
+## 4. 系统 UI 演进与精简（保留既有 LVGL 系统 UI，待专项设计后再动工）
 
-在剥离原厂包袱后，放弃原厂厚重的 LVGL 多主题桌面卡片与深层设置页，围绕墨水屏物理特性重新设计并落地了一套**与 `ibreader` / `weread-app` 视觉和架构高度统一的全新零 LVGL 极简系统 UI**（完整设计规范与实测数据见 [docs/minimal-ui-design.md](docs/minimal-ui-design.md)）：
+已回退 Wave 7.1 纯文字列表式极简 UI 实验（`main/ui/minimal/`、`CONFIG_EINK_MINIMAL_UI`），当前固件统一使用**已完成 Wave 6 业务裁撤的既有 LVGL 系统 UI**（保留桌面、本地阅读、微信读书、壁纸、传书、文件、待机、升级与系统设置，移除了助手/蜂窝/音频/蓝牙/摄像头/小游戏/天气/待办等冗余模块）。后续如需重构系统 UI，须先围绕成熟视觉方案专项讨论，目标是**简化系统结构**而非退化为简陋的纯文字列表：
 
-- [x] **零 LVGL 极简交互语言与多 Provider 架构定稿并落地（Wave 7.1）**：
-  - 统一纯墨水屏排版语言（纯黑白高对比线框、零多余灰底残影、按 `bsp_panel_geometry_t` / `bsp_has_cap()` / `bsp_display_caps_t` 运行时自适应裁剪、零滚动条离散翻页、触控与纯物理按键一等公民对等操作）；
-  - 极简主入口 / 书源切换器直接基于 `ibreader` `ibr_shell`（ABI V2）挂载 3 个 Provider：`本地书库`（`ibr_local_provider_get`）+ `微信读书`（`weread_provider_get`）+ `系统中心`（纯 C11 `<512 B/fn` 栈帧的 `minimal_system_provider_get`，含「继续阅读」直达入口）；
-  - 落地 `main/ui/minimal/minimal_font_pal.{h,cc}` 与 `minimal_shell_app.{h,cc}`，新增 `470-minimal` / `397-minimal` / `generic_s3_spi_epd-minimal` 构建配置：App Flash 实测缩减 **43.5%–44.8%**（`470-minimal` `2,062,464 B` `-44.6%`，`397-minimal` `1,849,456 B` `-44.8%`，`generic_s3_spi_epd-minimal` `1,826,464 B` `-43.5%`），`lv_*` / `esp_lv_*` 符号全部归零（**`0` 个**），主机 `test_minimal_ui.py`（ASan+UBSan，3 真实 BSP 档案）全过且 0 泄漏。
-- [x] **六大核心系统功能页零 LVGL 实现（Wave 7.1）**：
-  - [x] Wi-Fi 扫描与离散分页 ASCII 密码键盘（95 个可打印 ASCII 字符全覆盖、4 键纯物理按键设备可用）；
-  - [x] 传书中心（按 `BSP_CAP_USB_MSC` 条件显示 USB 虚拟 U 盘安全切换 + 局域网 Wi-Fi HTTP 网页传书 `.ikb` / 字体）；
-  - [x] 显示与前光设置（按 `BSP_CAP_FRONTLIGHT*` / `BSP_CAP_VCOM_CALIB` 条件裁剪冷暖前光、刷新档位、VCOM 校准与待机/关机锁屏壁纸）；
-  - [x] 字库管理（SD 卡 `.ttf/.otf/.ef` 扫描切换 + 单槽 `10 MiB` `user_font` ROM 分区一键 CRC32 烧录与清除）；
-  - [x] 电源、按键映射（含阅读页九宫格触控）、SNTP 时间同步、本地 SD 卡固件升级（`0xE9` 镜像校验 + 二次确认）与关于/开源许可声明页。
-- [ ] **真机硬件验收与视觉/交互细化打磨（`待实机验证`）**：
-  - 在 470（S31 `684×1216` 4bpp）、397（S3 `480×800` 1bpp）与 `generic_s3_spi_epd`（S3 纯按键）实机烧录验证点亮效果、刷新残影与排版留白、Wi-Fi 键盘输密、USB/Wi-Fi 传书、前光/VCOM 调节、待机唤醒与本地 SD OTA，并据此迭代视觉细节。
+- [ ] **交互与视觉设计专项讨论**（待确定设计方向后再动工）：
+  - 在保持良好视觉观感与完整墨水屏交互的前提下，逐步精简既有 LVGL 页面层级与冗余设置项；
+  - 梳理桌面入口（最近阅读 +「本地书库 `ibreader`」+「微信读书 `weread-app`」+「传书」+「系统设置」）、Wi-Fi 配网、前光/刷新/VCOM、单槽 `10 MiB` `user_font` 字库管理与本地 SD 升级的视觉与交互优化。
+- [ ] **真机硬件验收与视觉/交互打磨（`待实机验证`）**：
+  - 在 470（S31 `684×1216` 4bpp）、397（S3 `480×800` 1bpp）与 `generic_s3_spi_epd`（S3）实机烧录验证点亮效果、刷新观感、Wi-Fi 配网、USB/Wi-Fi 传书、前光/VCOM 调节、待机唤醒与本地 SD OTA。

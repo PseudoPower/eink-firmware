@@ -31,18 +31,6 @@ foreach(_ext_comp IN ITEMS
     endif()
     list(APPEND EXTRA_COMPONENT_DIRS "${_ext_comp}")
 endforeach()
-if(NOT DEFINED EINK_MINIMAL_UI AND EXISTS "${_board_sdkconfig}")
-    file(STRINGS "${_board_sdkconfig}" _sdk_minimal REGEX "^CONFIG_EINK_MINIMAL_UI=y$")
-    if(_sdk_minimal)
-        set(EINK_MINIMAL_UI ON)
-    endif()
-endif()
-if(EINK_MINIMAL_UI)
-    set(ENV{EINK_MINIMAL_UI} "1")
-    list(APPEND EXCLUDE_COMPONENTS esp_lvgl_port esp-wifi-connect)
-else()
-    set(ENV{EINK_MINIMAL_UI} "0")
-endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
 set(_profile_defaults)
@@ -120,22 +108,18 @@ endforeach()
 target_link_libraries(${_main_lib} PRIVATE idf::inkbook idf::ibreader idf::libweread idf::weread-app)
 set_property(TARGET ${_main_lib} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 set_property(TARGET freetype PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-if(NOT CONFIG_EINK_MINIMAL_UI)
-    idf_component_get_property(_lvgl_lto_lib lvgl__lvgl COMPONENT_LIB)
-    idf_component_get_property(_lvgl_lto_dir lvgl__lvgl COMPONENT_DIR)
-    set_property(TARGET ${_lvgl_lto_lib} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    # 保留链接器包装边界，避免库内调用被 LTO 直接绑定到原实现。
-    set_property(SOURCE
-        "${_lvgl_lto_dir}/src/stdlib/clib/lv_mem_core_clib.c"
-        "${_lvgl_lto_dir}/src/misc/lv_async.c"
-        TARGET_DIRECTORY ${_lvgl_lto_lib} APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
-endif()
-if(TARGET png_static)
-    set_property(TARGET png_static PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    idf_component_get_property(_png_lto_dir espressif__libpng COMPONENT_DIR)
-    set_property(SOURCE "${_png_lto_dir}/libpng/png.c"
-        TARGET_DIRECTORY png_static APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
-endif()
+idf_component_get_property(_lvgl_lto_lib lvgl__lvgl COMPONENT_LIB)
+idf_component_get_property(_lvgl_lto_dir lvgl__lvgl COMPONENT_DIR)
+set_property(TARGET ${_lvgl_lto_lib} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+# 保留链接器包装边界，避免库内调用被 LTO 直接绑定到原实现。
+set_property(SOURCE
+    "${_lvgl_lto_dir}/src/stdlib/clib/lv_mem_core_clib.c"
+    "${_lvgl_lto_dir}/src/misc/lv_async.c"
+    TARGET_DIRECTORY ${_lvgl_lto_lib} APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+set_property(TARGET png_static PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+idf_component_get_property(_png_lto_dir espressif__libpng COMPONENT_DIR)
+set_property(SOURCE "${_png_lto_dir}/libpng/png.c"
+    TARGET_DIRECTORY png_static APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
 idf_build_get_property(_app_elf EXECUTABLE)
 get_target_property(_app_link_options ${_app_elf} LINK_OPTIONS)
 list(REMOVE_ITEM _app_link_options "-fno-lto")
@@ -196,7 +180,7 @@ else()
     message(WARNING "main/assets/fonts/font.fontpack missing — font_data will not be flashed")
 endif()
 
-if(CONFIG_DISPLAY_BACKEND_SSD1677 AND NOT CONFIG_EINK_MINIMAL_UI)
+if(CONFIG_DISPLAY_BACKEND_SSD1677)
     get_filename_component(_asset_name "${XINGZHI_BOARD_ASSET_DIR}" NAME)
     add_custom_target(attach_ota_resources ALL
         COMMAND ${PYTHON} "${PROJECT_SOURCE_DIR}/tools/assets/attach_upgrade_resources.py"

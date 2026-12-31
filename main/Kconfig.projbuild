@@ -42,14 +42,6 @@ config METALIO_READER
     help
         Pure Wi-Fi E-Ink reader firmware without cellular, audio, camera or Bluetooth.
 
-config EINK_MINIMAL_UI
-    bool "Zero-LVGL minimalist E-Ink system UI / 零 LVGL 极简墨水屏系统界面"
-    default n
-    help
-        Build the zero-LVGL minimalist E-Ink system UI directly on eink_bsp
-        and ibreader (ABI V2), omitting LVGL, esp_lvgl_adapter, esp_lvgl_port,
-        and legacy multi-screen LVGL apps.
-
 config METALIO_LINKUI
     bool "Experimental 470 reader for LinkUI single-slot devices"
     depends on METALIO_READER && BOARD_TYPE_METALIO_E_INK4_PLUS

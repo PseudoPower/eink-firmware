@@ -4,10 +4,6 @@ set(_legacy_bsp_boards "metalio_eink4_plus" "metalio_eink4" "metalio_eink4_lite"
 set(_bsp_active_board "")
 set(_bsp_display_driver "")
 set(_is_generic_bsp FALSE)
-set(_minimal_ui FALSE)
-if(EINK_MINIMAL_UI OR CONFIG_EINK_MINIMAL_UI OR "$ENV{EINK_MINIMAL_UI}" STREQUAL "1")
-    set(_minimal_ui TRUE)
-endif()
 
 if(CMAKE_BUILD_EARLY_EXPANSION)
     if(DEFINED BSP_BOARD AND NOT "${BSP_BOARD}" STREQUAL ""
@@ -438,119 +434,56 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION AND CONFIG_BT_ENABLED)
     message(FATAL_ERROR "Pure Wi-Fi E-Ink reader firmware requires CONFIG_BT_ENABLED=n")
 endif()
 
-if(_minimal_ui)
-    set(MINIMAL_FIRMWARE_SRCS
-        "app_main.cc"
-        "infra/diagnostics/firmware_memory.cc"
-        "infra/platform/picolibc_bufio_fix.c"
-        "infra/tasks/task_create.cc"
-        "infra/storage/storage_error.cc"
-        "infra/storage/sd_layout.cc"
-        "infra/storage/sd_data_layout.cc"
-        "infra/storage/sd_file_commit.cc"
-        "infra/storage/file_write.cc"
-        "boards/common/bus/flash_access.cc"
-        "boards/common/storage/sd_access.cc"
-        "boards/common/storage/sd_directory_page.cc"
-        "boards/common/storage/nvs_access.cc"
-        "infra/image/image_decode.cc"
-        "infra/image/image_process.cc"
-        "infra/image/image_stream.cc"
-        "infra/image/image_overlay.cc"
-        "infra/image/image_geometry.cc"
-        "infra/image/jpeg/progressive_jpeg.cc"
-        "infra/image/jpeg/progressive_jpeg_paged.cc"
-        "infra/image/jpeg/progressive_jpeg_storage.cc"
-        "infra/image/jpeg/jpeg_to_image.c"
-        "infra/image/jpeg/jpeg_memory.cc"
-        "infra/inkbook/ibr_pal_mem_esp32.cc"
-        "infra/inkbook/ibr_pal_fs_esp32.cc"
-        "infra/inkbook/ibr_pal_task_esp32.cc"
-        "infra/inkbook/ibr_pal_image_esp32.cc"
-        "ui/common/drawing/font/font_loader.c"
-        "ui/common/drawing/font/rom_font.cc"
-        "ui/common/drawing/font/ttf_face.cc"
-        "ui/minimal/minimal_system_provider.c"
-        "ui/minimal/minimal_font_pal.cc"
-        "ui/minimal/minimal_shell_app.cc"
-    )
-    idf_component_register(
-        SRCS ${MINIMAL_FIRMWARE_SRCS}
-        INCLUDE_DIRS
-            "."
-            "infra/storage"
-            "infra/image/jpeg"
-            "ui/common/drawing/font"
-            "boards/common/bus"
-            "boards/common/storage"
-            "${BOARD_CONFIG_DIR}"
-        REQUIRES
-            eink_bsp
-            esp_partition fatfs nvs_flash
-            app_update spi_flash esp_psram esp_wifi esp_netif esp_http_client esp_http_server
-            esp-tls mbedtls esp_timer efuse espcoredump esp_driver_i2c
-            driver esp_driver_gpio esp_driver_uart esp_driver_rmt esp_driver_ledc esp_driver_sdmmc esp_adc esp_lcd esp_hw_support esp_mm esp_event freertos log sdmmc
-        PRIV_REQUIRES
-            esp_driver_usb_serial_jtag
-            espressif__zlib espressif__freetype espressif__esp_new_jpeg
-            espressif__cjson
-    )
-    set_source_files_properties(
-        "${CMAKE_CURRENT_SOURCE_DIR}/ui/minimal/minimal_system_provider.c"
-        PROPERTIES COMPILE_OPTIONS "-std=c11;-Wall;-Wextra;-Werror;-Wframe-larger-than=512;-fno-lto"
-    )
-else()
-    if(CONFIG_METALIO_LINKUI)
-        list(REMOVE_ITEM FIRMWARE_SRCS sysmgmt/update/firmware_update.cc infra/ota/firmware_image.cc)
-        list(APPEND FIRMWARE_SRCS sysmgmt/update/linkui_update.cc boards/common/storage/linkui_storage.cc)
-    endif()
-
-    idf_component_register(
-        SRCS ${FIRMWARE_SRCS}
-        EMBED_FILES ${BOARD_EMBED_FILES}
-        INCLUDE_DIRS
-            "${CMAKE_CURRENT_BINARY_DIR}/generated"
-            "."
-            "sysmgmt"
-            "infra/network/http"
-            "infra/network/endpoints"
-            "infra/network/time"
-            "infra/storage"
-            "ui/common/drawing/adapter"
-            "ui/common/drawing/rendering"
-            "assets"
-            "business/reader"
-            "ui"
-            "ui/common/drawing/font/epd_font24"
-            "ui/common/drawing/font"
-            "infra/image/jpeg"
-            "ui/common"
-            "ui/home"
-            "ui/apps/settings"
-            "ui/apps/settings/settings_test"
-            "ui/apps/settings/network"
-            "ui/apps/book"
-            "ui/apps/cloud"
-            "ui/apps/wallpaper"
-            "ui/apps/standby"
-            "ui/apps/update"
-            "ui/apps/files"
-            ${BOARD_INCLUDE_DIRS}
-        REQUIRES
-            eink_bsp
-            lvgl esp_partition fatfs nvs_flash esp_mmap_assets esp_lvgl_adapter
-            app_update spi_flash esp_psram esp_wifi esp_netif esp_http_client esp_http_server
-            esp-tls mbedtls esp_timer efuse espcoredump esp_driver_i2c ${BOARD_REQUIRES}
-            driver esp_driver_gpio esp_driver_uart esp_driver_rmt esp_driver_ledc esp_driver_sdmmc esp_adc esp_lcd esp_hw_support esp_mm esp_event freertos log sdmmc
-        PRIV_REQUIRES
-            esp_driver_usb_serial_jtag
-            espressif__zlib espressif__freetype espressif__esp_new_jpeg
-            esp-wifi-connect espressif__cjson
-    )
-
-    idf_component_get_property(_wifi_connect_lib esp-wifi-connect COMPONENT_LIB)
-    target_include_directories(${_wifi_connect_lib} PRIVATE "${BOARD_CONFIG_DIR}")
+if(CONFIG_METALIO_LINKUI)
+    list(REMOVE_ITEM FIRMWARE_SRCS sysmgmt/update/firmware_update.cc infra/ota/firmware_image.cc)
+    list(APPEND FIRMWARE_SRCS sysmgmt/update/linkui_update.cc boards/common/storage/linkui_storage.cc)
 endif()
+
+idf_component_register(
+    SRCS ${FIRMWARE_SRCS}
+    EMBED_FILES ${BOARD_EMBED_FILES}
+    INCLUDE_DIRS
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "."
+        "sysmgmt"
+        "infra/network/http"
+        "infra/network/endpoints"
+        "infra/network/time"
+        "infra/storage"
+        "ui/common/drawing/adapter"
+        "ui/common/drawing/rendering"
+        "assets"
+        "business/reader"
+        "ui"
+        "ui/common/drawing/font/epd_font24"
+        "ui/common/drawing/font"
+        "infra/image/jpeg"
+        "ui/common"
+        "ui/home"
+        "ui/apps/settings"
+        "ui/apps/settings/settings_test"
+        "ui/apps/settings/network"
+        "ui/apps/book"
+        "ui/apps/cloud"
+        "ui/apps/wallpaper"
+        "ui/apps/standby"
+        "ui/apps/update"
+        "ui/apps/files"
+        ${BOARD_INCLUDE_DIRS}
+    REQUIRES
+        eink_bsp
+        lvgl esp_partition fatfs nvs_flash esp_mmap_assets esp_lvgl_adapter
+        app_update spi_flash esp_psram esp_wifi esp_netif esp_http_client esp_http_server
+        esp-tls mbedtls esp_timer efuse espcoredump esp_driver_i2c ${BOARD_REQUIRES}
+        driver esp_driver_gpio esp_driver_uart esp_driver_rmt esp_driver_ledc esp_driver_sdmmc esp_adc esp_lcd esp_hw_support esp_mm esp_event freertos log sdmmc
+    PRIV_REQUIRES
+        esp_driver_usb_serial_jtag
+        espressif__zlib espressif__freetype espressif__esp_new_jpeg
+        esp-wifi-connect espressif__cjson
+)
+
+idf_component_get_property(_wifi_connect_lib esp-wifi-connect COMPONENT_LIB)
+target_include_directories(${_wifi_connect_lib} PRIVATE "${BOARD_CONFIG_DIR}")
 
 if(TARGET freetype)
     target_compile_definitions(freetype PRIVATE
@@ -580,11 +513,11 @@ if(TARGET freetype)
     target_include_directories(freetype PRIVATE "${_psnames_source}")
 endif()
 # 设置页模拟 U 盘（TinyUSB MSC）；IDF 6.1/S31 无独立 idf::usb，依赖由 esp_tinyusb 带入
-if(NOT _minimal_ui AND TARGET idf::espressif__esp_tinyusb)
+if(TARGET idf::espressif__esp_tinyusb)
     target_link_libraries(${COMPONENT_LIB} PRIVATE idf::espressif__esp_tinyusb)
 endif()
 
-if(NOT _minimal_ui AND NOT CONFIG_LV_USE_FONT_COMPRESSED)
+if(NOT CONFIG_LV_USE_FONT_COMPRESSED)
     message(FATAL_ERROR "Enable CONFIG_LV_USE_FONT_COMPRESSED in the selected sdkconfig; the aging counter uses a compressed LVGL font.")
 endif()
 
@@ -602,12 +535,10 @@ foreach(_sd_fn f_open f_close f_opendir f_closedir f_stat f_mkdir f_unlink f_ren
 endforeach()
 
 if(CONFIG_DISPLAY_BACKEND_EPDIY OR CONFIG_DISPLAY_BACKEND_SSD1677)
-    if(NOT _minimal_ui)
-        target_sources(${COMPONENT_LIB} PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/storage/nvs_access.cc")
-        target_link_options(${COMPONENT_LIB} INTERFACE
-            "-Wl,--wrap=lv_async_call" "-Wl,--wrap=lv_async_call_cancel")
-    endif()
+    target_sources(${COMPONENT_LIB} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/storage/nvs_access.cc")
+    target_link_options(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=lv_async_call" "-Wl,--wrap=lv_async_call_cancel")
     if(CONFIG_METALIO_LINKUI)
         foreach(fn esp_flash_write esp_flash_write_encrypted esp_flash_erase_region esp_flash_erase_chip
                    sdmmc_write_sectors sdmmc_erase_sectors)
@@ -635,11 +566,9 @@ if(CONFIG_DISPLAY_BACKEND_EPDIY OR CONFIG_DISPLAY_BACKEND_SSD1677)
 endif()
 
 # UI objects never require DMA; keep even tiny labels/events out of DMA SRAM.
-if(NOT _minimal_ui)
-    target_link_options(${COMPONENT_LIB} INTERFACE
-        "-Wl,--wrap=lv_malloc_core" "-Wl,--wrap=lv_realloc_core"
-        "-Wl,--undefined=__wrap_lv_malloc_core" "-Wl,--undefined=__wrap_lv_realloc_core")
-endif()
+target_link_options(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=lv_malloc_core" "-Wl,--wrap=lv_realloc_core"
+    "-Wl,--undefined=__wrap_lv_malloc_core" "-Wl,--undefined=__wrap_lv_realloc_core")
 
 # 预编译 JPEG 库需要显式保留分配策略包装对象。
 target_link_options(${COMPONENT_LIB} INTERFACE
@@ -656,10 +585,8 @@ endif()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     BOARD_TYPE="${BOARD_TYPE}"
     BOARD_NAME="${CMAKE_PROJECT_NAME}"
+    LV_LVGL_H_INCLUDE_SIMPLE
 )
-if(NOT _minimal_ui)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE LV_LVGL_H_INCLUDE_SIMPLE)
-endif()
 
 if(CONFIG_FATFS_CODEPAGE_936)
     idf_component_get_property(_fatfs_dir fatfs COMPONENT_DIR)
@@ -671,70 +598,66 @@ if(CONFIG_FATFS_CODEPAGE_936)
         DEPENDS "${_cp936_generator}" "${_fatfs_dir}/src/ffunicode.c"
         VERBATIM)
     target_sources(${COMPONENT_LIB} PRIVATE "${_cp936_source}")
-    set_source_files_properties("${_cp936_source}" PROPERTIES COMPILE_OPTIONS -fno-lto)
     target_link_options(${COMPONENT_LIB} INTERFACE
-        "-Wl,--wrap=ff_uni2oem" "-Wl,--wrap=ff_oem2uni"
-        "-Wl,--undefined=__wrap_ff_uni2oem" "-Wl,--undefined=__wrap_ff_oem2uni")
+        "-Wl,--wrap=ff_uni2oem" "-Wl,--wrap=ff_oem2uni")
 endif()
 
 # I1 is the default fast UI path; native L8 is used only for opted-in content.
 # Keep both blend kernels optimized, with the original binary fill/copy helpers.
-if(NOT _minimal_ui)
-    if(CONFIG_DISPLAY_BACKEND_EPDIY)
-        set(BOARD_I1_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/drawing/rendering/epd_i1_solid_fill.h")
-    endif()
-    foreach(_lvgl_comp lvgl__lvgl lvgl)
-        idf_component_get_property(_lvgl_lib ${_lvgl_comp} COMPONENT_LIB)
-        if(_lvgl_lib)
-            idf_component_get_property(_lvgl_dir ${_lvgl_comp} COMPONENT_DIR)
-            if(CONFIG_LV_FONT_MONTSERRAT_14 AND CONFIG_LV_USE_FONT_COMPRESSED)
-                set(_font_original "${_lvgl_dir}/src/font/lv_font_montserrat_14.c")
-                set(_font_generated "${CMAKE_CURRENT_BINARY_DIR}/lv_font_montserrat_14.c")
-                set(_font_encoder "${PROJECT_DIR}/tools/assets/compress_lvgl_font.py")
-                add_custom_command(OUTPUT "${_font_generated}"
-                    COMMAND ${PYTHON} "${_font_encoder}"
-                        --input "${_font_original}" --output "${_font_generated}"
-                    DEPENDS "${_font_original}" "${_font_encoder}"
-                    VERBATIM)
-                add_custom_target(compact_builtin_font DEPENDS "${_font_generated}")
-                add_dependencies(${_lvgl_lib} compact_builtin_font)
-                get_target_property(_font_sources ${_lvgl_lib} SOURCES)
-                list(REMOVE_ITEM _font_sources "${_font_original}")
-                set_property(TARGET ${_lvgl_lib} PROPERTY SOURCES "${_font_sources};${_font_generated}")
-                set_source_files_properties("${_font_generated}" TARGET_DIRECTORY ${_lvgl_lib}
-                    PROPERTIES GENERATED TRUE)
-            endif()
-            set_property(SOURCE "${_lvgl_dir}/src/draw/sw/blend/lv_draw_sw_blend_to_l8.c"
-                TARGET_DIRECTORY ${_lvgl_lib} APPEND PROPERTY COMPILE_OPTIONS -O2)
-            set_property(SOURCE "${_lvgl_dir}/src/draw/sw/blend/lv_draw_sw_blend_to_i1.c"
-                TARGET_DIRECTORY ${_lvgl_lib} APPEND PROPERTY COMPILE_OPTIONS
-                -O2 -include "${BOARD_I1_HEADER}")
-            break()
-        endif()
-    endforeach()
-
-    include("${CMAKE_CURRENT_LIST_DIR}/assets/assets.cmake")
-
-    if(CONFIG_DISPLAY_BACKEND_SSD1677)
-        set(_i1_patch "${PROJECT_DIR}/patches/lvgl_i1/apply_patch.py")
-        if(_lvgl_lib)
-            set(_i1_original "${_lvgl_dir}/src/draw/sw/blend/lv_draw_sw_blend_to_i1.c")
-            set(_i1_generated "${CMAKE_CURRENT_BINARY_DIR}/lv_draw_sw_blend_to_i1_397.c")
-            add_custom_command(OUTPUT "${_i1_generated}"
-                COMMAND ${PYTHON} "${_i1_patch}" --target "${_i1_original}" --output "${_i1_generated}"
-                DEPENDS "${_i1_original}" "${_i1_patch}" "${BOARD_I1_HEADER}"
+if(CONFIG_DISPLAY_BACKEND_EPDIY)
+    set(BOARD_I1_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/drawing/rendering/epd_i1_solid_fill.h")
+endif()
+foreach(_lvgl_comp lvgl__lvgl lvgl)
+    idf_component_get_property(_lvgl_lib ${_lvgl_comp} COMPONENT_LIB)
+    if(_lvgl_lib)
+        idf_component_get_property(_lvgl_dir ${_lvgl_comp} COMPONENT_DIR)
+        if(CONFIG_LV_FONT_MONTSERRAT_14 AND CONFIG_LV_USE_FONT_COMPRESSED)
+            set(_font_original "${_lvgl_dir}/src/font/lv_font_montserrat_14.c")
+            set(_font_generated "${CMAKE_CURRENT_BINARY_DIR}/lv_font_montserrat_14.c")
+            set(_font_encoder "${PROJECT_DIR}/tools/assets/compress_lvgl_font.py")
+            add_custom_command(OUTPUT "${_font_generated}"
+                COMMAND ${PYTHON} "${_font_encoder}"
+                    --input "${_font_original}" --output "${_font_generated}"
+                DEPENDS "${_font_original}" "${_font_encoder}"
                 VERBATIM)
-            add_custom_target(epd_i1_blend_patch DEPENDS "${_i1_generated}")
-            add_dependencies(${_lvgl_lib} epd_i1_blend_patch)
-            get_target_property(_lvgl_sources ${_lvgl_lib} SOURCES)
-            list(REMOVE_ITEM _lvgl_sources "${_i1_original}")
-            set_property(TARGET ${_lvgl_lib} PROPERTY SOURCES "${_lvgl_sources};${_i1_generated}")
-            set_source_files_properties("${_i1_generated}" TARGET_DIRECTORY ${_lvgl_lib}
-                PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-O2")
-            target_include_directories(${_lvgl_lib} PRIVATE
-                "${PROJECT_DIR}/main/ui/common/drawing/rendering"
-                "${PROJECT_DIR}/components/eink_bsp")
+            add_custom_target(compact_builtin_font DEPENDS "${_font_generated}")
+            add_dependencies(${_lvgl_lib} compact_builtin_font)
+            get_target_property(_font_sources ${_lvgl_lib} SOURCES)
+            list(REMOVE_ITEM _font_sources "${_font_original}")
+            set_property(TARGET ${_lvgl_lib} PROPERTY SOURCES "${_font_sources};${_font_generated}")
+            set_source_files_properties("${_font_generated}" TARGET_DIRECTORY ${_lvgl_lib}
+                PROPERTIES GENERATED TRUE)
         endif()
+        set_property(SOURCE "${_lvgl_dir}/src/draw/sw/blend/lv_draw_sw_blend_to_l8.c"
+            TARGET_DIRECTORY ${_lvgl_lib} APPEND PROPERTY COMPILE_OPTIONS -O2)
+        set_property(SOURCE "${_lvgl_dir}/src/draw/sw/blend/lv_draw_sw_blend_to_i1.c"
+            TARGET_DIRECTORY ${_lvgl_lib} APPEND PROPERTY COMPILE_OPTIONS
+            -O2 -include "${BOARD_I1_HEADER}")
+        break()
+    endif()
+endforeach()
+
+include("${CMAKE_CURRENT_LIST_DIR}/assets/assets.cmake")
+
+if(CONFIG_DISPLAY_BACKEND_SSD1677)
+    set(_i1_patch "${PROJECT_DIR}/patches/lvgl_i1/apply_patch.py")
+    if(_lvgl_lib)
+        set(_i1_original "${_lvgl_dir}/src/draw/sw/blend/lv_draw_sw_blend_to_i1.c")
+        set(_i1_generated "${CMAKE_CURRENT_BINARY_DIR}/lv_draw_sw_blend_to_i1_397.c")
+        add_custom_command(OUTPUT "${_i1_generated}"
+            COMMAND ${PYTHON} "${_i1_patch}" --target "${_i1_original}" --output "${_i1_generated}"
+            DEPENDS "${_i1_original}" "${_i1_patch}" "${BOARD_I1_HEADER}"
+            VERBATIM)
+        add_custom_target(epd_i1_blend_patch DEPENDS "${_i1_generated}")
+        add_dependencies(${_lvgl_lib} epd_i1_blend_patch)
+        get_target_property(_lvgl_sources ${_lvgl_lib} SOURCES)
+        list(REMOVE_ITEM _lvgl_sources "${_i1_original}")
+        set_property(TARGET ${_lvgl_lib} PROPERTY SOURCES "${_lvgl_sources};${_i1_generated}")
+        set_source_files_properties("${_i1_generated}" TARGET_DIRECTORY ${_lvgl_lib}
+            PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-O2")
+        target_include_directories(${_lvgl_lib} PRIVATE
+            "${PROJECT_DIR}/main/ui/common/drawing/rendering"
+            "${PROJECT_DIR}/components/eink_bsp")
     endif()
 endif()
 set(XINGZHI_BOARD_FONT_FILE "${BOARD_FONT_FILE}" CACHE INTERNAL "Selected board font pack" FORCE)
