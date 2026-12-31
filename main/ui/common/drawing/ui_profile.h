@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "sysmgmt/product_defaults.h"
 
 struct UiResourceProfile {
     int ui_font_size;              // 界面常规字号

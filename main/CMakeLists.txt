@@ -595,6 +595,7 @@ idf_component_register(
         "ui/apps/files"
         ${BOARD_INCLUDE_DIRS}
     REQUIRES
+        eink_bsp
         lvgl esp_partition fatfs nvs_flash esp_mmap_assets esp_lvgl_adapter
         app_update spi_flash esp_psram esp_wifi esp_netif esp_http_client esp_http_server
         mbedtls esp_timer efuse espcoredump 78__uart-uhci espressif__iot_eth esp_driver_i2c ${BOARD_REQUIRES}

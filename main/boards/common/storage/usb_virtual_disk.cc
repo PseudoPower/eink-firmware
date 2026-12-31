@@ -1,5 +1,6 @@
 #include "esp_log.h"
 #include "usb_virtual_disk.h"
+#include "infra/config/product_defaults.h"
 #include "infra/tasks/task_create.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"

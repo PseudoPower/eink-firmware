@@ -1,0 +1,24 @@
+menu "E-Ink BSP Hardware Configuration"
+
+choice BSP_BOARD
+    prompt "Hardware board profile"
+    default BSP_BOARD_METALIO_EINK4_PLUS if IDF_TARGET_ESP32S31
+    default BSP_BOARD_METALIO_EINK4 if IDF_TARGET_ESP32S3
+    help
+        Select the pure-hardware board profile compiled by eink_bsp.
+        Each board is declared by components/eink_bsp/boards/<board>/board.cmake.
+
+    config BSP_BOARD_METALIO_EINK4_PLUS
+        bool "Metalio E-Ink4-Plus (4.7-inch parallel EPD, ESP32-S31)"
+        depends on IDF_TARGET_ESP32S31
+
+    config BSP_BOARD_METALIO_EINK4
+        bool "Metalio E-Ink4 (3.97-inch SPI EPD, ESP32-S3)"
+        depends on IDF_TARGET_ESP32S3
+
+    config BSP_BOARD_METALIO_EINK4_LITE
+        bool "Metalio E-Ink4 Lite (3.97-inch SPI EPD, UART GPIO, ESP32-S3)"
+        depends on IDF_TARGET_ESP32S3
+endchoice
+
+endmenu

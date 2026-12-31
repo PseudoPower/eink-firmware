@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Check main's project includes without changing the ESP-IDF component layout."""
+"""Check main's layer boundaries, eink_bsp zero-reverse-dependency isolation,
+main/ board/display macro ratchet, and host pure C11/C++20 BSP header syntax."""
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".hxx"}
@@ -16,6 +20,43 @@ SDK_MACROS = {
     "FT_ADVANCES_H": "freetype/ftadvanc.h",
     "FT_MODULE_H": "freetype/ftmodapi.h",
 }
+
+BOARD_DISPLAY_MACRO = re.compile(r'\b(?:CONFIG_BOARD_TYPE_\w+|CONFIG_DISPLAY_BACKEND_\w+)\b')
+BSP_FORBIDDEN_SOURCE_MACRO = re.compile(
+    r'\b(?:CONFIG_METALIO_\w+|CONFIG_PRODUCT_\w+|CONFIG_BOARD_TYPE_\w+|CONFIG_DISPLAY_BACKEND_\w+)\b'
+)
+BSP_FORBIDDEN_BUILD_TOKEN = re.compile(
+    r'\b(?:CONFIG_)?(?:METALIO|PRODUCT|BOARD_TYPE|DISPLAY_BACKEND)_\w+'
+)
+BSP_FORBIDDEN_MAIN_PATH = re.compile(r'(?<![A-Za-z0-9_])main(?:/|\\)')
+BSP_FORBIDDEN_INCLUDE_PART = re.compile(
+    r'^(?:lvgl|esp_lvgl|esp_lv_|ikb_|ibr_|weread|wr_|nvs|esp_wifi|esp_http|esp_bt|nimble|esp_nimble)',
+    re.IGNORECASE,
+)
+BSP_FORBIDDEN_CMAKE_DEP = re.compile(
+    r'\b(?:lvgl|lvgl__lvgl|esp_lvgl_port|esp_lvgl_adapter|nvs_flash|'
+    r'esp_wifi|esp_http_client|esp_http_server|esp-wifi-connect|esp-ml307|'
+    r'inkbook|ibreader|libweread|weread-app)\b'
+)
+
+
+def strip_c_comments(text):
+    """Strip C/C++ comments while preserving string literals and line counts."""
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*',
+        lambda m: "\n" * m[0].count("\n") if m[0].startswith("/") else m[0],
+        text,
+        flags=re.DOTALL,
+    )
+
+
+def strip_hash_comments(text):
+    """Strip Kconfig/CMake '#' line comments while preserving string literals and newlines."""
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|#[^\n]*',
+        lambda m: "" if m[0].startswith("#") else m[0],
+        text,
+    )
 
 
 def compiler_includes(root, databases):
@@ -73,6 +114,166 @@ def boundary(source, target):
     return None
 
 
+def check_eink_bsp(root):
+    """Enforce zero-reverse-dependency isolation for components/eink_bsp/ (0 exceptions)."""
+    bsp_dir = root / "components/eink_bsp"
+    main_dir = root / "main"
+    external_dir = root / "external"
+    errors = []
+    if not bsp_dir.is_dir():
+        return [f"{bsp_dir.relative_to(root).as_posix()}: missing eink_bsp component directory"], 0, 0
+
+    src_files = sorted(p for p in bsp_dir.rglob("*") if p.is_file() and p.suffix in SOURCE_SUFFIXES)
+    for path in src_files:
+        rel = path.relative_to(root).as_posix()
+        text = strip_c_comments(path.read_text(encoding="utf-8-sig"))
+        for match in INCLUDE.finditer(text):
+            operand = match[1].strip()
+            line = text.count("\n", 0, match.start()) + 1
+            location = f"{rel}:{line}"
+            literal = re.fullmatch(r'([<"])([^>"\n]+)[>"]', operand)
+            if not literal:
+                errors.append(f"{location}: eink_bsp unsupported include expression: {operand}")
+                continue
+            quoted, name = literal[1] == '"', literal[2].replace("\\", "/")
+            parts = Path(name).parts
+            resolved_local = (path.parent / name).resolve() if quoted else None
+            is_internal_bsp = (
+                (resolved_local is not None and resolved_local.is_relative_to(bsp_dir) and resolved_local.is_file())
+                or ((bsp_dir / name).resolve().is_relative_to(bsp_dir) and (bsp_dir / name).is_file())
+                or ((bsp_dir / "include" / name).resolve().is_relative_to(bsp_dir) and (bsp_dir / "include" / name).is_file())
+            )
+            if resolved_local is not None and resolved_local.is_relative_to(main_dir):
+                errors.append(f"{location}: eink_bsp forbidden include into main/: {name}")
+                continue
+            if resolved_local is not None and resolved_local.is_relative_to(external_dir):
+                errors.append(f"{location}: eink_bsp forbidden include into external/: {name}")
+                continue
+            if not is_internal_bsp:
+                if parts and (parts[0] == "main" or parts[0] in LAYERS):
+                    errors.append(f"{location}: eink_bsp forbidden main/ layer include: {name}")
+                    continue
+                if parts and parts[0] == "external":
+                    errors.append(f"{location}: eink_bsp forbidden external/ include: {name}")
+                    continue
+                if quoted and ".." in parts and resolved_local is not None and not resolved_local.is_relative_to(bsp_dir):
+                    errors.append(f"{location}: eink_bsp relative include escapes component boundary: {name}")
+                    continue
+            if any(BSP_FORBIDDEN_INCLUDE_PART.match(part) for part in parts):
+                errors.append(f"{location}: eink_bsp forbidden upper-layer/network/storage include: {name}")
+                continue
+        for match in BSP_FORBIDDEN_SOURCE_MACRO.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{line}: eink_bsp forbidden product/board macro: {match[0]}")
+
+    build_files = sorted(
+        p for p in bsp_dir.rglob("*")
+        if p.is_file() and (p.name in {"Kconfig", "CMakeLists.txt"} or p.suffix == ".cmake")
+    )
+    for path in build_files:
+        rel = path.relative_to(root).as_posix()
+        text = strip_hash_comments(path.read_text(encoding="utf-8-sig"))
+        for match in BSP_FORBIDDEN_BUILD_TOKEN.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{line}: eink_bsp forbidden product/board symbol: {match[0]}")
+        for match in BSP_FORBIDDEN_MAIN_PATH.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{line}: eink_bsp forbidden reference to main/: {match[0]}")
+        if path.name != "Kconfig":
+            for match in BSP_FORBIDDEN_CMAKE_DEP.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{rel}:{line}: eink_bsp forbidden CMake dependency: {match[0]}")
+
+    return errors, len(src_files), len(build_files)
+
+
+def check_board_macro_ratchet(main_dir, main_files, policy):
+    """Ensure CONFIG_BOARD_TYPE_* and CONFIG_DISPLAY_BACKEND_* in main/ never increase."""
+    errors = []
+    ratchet = policy.get("board_macro_ratchet")
+    if not isinstance(ratchet, dict) or not ratchet.get("reason") or not isinstance(ratchet.get("files"), dict):
+        return ["dependency_boundaries.json must define board_macro_ratchet with reason and files"], 0, 0, 0
+    limits = ratchet["files"]
+    counts = {}
+    for path in main_files:
+        rel = path.relative_to(main_dir).as_posix()
+        text = strip_c_comments(path.read_text(encoding="utf-8-sig"))
+        matches = BOARD_DISPLAY_MACRO.findall(text)
+        if matches:
+            counts[rel] = len(matches)
+            if rel not in limits:
+                errors.append(
+                    f"main/{rel}: unexpected board/display macro ({len(matches)} occurrence(s)); "
+                    "use bsp_board_get_profile()/bsp_has_cap()/bsp_display_caps_t instead"
+                )
+            elif len(matches) > limits[rel]:
+                errors.append(
+                    f"main/{rel}: board/display macro count increased ({len(matches)} > limit {limits[rel]}); "
+                    "ratchet forbids additions"
+                )
+    for rel, limit in sorted(limits.items()):
+        if not isinstance(limit, int) or limit <= 0:
+            errors.append(f"board_macro_ratchet: invalid limit {limit!r} for main/{rel}")
+            continue
+        actual = counts.get(rel, 0)
+        if actual == 0:
+            errors.append(
+                f"stale board_macro_ratchet entry: main/{rel} (limit {limit}, actual 0); remove the cleared entry"
+            )
+    total_actual = sum(counts.values())
+    total_limit = sum(v for v in limits.values() if isinstance(v, int) and v > 0)
+    return errors, total_actual, total_limit, len(counts)
+
+
+def find_host_compiler(candidates):
+    """Locate a native host C/C++ compiler, ignoring ESP-IDF cross-compilers."""
+    for candidate in candidates:
+        resolved = Path(candidate) if os.path.isabs(candidate) else (
+            Path(found) if (found := shutil.which(candidate)) else None
+        )
+        if resolved is None or not resolved.is_file() or not os.access(resolved, os.X_OK):
+            continue
+        lower = resolved.name.lower()
+        if any(token in lower for token in ("esp", "xtensa", "riscv", "arm-none")):
+            continue
+        return str(resolved)
+    return None
+
+
+def check_eink_bsp_headers_host(root):
+    """Compile-check every components/eink_bsp/include/*.h in pure Host C11 and C++20."""
+    include_dir = root / "components/eink_bsp/include"
+    headers = sorted(include_dir.glob("*.h")) if include_dir.is_dir() else []
+    if not headers:
+        return ["components/eink_bsp/include: no public BSP headers found for host syntax check"], 0
+
+    host_cc = find_host_compiler(("/usr/bin/cc", "clang", "gcc", "cc"))
+    host_cxx = find_host_compiler(("/usr/bin/c++", "clang++", "g++", "c++"))
+    if not host_cc or not host_cxx:
+        return [f"host C/C++ compiler not found for eink_bsp header check (cc={host_cc}, cxx={host_cxx})"], len(headers)
+
+    c11_cmd = [
+        host_cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wshadow", "-Wconversion",
+        "-U", "ESP_PLATFORM", "-I", str(include_dir), "-fsyntax-only", "-x", "c", "-",
+    ]
+    cxx20_cmd = [
+        host_cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+        "-U", "ESP_PLATFORM", "-I", str(include_dir), "-fsyntax-only", "-x", "c++", "-",
+    ]
+
+    units = [(h.name, f'#include "{h.name}"\n#include "{h.name}"\n') for h in headers]
+    units.append(("combined", "".join(f'#include "{h.name}"\n' for h in headers)))
+
+    errors = []
+    for label, snippet in units:
+        for lang, cmd in (("C11", c11_cmd), ("C++20", cxx20_cmd)):
+            proc = subprocess.run(cmd, input=snippet, text=True, capture_output=True)
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()
+                errors.append(f"eink_bsp host {lang} syntax check failed ({label}):\n{detail}")
+    return errors, len(headers)
+
+
 def check(root, databases=()):
     root = root.resolve()
     main = root / "main"
@@ -95,11 +296,7 @@ def check(root, databases=()):
     edges = 0
     for path in files:
         source = path.relative_to(main)
-        text = path.read_text(encoding="utf-8-sig")
-        # Comments cannot introduce dependencies; keep line counts for diagnostics.
-        text = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*',
-                      lambda m: "\n" * m[0].count("\n") if m[0].startswith("/") else m[0],
-                      text, flags=re.DOTALL)
+        text = strip_c_comments(path.read_text(encoding="utf-8-sig"))
         # ELF networking reports actual allocation failures instead of applying firmware debug headroom.
         if source.as_posix() not in {"infra/tasks/task_create.cc", "business/app_store/app_network.cc"}:
             for match in re.finditer(r'\bxTaskCreate(?:PinnedToCoreWithCaps|PinnedToCore|WithCaps)?\s*\(', text):
@@ -165,7 +362,28 @@ def check(root, databases=()):
                     used.add(key)
     for source, target in sorted(set(allowed) - used):
         errors.append(f"unused dependency exception: {source} -> {target}; remove the stale entry")
-    return errors, len(files), edges, len(used), unresolved, macro_count
+
+    bsp_errors, bsp_src_count, bsp_build_count = check_eink_bsp(root)
+    ratchet_errors, ratchet_actual, ratchet_limit, ratchet_files = check_board_macro_ratchet(main, files, policy)
+    header_errors, header_count = check_eink_bsp_headers_host(root)
+    errors.extend(bsp_errors)
+    errors.extend(ratchet_errors)
+    errors.extend(header_errors)
+
+    stats = {
+        "files": len(files),
+        "edges": edges,
+        "exceptions": len(used),
+        "unresolved": unresolved,
+        "macros": macro_count,
+        "bsp_src_count": bsp_src_count,
+        "bsp_build_count": bsp_build_count,
+        "ratchet_actual": ratchet_actual,
+        "ratchet_limit": ratchet_limit,
+        "ratchet_files": ratchet_files,
+        "header_count": header_count,
+    }
+    return errors, stats
 
 
 def main():
@@ -177,15 +395,20 @@ def main():
     root = args.root.resolve()
     databases = args.compile_commands or [path for board in ("470", "397")
                                          if (path := root / "build" / board / "compile_commands.json").is_file()]
-    errors, files, edges, exceptions, unresolved, macros = check(root, databases)
+    errors, stats = check(root, databases)
     if errors:
         print("\n".join(errors))
         return 1
-    print(f"Dependency boundaries: PASS ({files} files, {edges} project includes, "
-          f"{exceptions} assembly exceptions, {macros} known SDK macro includes)")
-    print(f"Unresolved external/toolchain includes: {len(unresolved)} (outside boundary coverage)")
+    print(f"Dependency boundaries: PASS ({stats['files']} files, {stats['edges']} project includes, "
+          f"{stats['exceptions']} assembly exceptions, {stats['macros']} known SDK macro includes)")
+    print(f"eink_bsp isolation: PASS ({stats['bsp_src_count']} C/C++/header files, "
+          f"{stats['bsp_build_count']} Kconfig/CMake files, 0 exceptions)")
+    print(f"Board/display macro ratchet: PASS ({stats['ratchet_actual']}/{stats['ratchet_limit']} occurrences "
+          f"across {stats['ratchet_files']} files)")
+    print(f"eink_bsp host headers: PASS ({stats['header_count']} headers checked in pure C11 + C++20)")
+    print(f"Unresolved external/toolchain includes: {len(stats['unresolved'])} (outside boundary coverage)")
     if args.show_unresolved:
-        print("\n".join(unresolved))
+        print("\n".join(stats["unresolved"]))
     return 0
 
 

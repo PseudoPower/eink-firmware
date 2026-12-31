@@ -7,6 +7,7 @@
 #include "infra/network/cloud_configuration.h"
 #include "infra/network/endpoints/api_endpoints.h"
 #include "infra/storage/settings.h"
+#include "sysmgmt/product_defaults.h"
 #include "sysmgmt/storage/user_config.h"
 
 enum class ChatCloudProvider { Baiwen = 0, Yunxin = 2 };

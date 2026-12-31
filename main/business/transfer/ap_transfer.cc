@@ -39,6 +39,7 @@
 #include "infra/storage/sd_paths.h"
 #include "business/reader/book_library.h"
 #include "sysmgmt/power/policy/power_policy.h"
+#include "sysmgmt/product_defaults.h"
 
 static constexpr const char* TAG = "ApTransfer";
 static_assert(sizeof(BOARD_AP_SSID_PREFIX) - 1 + 5 <= 32, "AP SSID prefix must leave room for the MAC suffix");

@@ -14,6 +14,7 @@
 #include <esp_err.h>
 #include "config.h"
 #include "sysmgmt/device_state.h"
+#include "sysmgmt/product_defaults.h"
 #include "boards/common/input/input.h"
 
 class Board;

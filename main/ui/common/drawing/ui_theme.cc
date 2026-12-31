@@ -12,6 +12,7 @@
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "config.h"
+#include "sysmgmt/product_defaults.h"
 
 static_assert(BOARD_THEME_DARK_DEFAULT == 0 || BOARD_THEME_DARK_DEFAULT == 1);
 

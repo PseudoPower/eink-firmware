@@ -9,6 +9,7 @@
 #include "book_read_error.h"
 #include "infra/image/image_decode.h"
 #include "config.h"
+#include "sysmgmt/product_defaults.h"
 
 enum class BookFormat : uint8_t {
     kUnknown = 0,

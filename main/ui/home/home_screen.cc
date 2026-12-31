@@ -7,6 +7,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "sdkconfig.h"
+#include "sysmgmt/product_defaults.h"
 #include "sysmgmt/storage/user_config.h"
 #include "sysmgmt/tasks/task_executor.h"
 #include "business/conversation/conversation_presentation.h"

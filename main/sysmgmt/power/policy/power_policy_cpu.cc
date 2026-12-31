@@ -5,6 +5,7 @@
 #include <freertos/semphr.h>
 #include "boards/common/power/power_hw.h"
 #include "power_policy_priv.h"
+#include "sysmgmt/product_defaults.h"
 
 static constexpr const char* TAG = "PowerCpu";
 static constexpr int kCpuFrequencies[][3] = {

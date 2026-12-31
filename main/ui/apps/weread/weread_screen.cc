@@ -26,6 +26,7 @@
 #include "infra/inkbook/ibr_pal_mem_esp32.h"
 #include "infra/inkbook/ibr_pal_task_esp32.h"
 #include "infra/storage/sd_paths.h"
+#include "sysmgmt/product_defaults.h"
 #include "ui/apps/settings/network/network_screen.h"
 #include "ui/apps/weread/ibr_pal_font_esp32.h"
 #include "ui/common/drawing/adapter/epd_refresh.h"

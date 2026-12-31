@@ -29,6 +29,7 @@
 #include "infra/storage/sd_paths.h"
 #include "infra/storage/settings.h"
 #include "sysmgmt/power/policy/power_policy.h"
+#include "sysmgmt/product_defaults.h"
 #include "sysmgmt/system_control.h"
 #include "sysmgmt/tasks/task_executor.h"
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "infra/config/product_defaults.h"
 
 #define LANG_DEFAULT_CODE BOARD_DEFAULT_LANGUAGE
 

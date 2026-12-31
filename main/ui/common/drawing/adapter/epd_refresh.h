@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include "config.h"
+#include "sysmgmt/product_defaults.h"
 
 inline constexpr int kEpdFullRefreshOptions[] = BOARD_DISPLAY_FULL_REFRESH_OPTIONS;
 inline constexpr int kEpdFullRefreshOptionCount = sizeof(kEpdFullRefreshOptions) / sizeof(kEpdFullRefreshOptions[0]);

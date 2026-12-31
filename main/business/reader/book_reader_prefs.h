@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "config.h"
+#include "sysmgmt/product_defaults.h"
 
 static_assert(BOARD_READER_MARGIN_MIN >= 0 && BOARD_READER_MARGIN_MIN <= BOARD_READER_MARGIN_MAX);
 static_assert(BOARD_READER_LINE_GAP_MIN >= 0 && BOARD_READER_LINE_GAP_MIN <= BOARD_READER_LINE_GAP_MAX);

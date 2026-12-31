@@ -1,5 +1,7 @@
 tmp/
 components/*
+!components/eink_bsp/
+!components/eink_bsp/**
 !components/esp-ml307/
 !components/esp-ml307/**
 !components/esp-wifi-connect/

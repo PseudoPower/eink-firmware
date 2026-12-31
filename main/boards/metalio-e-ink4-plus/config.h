@@ -148,8 +148,6 @@
 #define BOARD_DISPLAY_GRAY_GAMMA 2.0            // 输出灰度指数，1.0 为线性，大于 1.0 加深中间灰度
 #define BOARD_REFRESH_PROFILE_MASK 7                       // 刷新档位位图：bit0清晰、bit1均衡、bit2快速
 #define BOARD_REFRESH_PROFILE_DEFAULT 1                    // 默认均衡档，保持持久化枚举值
-#define BOARD_DISPLAY_FULL_REFRESH_OPTIONS {10, 15, 20}     // 可选周期全刷局刷次数
-#define BOARD_DISPLAY_PARTIALS_PER_FULL 15                 // 连续局刷达到此次数后允许周期全刷
 #if !CONFIG_METALIO_LINKUI
 #define BOARD_HAS_VCOM 1                                   // 支持读取和校准面板VCOM
 #else
@@ -162,35 +160,15 @@
 #else
 #define BOARD_UI_EMPHASIS_NATIVE_BPP 0
 #endif
-#define BOARD_UI_EMPHASIS_EXPAND_PX 1                      // 无匹配强调资源时横向加粗宽度，0 关闭，支持 1、2px
 #define BOARD_UI_CAPTION_FONT_SIZE 25                      // 辅助说明及紧凑区域字号
-#define BOARD_THEME_DARK_DEFAULT 0                    // 默认深色模式开关
 #define BOARD_SUPPORTS_READING_THEME 1                // 是否允许选择和恢复阅读主题
-#define BOARD_HOME_STYLE_DEFAULT 2                    // 默认首页主题编号，见 HomeCardStyle
 
-// 阅读默认值
+// 面板/屏幕尺寸相关阅读字号与推白能力
 #define BOARD_SUPPORTS_PAGE_WIPE 1  // 推白翻页能力
 #define BOARD_READER_FONT_SIZE 40                          // 默认阅读字号
 #define BOARD_READER_FONT_MIN 20 // 阅读矢量字号下限，像素
 #define BOARD_READER_FONT_MAX 80                           // 阅读矢量字号上限
 #define BOARD_READER_FONT_FILE "misans_40_2.ef"            // 默认阅读位图字体
-#define BOARD_READER_MARGIN_DEFAULT {24, 24, 24, 16}  // 默认左、右、上、下边距，像素
-#define BOARD_READER_MARGIN_MIN 0                     // 阅读边距下限，像素
-#define BOARD_READER_MARGIN_MAX 128                   // 阅读边距上限，像素
-#define BOARD_READER_LINE_SPACING_PERCENT 10          // 自动行距占字体行框的百分比
-#define BOARD_READER_LINE_GAP_MIN 0                   // 手动行距下限，像素
-#define BOARD_READER_LINE_GAP_MAX 48                  // 手动行距上限，像素
-#define BOARD_READER_PARA_GAP_DEFAULT 56              // 默认额外段距，像素
-#define BOARD_READER_PARA_GAP_MIN 0                   // 段距下限，像素
-#define BOARD_READER_PARA_GAP_MAX 104                 // 段距上限，像素
-#define BOARD_READER_AA_DEFAULT 0                     // 默认阅读抗锯齿开关
-#define BOARD_READER_AA_STRENGTH_DEFAULT 1            // 默认抗锯齿强度：0低、1中、2高
-#define BOARD_READER_AUTO_TURN_SECONDS 10             // 默认自动翻页间隔，秒
-#define BOARD_READER_AUTO_TURN_MIN_SECONDS 5          // 自动翻页间隔下限，秒
-#define BOARD_READER_AUTO_TURN_MAX_SECONDS 45         // 自动翻页间隔上限，秒
-#define BOARD_READER_PAGE_TURN_DEFAULT 0              // 默认翻页方式：0滑动、2推白；须符合板卡能力
-#define BOARD_READER_FOOTER_MASK_DEFAULT 3            // 默认底栏信息：bit0章节、bit1进度、bit2电量、bit3时间
-#define BOARD_READER_TOC_ROWS 9                       // 目录每页目标行数，含存在时的正文入口；空间不足时减少
 
 // 电池与充电
 #if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
@@ -208,32 +186,10 @@
 #define BOARD_CHARGE_CURRENT_OPTIONS_MA {500, 1000, 1500}  // 产品允许的充电电流档位
 #define BOARD_CHARGE_CURRENT_DEFAULT_MA 1000               // 默认充电电流，毫安
 
-// CPU与超时策略
+// CPU 频率档位与射频边界
 #define BOARD_CPU_PERFORMANCE_MHZ {320, 320, 320} // 性能模式：特定场景、活跃、空闲，MHz
 #define BOARD_CPU_NORMAL_MHZ {320, 320, 53}       // 正常模式：特定场景、活跃、空闲，MHz
 #define BOARD_CPU_SAVING_MHZ {320, 160, 53}       // 省电模式：特定场景、活跃、空闲，MHz
-#define BOARD_CPU_MODE_DEFAULT 1                // 默认正常模式；0性能、1正常、2省电
-#define BOARD_CPU_ACTIVE_HOLD_MS 1500            // 最后一次活动结束后保持活跃的时长，毫秒
-#define BOARD_IDLE_TO_STANDBY_SECONDS (5 * 60) // 无操作进入浅睡待机的秒数
-#define BOARD_NET_GRACE_OPTIONS_SECONDS {30, 60, 120, 0} // 空闲保网档位，秒；0表示永不因空闲断网
-#define BOARD_NET_GRACE_SECONDS 30                    // 默认空闲保网时长，秒；0表示永不自动断网
-#define BOARD_STANDBY_OFF_OPTIONS_SECONDS {1800, 3600, 10800, 86400} // 待机累计自动关机档位，秒；各项须大于0
-#define BOARD_STANDBY_OFF_SECONDS 1800                // 默认待机累计自动关机时长，秒；须在档位内
-
-// 产测
-#define BOARD_AGING_RESTART_SECONDS 300               // 老化测试定时重启间隔，秒
-
-// 产品默认项与设备标识
-#define BOARD_USB_MANUFACTURER "Metalio"  // USB 设备制造商标识
-#define BOARD_AP_SSID_PREFIX "Metalio"    // 文件传输热点名称前缀
 #define BOARD_WIFI_MAX_TX_POWER 48  // Wi-Fi 发射功率上限，0 不覆盖各模式原有配置，单位 0.25dBm
-
-#if CONFIG_PRODUCT_GLOBAL
-#define BOARD_DEFAULT_LANGUAGE "en-US"  // 未保存语言偏好时的默认语言
-#define BOARD_CHAT_PROVIDER_DEFAULT 2   // 默认对话云服务：0百问、2网易
-#else
-#define BOARD_DEFAULT_LANGUAGE "zh-CN"  // 未保存语言偏好时的默认语言
-#define BOARD_CHAT_PROVIDER_DEFAULT 0   // 默认对话云服务：0百问、2网易
-#endif
 
 #endif /* METALIO_E_INK4_PLUS_CONFIG_H */
