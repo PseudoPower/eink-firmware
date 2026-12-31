@@ -19,6 +19,10 @@ choice BSP_BOARD
     config BSP_BOARD_METALIO_EINK4_LITE
         bool "Metalio E-Ink4 Lite (3.97-inch SPI EPD, UART GPIO, ESP32-S3)"
         depends on IDF_TARGET_ESP32S3
+
+    config BSP_BOARD_GENERIC_S3_SPI_EPD
+        bool "Generic ESP32-S3 SPI E-Ink (3.97-inch SSD1677, 1-bit SDMMC, 5 GPIO keys)"
+        depends on IDF_TARGET_ESP32S3
 endchoice
 
 endmenu

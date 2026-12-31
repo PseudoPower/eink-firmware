@@ -73,6 +73,11 @@ def main():
     if board_dir is None:
         available = ", ".join(sorted(discovered))
         parser.error(f"Unknown board '{bsp_board}' (discovered under components/eink_bsp/boards/: {available})")
+    legacy_selection = LEGACY_BOARD_TYPE.get(bsp_board)
+    if legacy_selection is None:
+        # Non-Metalio BSP boards default to clean Wi-Fi reader mode with zero legacy BOARD_TYPE_* choices.
+        reader = True
+        international = False
     try:
         target = board_target(board_dir / "sdkconfig.defaults")
     except (OSError, ValueError) as error:
@@ -94,7 +99,6 @@ def main():
     if bsp_selection.removeprefix("CONFIG_") not in bsp_choices:
         parser.error(f"BSP board symbol {bsp_selection} is not registered in components/eink_bsp/Kconfig")
 
-    legacy_selection = LEGACY_BOARD_TYPE.get(bsp_board)
     legacy_choices = re.findall(
         r"^\s*config (BOARD_TYPE_\w+)",
         (ROOT / "main/Kconfig.projbuild").read_text(encoding="utf-8"),
@@ -179,16 +183,21 @@ def main():
             print("LinkUI offline build complete. Run tools/firmware/verify_linkui.py before any device work.")
     else:
         result = subprocess.call(command, cwd=ROOT)
-    if result == 0 and args.action == "build" and args.board in (
-            "470", "470-reader", "470-reader-single", "470-reader-linkui", "397-reader"):
+    if result == 0 and args.action == "build" and (
+            args.board in ("470", "470-reader", "470-reader-single", "470-reader-linkui", "397-reader")
+            or legacy_selection is None):
         # menuconfig and previously cached sdkconfig can override defaults.
         active = set(config.read_text().splitlines())
-        if (("CONFIG_METALIO_LINKUI=y" in active) != linkui or
+        if ((bsp_selection + "=y") not in active or
+                ("CONFIG_METALIO_LINKUI=y" in active) != linkui or
                 ("CONFIG_METALIO_SINGLE_SLOT=y" in active) != single or
                 ("CONFIG_METALIO_READER=y" in active) != reader or
                 ("CONFIG_WR_WITH_IKB=y" in active) != reader or
                 ("CONFIG_BT_ENABLED=y" in active) == reader or "CONFIG_PRODUCT_DOMESTIC=y" not in active):
             parser.error("Unexpected firmware configuration. Check sdkconfig or use a fresh --build-dir.")
+        if legacy_selection is None and any(
+                line.startswith("CONFIG_BOARD_TYPE_") and line.endswith("=y") for line in active):
+            parser.error("Non-Metalio BSP board unexpectedly enabled a legacy CONFIG_BOARD_TYPE_* symbol.")
     return result
 
 

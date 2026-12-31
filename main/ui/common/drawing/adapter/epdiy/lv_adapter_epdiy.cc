@@ -102,6 +102,10 @@ static uint8_t* s_draw_buffer = nullptr;
 static size_t s_draw_buffer_bytes = 0;
 static LvAdapterEpdiy* s_instance = nullptr;
 
+LVAdapterDisplay* LVAdapterDisplay::Instance() {
+    return LvAdapterEpdiy::Instance();
+}
+
 // StartNetwork/激活占着 app_main：须另起 Tick 才能把顶栏刷到墨水屏（对齐 397 LVGL 任务）
 static void DisplayTickTask(void* /*arg*/) {
     while (true) {

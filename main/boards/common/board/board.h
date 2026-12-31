@@ -54,7 +54,21 @@ void* create_board();
 /** @brief 启动阶段登记存储配置装配入口，板级挂载后、创建显示前执行。 */
 void BoardConfigurePreferences(void (*load)());
 class AudioCodec;
+class Board;
 class Display;
+
+/** @brief 通用 BSP 板卡向下注入的显示与电源策略装配钩子（保持 boards/ 零反向依赖）。 */
+struct BoardGenericHooks {
+    Display* (*create_display)(bool cellular_hardware) = nullptr;
+    void (*set_display_ready)() = nullptr;
+    void (*init_power_policy)(Board* board) = nullptr;
+};
+
+/** @brief 启动阶段由上层登记通用 BSP 板装配钩子，早于 Board::GetInstance()。 */
+void BoardConfigureGenericHooks(const BoardGenericHooks& hooks);
+
+/** @brief 读取已登记的通用 BSP 板装配钩子。 */
+const BoardGenericHooks& BoardGetGenericHooks();
 class Board {
 private:
     Board(const Board&) = delete;             // 禁用拷贝构造函数
@@ -103,8 +117,10 @@ public:
         return nullptr;
     }
 
-    /** @brief 获取音频硬件接口。 */
-    virtual AudioCodec* GetAudioCodec() = 0;
+    /** @brief 获取可选音频硬件接口，不支持时返回空指针。 */
+    virtual AudioCodec* GetAudioCodec() {
+        return nullptr;
+    }
 
     /** @brief 读取芯片温度，失败返回false。 */
     virtual bool GetTemperature(float& esp32temp);

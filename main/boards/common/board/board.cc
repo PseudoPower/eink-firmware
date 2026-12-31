@@ -15,9 +15,18 @@
 #define TAG "Board"
 
 static void (*s_load_preferences)() = nullptr;
+static BoardGenericHooks s_generic_hooks{};
 
 void BoardConfigurePreferences(void (*load)()) {
     s_load_preferences = load;
+}
+
+void BoardConfigureGenericHooks(const BoardGenericHooks& hooks) {
+    s_generic_hooks = hooks;
+}
+
+const BoardGenericHooks& BoardGetGenericHooks() {
+    return s_generic_hooks;
 }
 
 void Board::LoadPreferences() {

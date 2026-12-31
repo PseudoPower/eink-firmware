@@ -20,7 +20,9 @@
 #include <esp_log.h>
 #include <nvs.h>
 #include <ssid_manager.h>
+#include "bsp_profile.h"
 #include "config.h"
+#include "drivers/power/bsp_power_common.h"
 #include "assets/lang_config.h"
 #include "boards/common/bus/flash_access.h"
 #include "boards/common/bluetooth/ble_page_turner.h"
@@ -713,17 +715,21 @@ static bool ClearPrivateNvs() {
         return false;
     }
     // 本项目仅翻页器使用片上 NimBLE。启动复查在协议栈初始化、配对导入之前完成。
+    const bool erase_bq27220 = bsp_has_cap(BSP_CAP_BATTERY_GAUGE) &&
+                               bsp_bq27220_get_ops() != nullptr &&
+                               bsp_cx2271_get_ops() == nullptr;
     ConfigNvsBatch existing;
     ConfigNvsBatch batch(true);
     for (const char* ns : {
-        #if CONFIG_BOARD_TYPE_METALIO_E_INK_4
-        "bq27220", // 固定型号没有触发重新配置的型号字段。
-        #endif
+        "bq27220", // 固定 BQ27220 型号没有触发重新配置的型号字段。
         #if CONFIG_METALIO_READER
         "weread",
         #endif
         "nimble_bond", "weather", "telephony", "workbuddy",
         "websocket", "mqtt", "yx_websocket", "yx_mqtt", "factory_test"}) {
+        if (!erase_bq27220 && std::strcmp(ns, "bq27220") == 0) {
+            continue;
+        }
         s_failure_stage = ns;
         // 只读探测，避免为未使用的服务创建永久占用 NVS 的空命名空间。
         s_nvs_error = existing.Open(ns);

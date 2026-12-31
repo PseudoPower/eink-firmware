@@ -185,3 +185,25 @@ void bsp_power_register_board_hooks(const bsp_power_board_hooks_t *hooks) {
 const bsp_power_board_hooks_t *bsp_power_get_board_hooks(void) {
     return s_board_hooks_registered ? &s_board_hooks : NULL;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#define BSP_POWER_WEAK __attribute__((weak))
+#else
+#define BSP_POWER_WEAK
+#endif
+
+BSP_POWER_WEAK const bsp_charger_ops_t *bsp_charger_get_ops(void) {
+    return NULL;
+}
+
+BSP_POWER_WEAK const bsp_bq27220_ops_t *bsp_bq27220_get_ops(void) {
+    return NULL;
+}
+
+BSP_POWER_WEAK const bsp_cx2271_ops_t *bsp_cx2271_get_ops(void) {
+    return NULL;
+}
+
+BSP_POWER_WEAK const bsp_adc_charge_ops_t *bsp_adc_charge_get_ops(void) {
+    return NULL;
+}

@@ -4,6 +4,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include "bsp_profile.h"
 #include "accelerometer.h"
 #include "infra/tasks/task_create.h"
 #include "drivers/bus/power_i2c.h"
@@ -77,6 +78,9 @@ static void accel_irq_task(void* /*arg*/) {
 }
 
 void Accelerometer_Init(const power_i2c_t* configured_bus, void (*subscribe_irq)()) {
+    if (!bsp_has_cap(BSP_CAP_IMU) || configured_bus == nullptr) {
+        return;
+    }
     s_bus = *configured_bus;
     s_subscribe_irq = subscribe_irq;
     power_i2c_t bus = s_bus;
@@ -99,6 +103,9 @@ void Accelerometer_Init(const power_i2c_t* configured_bus, void (*subscribe_irq)
 void Accelerometer_ReleaseIntLine(void) {
     Accelerometer_SetReadingTracking(false, false);
     Accelerometer_SetAppTracking(false);
+    if (!bsp_has_cap(BSP_CAP_IMU)) {
+        return;
+    }
     if (Sc7a20h::GetInstance().IsReady()) {
         Sc7a20h::GetInstance().Deinit();
         ESP_LOGI(TAG, "INT released (was ready)");
@@ -114,7 +121,7 @@ void Accelerometer_ReleaseIntLine(void) {
 }
 
 bool Accelerometer_Ok(void) {
-    return Sc7a20h::GetInstance().IsReady();
+    return bsp_has_cap(BSP_CAP_IMU) && Sc7a20h::GetInstance().IsReady();
 }
 
 void Accelerometer_SetReadingTracking(bool enabled, bool rapid) {

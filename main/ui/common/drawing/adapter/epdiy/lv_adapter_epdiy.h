@@ -6,33 +6,22 @@
 #include <chrono>
 #include <atomic>
 #include <esp_timer.h>
-#include "ui/common/drawing/display.h"
+#include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
-#include "ui/common/widgets/screen_common.h"
 
 struct EpdStatusBar;
 
 /**
  * @brief EPDiy + LVGL9：默认 I1，内容按需 L8 灰度渲染；转发百问 SetChatMessage / 状态栏
  */
-class LvAdapterEpdiy : public Display {
+class LvAdapterEpdiy : public LVAdapterDisplay {
 public:
     /** @brief 当前适配器单例（Board Display 即本类） */
     static LvAdapterEpdiy* Instance();
 
     /** @brief LVGL 已初始化并可刷屏 / lv_async */
-    bool IsReady() const {
+    bool IsReady() const override {
         return lvgl_ready_;
-    }
-
-    /** @brief 抢 LVGL 递归锁（供 ScreenLvAsync 等非 DisplayLockGuard 路径） */
-    bool LockUi(int timeout_ms) {
-        return Lock(timeout_ms);
-    }
-
-    /** @brief 释放 LVGL 递归锁 */
-    void UnlockUi() {
-        Unlock();
     }
 
     /** @brief 初始化 LVGL、资源及字库，建立启动界面。 */
@@ -42,22 +31,22 @@ public:
     void Tick();
 
     /** @brief 标记系统准备完成 */
-    void SetSystemReady();
+    void SetSystemReady() override;
 
     /** @brief 强制 GC16 全刷当前帧 */
-    void FullRefresh();
+    void FullRefresh() override;
 
     /** @brief 流式刷新期间抑制周期性 GC16（仅 DU） */
-    void SetStreamPaintMode(bool on);
+    void SetStreamPaintMode(bool on) override;
 
     /** @brief 状态栏标题前缀（如百问会话名）；空则清除 */
-    void SetStatusTitlePrefix(const char* prefix);
+    void SetStatusTitlePrefix(const char* prefix) override;
 
     /**
      * @brief 从 resources mmap 取资源指针
      * @return true 找到
      */
-    bool TryGetResource(const char* name, const uint8_t** mem, size_t* size) const;
+    bool TryGetResource(const char* name, const uint8_t** mem, size_t* size) const override;
 
     /** @brief 更新状态栏文案并缓存正文，供通知结束后恢复。 */
     void SetStatus(const char* status) override;
@@ -69,7 +58,7 @@ public:
      * @brief 显示低电关机顶部提示，等待物理刷新并保留三秒；失败返回 false
      * @param low_voltage true 显示低电压提示，false 显示电量耗尽提示
      */
-    bool ShowLowBatteryShutdownNotice(bool low_voltage);
+    bool ShowLowBatteryShutdownNotice(bool low_voltage) override;
 
     /** @brief 将会话消息转交百问页面处理。 */
     void SetChatMessage(const char* role, const char* content) override;
@@ -82,49 +71,50 @@ public:
 
     /** @brief 绑定当前页状态栏控件 */
     void BindStatusBar(lv_obj_t* status_label, lv_obj_t* notification_label, lv_obj_t* network_label,
-                       lv_obj_t* battery_label, lv_obj_t* battery_pct_label, lv_obj_t* mute_label);
+                       lv_obj_t* battery_label, lv_obj_t* battery_pct_label, lv_obj_t* mute_label) override;
 
     /** @brief 获取当前绑定的状态栏标签，供临时面板关闭时恢复绑定 */
-    EpdStatusBar GetBoundStatusBar() const;
+    EpdStatusBar GetBoundStatusBar() const override;
 
     /**
      * @brief 兼容 397 BindStatusWidgets 参数序
      * @note network, mute, battery, status, notification, low_battery_popup[, battery_pct]
      */
     void BindStatusWidgets(lv_obj_t* network, lv_obj_t* mute, lv_obj_t* battery, lv_obj_t* status,
-                           lv_obj_t* notification, lv_obj_t* /*low_battery_popup*/, lv_obj_t* battery_pct = nullptr) {
+                           lv_obj_t* notification, lv_obj_t* /*low_battery_popup*/,
+                           lv_obj_t* battery_pct = nullptr) override {
         BindStatusBar(status, notification, network, battery, battery_pct, mute);
     }
 
     /** @brief 下一帧强制 GC16（仅打标，不同步 lv_refr_now，避免阅读首帧嵌套全刷打满 CPU） */
-    void RequestFullOnNextCommit();
+    void RequestFullOnNextCommit() override;
 
     /** @brief 下一帧强制 GC16 全刷（对齐 397 RequestNextFullRefresh） */
-    void RequestNextFullRefresh() {
+    void RequestNextFullRefresh() override {
         RequestFullOnNextCommit();
         FullRefresh();
     }
 
     /** @brief 进待机：只攒 FB 不上墨，随后 Park 全刷清理并推白显示画面。 */
-    void BeginStandbyEnterPaint();
+    void BeginStandbyEnterPaint() override;
 
     /** @brief 按配置保存叠图底图；在待机页面改变方向和内容之前调用。 */
-    void PrepareWallpaperOverlay();
+    void PrepareWallpaperOverlay() override;
 
     /** @brief 待机定格：冻结 LVGL 绘制及 flush，先全刷白屏再推白上屏，成功返回 true。 */
-    bool ParkEpdForStandby();
+    bool ParkEpdForStandby() override;
 
     /** @brief 退出待机：解冻；下一帧先全刷白屏，再推白恢复界面。 */
-    void WakeEpdFromStandby();
+    void WakeEpdFromStandby() override;
 
     /** @brief 下一帧实际落墨后再恢复前光（配合退出待机） */
-    void RequestRestoreFrontlightAfterCommit();
+    void RequestRestoreFrontlightAfterCommit() override;
 
     /** @brief 待机期间暂停 touch_feed（对齐 397，避免刷屏误报触摸） */
-    void PauseStandbyBackgroundWork();
+    void PauseStandbyBackgroundWork() override;
 
     /** @brief 退出待机恢复 touch_feed */
-    void ResumeStandbyBackgroundWork();
+    void ResumeStandbyBackgroundWork() override;
 
     /**
      * @brief 显示关机叠图或全屏壁纸，完成物理刷新后冻结提交
@@ -132,16 +122,16 @@ public:
      * @note 可在非 LVGL 任务调用（持内部锁）
      * @note 叠图失败时保留原界面；全屏模式按 NVS、内置图、默认图、关机文案依次回退
      */
-    bool ShowPoweredOffScreen();
+    bool ShowPoweredOffScreen() override;
 
     /** @brief 关机准备失败后恢复界面输入和刷新，须在界面上下文调用。 */
-    void CancelPowerOff();
+    void CancelPowerOff() override;
 
     /** @brief 关机前 Deep Sleep（S31：刷图后由 PWR_KEY 硬断，暂无独立 deep sleep） */
-    void SleepEpdForPowerOff() {}
+    void SleepEpdForPowerOff() override {}
 
     /** @brief 触摸复位后踢 indev（S31 无 esp_lv_adapter 路径） */
-    void KickTouchInput() {}
+    void KickTouchInput() override {}
 
     /** @brief 冻结或恢复 LVGL 绘制及 LVGL→EPD flush */
     void FreezeFlush(bool on);

@@ -1,6 +1,7 @@
 #include <lvgl.h>
 #include <esp_log.h>
 #include "sdkconfig.h"
+#include "bsp_profile.h"
 #include "config.h"
 #include "assets/lang_config.h"
 #include "assets/lang_app_store.h"
@@ -170,7 +171,7 @@ static lv_obj_t* CreateStartupPage(bool touch_ready, bool defer_restore, bool ce
     s_cellular_hardware = cellular_hardware;
 #endif
     pending = nullptr;
-    if (!touch_ready) {
+    if (bsp_has_cap(BSP_CAP_TOUCH) && !touch_ready) {
         return TouchMissingScreen::Create();
     }
     if (AgingTestLoadBootState()) {
@@ -221,6 +222,16 @@ static void OnIncomingCall() {
 #endif
 
 void UiInitializeApplications() {
+    BoardConfigureGenericHooks({
+        .create_display = DisplaySetup_CreateForBsp,
+        .set_display_ready =
+            []() {
+                if (auto* disp = LVAdapterDisplay::Instance()) {
+                    disp->SetSystemReady();
+                }
+            },
+        .init_power_policy = [](Board* board) { PowerPolicy::GetInstance().Init(board); },
+    });
     BookInstallMissingFontHint();
 #if !CONFIG_METALIO_READER
     BindingSetPageFactory(SettingsScreen::CreateBinding);

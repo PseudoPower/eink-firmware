@@ -16,6 +16,7 @@
 #include "boards/common/audio/audio_codec.h"
 #include "boards/common/board/board.h"
 #include "boards/common/power/power_hw.h"
+#include "bsp_profile.h"
 #include "config.h"
 #include "simple_uart.hpp"
 #include "sysmgmt/power/policy/power_policy.h"
@@ -47,7 +48,6 @@ static char s_bt_version[64] = {};                    // 最近收到的有效�
 static bool s_name_received = false;                  // 已收到名称查询应答
 static bool s_name_matches = false;                   // 模块名称与板级设备名称一致
 
-#if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
 static int64_t s_battery_valid_until_us = 0;
 static uint16_t s_battery_percent = 0;
 static uint16_t s_battery_mv = 0;
@@ -65,7 +65,6 @@ static void ParseBatteryReply(const char* reply, const char* end) {
         s_battery_valid_until_us = esp_timer_get_time() + 2LL * 1000 * 1000;
     }
 }
-#endif
 
 static void OnUartData(const std::vector<uint8_t>& data) {
     if (s_config.on_uart_data) {
@@ -106,12 +105,12 @@ static void OnUartData(const std::vector<uint8_t>& data) {
                         s_bt_version[version_length] = '\0';
                     }
                 }
-                #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-                constexpr char battery_prefix[] = "AT+GBAT=";
-                if (strncmp(reply, battery_prefix, sizeof(battery_prefix) - 1) == 0 && s_powered.load()) {
-                    ParseBatteryReply(reply + sizeof(battery_prefix) - 1, reply + reply_length);
+                if (!bsp_has_cap(BSP_CAP_BATTERY_GAUGE)) {
+                    constexpr char battery_prefix[] = "AT+GBAT=";
+                    if (strncmp(reply, battery_prefix, sizeof(battery_prefix) - 1) == 0 && s_powered.load()) {
+                        ParseBatteryReply(reply + sizeof(battery_prefix) - 1, reply + reply_length);
+                    }
                 }
-                #endif
             }
             if (!s_reply_overflow && s_applying) {
                 const char* mode = strstr(s_reply_line, "SET MODE 1");
@@ -420,10 +419,10 @@ void BluetoothAudio_RequestModeInit() {
 
 void BluetoothAudio_OnPowerOff() {
     s_powered.store(false);
-    #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-    std::lock_guard<std::mutex> lock(s_reply_mutex);
-    s_battery_valid_until_us = 0;
-    #endif
+    if (!bsp_has_cap(BSP_CAP_BATTERY_GAUGE)) {
+        std::lock_guard<std::mutex> lock(s_reply_mutex);
+        s_battery_valid_until_us = 0;
+    }
     s_power_epoch.fetch_add(1);
     s_ready_epoch.store(~0U);
     s_completed_epoch.store(~0U);
@@ -527,8 +526,12 @@ bool BluetoothAudio_GetVersion(char* version, size_t capacity) {
     return true;
 }
 
-#if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
 int64_t BluetoothAudio_PollBattery(uint16_t& percent, uint16_t& voltage_mv) {
+    if (bsp_has_cap(BSP_CAP_BATTERY_GAUGE)) {
+        percent = 0;
+        voltage_mv = 0;
+        return 0;
+    }
     const esp_err_t result = SendQuery("AT+GBAT=1\r\n");
     int64_t valid_until;
     {
@@ -549,7 +552,6 @@ int64_t BluetoothAudio_PollBattery(uint16_t& percent, uint16_t& voltage_mv) {
     }
     return valid_until;
 }
-#endif
 
 esp_err_t BluetoothAudio_SetPa(bool on) {
     return s_config.set_pa ? s_config.set_pa(on) : ESP_ERR_INVALID_STATE;

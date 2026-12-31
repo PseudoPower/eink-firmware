@@ -1,19 +1,70 @@
-# 公共应用构建：按Kconfig选择板型、后端及资源
-# 硬件配置来自 Kconfig；提前依赖扫描时只使用目标芯片确定依赖集合。
+# 公共应用构建：按 eink_bsp 板卡清单与 Kconfig 选择显示后端及资源
+set(_bsp_boards_dir "${PROJECT_DIR}/components/eink_bsp/boards")
+set(_legacy_bsp_boards "metalio_eink4_plus" "metalio_eink4" "metalio_eink4_lite")
+set(_bsp_active_board "")
+set(_bsp_display_driver "")
+set(_is_generic_bsp FALSE)
+
 if(CMAKE_BUILD_EARLY_EXPANSION)
-    if(IDF_TARGET STREQUAL "esp32s3")
+    if(DEFINED BSP_BOARD AND NOT "${BSP_BOARD}" STREQUAL ""
+       AND EXISTS "${_bsp_boards_dir}/${BSP_BOARD}/board.cmake")
+        set(_bsp_active_board "${BSP_BOARD}")
+        set(BSP_BOARD_TARGET "")
+        set(BSP_BOARD_DISPLAY_DRIVER "")
+        include("${_bsp_boards_dir}/${BSP_BOARD}/board.cmake")
+        set(_bsp_display_driver "${BSP_BOARD_DISPLAY_DRIVER}")
+        if(NOT BSP_BOARD IN_LIST _legacy_bsp_boards)
+            set(_is_generic_bsp TRUE)
+        endif()
+    endif()
+    if(_bsp_display_driver STREQUAL "ssd1677")
+        set(_board_ssd1677 TRUE)
+    elseif(_bsp_display_driver STREQUAL "epdiy")
+        set(_board_ssd1677 FALSE)
+    elseif(IDF_TARGET STREQUAL "esp32s3")
         set(_board_ssd1677 TRUE)
     elseif(IDF_TARGET STREQUAL "esp32s31")
         set(_board_ssd1677 FALSE)
     else()
         message(FATAL_ERROR "Unsupported hardware target: ${IDF_TARGET}")
     endif()
-elseif(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE OR CONFIG_BOARD_TYPE_METALIO_E_INK_4 OR CONFIG_BOARD_TYPE_METALIO_E_INK_4_GLOBAL)
-    set(_board_ssd1677 TRUE)
-elseif(CONFIG_BOARD_TYPE_METALIO_E_INK4_PLUS OR CONFIG_BOARD_TYPE_METALIO_E_INK4_PLUS_GLOBAL)
-    set(_board_ssd1677 FALSE)
 else()
-    message(FATAL_ERROR "Select a supported hardware board in Kconfig")
+    if(DEFINED BSP_BOARD AND NOT "${BSP_BOARD}" STREQUAL "")
+        set(_bsp_active_board "${BSP_BOARD}")
+    else()
+        file(GLOB _bsp_manifests CONFIGURE_DEPENDS "${_bsp_boards_dir}/*/board.cmake")
+        list(SORT _bsp_manifests)
+        foreach(_manifest IN LISTS _bsp_manifests)
+            get_filename_component(_bdir "${_manifest}" DIRECTORY)
+            get_filename_component(_bname "${_bdir}" NAME)
+            string(TOUPPER "${_bname}" _bupper)
+            if(CONFIG_BSP_BOARD_${_bupper})
+                set(_bsp_active_board "${_bname}")
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(NOT "${_bsp_active_board}" STREQUAL ""
+       AND EXISTS "${_bsp_boards_dir}/${_bsp_active_board}/board.cmake")
+        set(BSP_BOARD_TARGET "")
+        set(BSP_BOARD_DISPLAY_DRIVER "")
+        include("${_bsp_boards_dir}/${_bsp_active_board}/board.cmake")
+        set(_bsp_display_driver "${BSP_BOARD_DISPLAY_DRIVER}")
+    endif()
+    if(NOT CONFIG_METALIO_LEGACY_BOARD)
+        set(_is_generic_bsp TRUE)
+    endif()
+    if(_bsp_display_driver STREQUAL "ssd1677")
+        set(_board_ssd1677 TRUE)
+    elseif(_bsp_display_driver STREQUAL "epdiy")
+        set(_board_ssd1677 FALSE)
+    elseif(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE OR CONFIG_BOARD_TYPE_METALIO_E_INK_4 OR CONFIG_BOARD_TYPE_METALIO_E_INK_4_GLOBAL)
+        set(_board_ssd1677 TRUE)
+    elseif(CONFIG_BOARD_TYPE_METALIO_E_INK4_PLUS OR CONFIG_BOARD_TYPE_METALIO_E_INK4_PLUS_GLOBAL)
+        set(_board_ssd1677 FALSE)
+    else()
+        message(FATAL_ERROR "Select a supported hardware board in Kconfig")
+    endif()
 endif()
 
 # 所有板型共用的实现，每份源码只编译一次。
@@ -73,51 +124,83 @@ set(BOARD_FONT_FILE "${PROJECT_DIR}/main/assets/fonts/font.fontpack")
 set(BOARD_EMBED_FILES "")
 
 if(_board_ssd1677)
-    # 397：SPI 显示、CST816S 触摸与 USB UVC 摄像头。
-    set(BOARD_TARGET esp32s3)
-    if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
-        set(BOARD_TYPE metalio-e-ink4-lite)
+    # SPI SSD1677 显示后端（Metalio 397/397-lite 与非 Metalio 通用 SPI BSP 板）
+    if(NOT "${BSP_BOARD_TARGET}" STREQUAL "")
+        set(BOARD_TARGET "${BSP_BOARD_TARGET}")
     else()
-        set(BOARD_TYPE metalio-e-ink-4)
+        set(BOARD_TARGET esp32s3)
     endif()
-    set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/${BOARD_TYPE}")
-    set(BOARD_SRCS
-        "ui/common/drawing/adapter/ssd1677/lv_adapter_ssd1677.cc"
-        "ui/common/drawing/adapter/ssd1677/display_setup.cc"
-        "boards/common/input/buttons/gpio/gpio_button_input.cc"
-        "infra/ota/resources_upgrade.cc"
-    )
-    if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
-        list(APPEND BOARD_SRCS
-            "boards/common/io/uart_gpio/uart_gpio.cc"
-            "boards/metalio-e-ink4-lite/power_hw.cc"
-            "boards/metalio-e-ink4-lite/metalio_e_ink4_lite_board.cc"
+    if(_is_generic_bsp)
+        string(REPLACE "_" "-" BOARD_TYPE "${_bsp_active_board}")
+        set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/generic_board_config")
+        if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+            file(MAKE_DIRECTORY "${BOARD_CONFIG_DIR}")
+            configure_file(
+                "${CMAKE_CURRENT_LIST_DIR}/boards/common/board/generic_config.h"
+                "${BOARD_CONFIG_DIR}/config.h"
+                COPYONLY
+            )
+        endif()
+        set(BOARD_SRCS
+            "ui/common/drawing/adapter/ssd1677/lv_adapter_ssd1677.cc"
+            "ui/common/drawing/adapter/ssd1677/display_setup.cc"
+            "infra/ota/resources_upgrade.cc"
+            "boards/common/board/bsp_generic_board.cc"
+            "boards/common/power/topology/bsp_generic_power_hw.cc"
+        )
+        list(APPEND BOARD_INCLUDE_DIRS
+            "ui/common/drawing/adapter/ssd1677"
+            "${BOARD_CONFIG_DIR}"
+        )
+        set(BOARD_REQUIRES
+            esp_lvgl_port
         )
     else()
+        # 397：SPI 显示、CST816S 触摸与 USB UVC 摄像头。
+        if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
+            set(BOARD_TYPE metalio-e-ink4-lite)
+        else()
+            set(BOARD_TYPE metalio-e-ink-4)
+        endif()
+        set(BOARD_CONFIG_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/${BOARD_TYPE}")
+        set(BOARD_SRCS
+            "ui/common/drawing/adapter/ssd1677/lv_adapter_ssd1677.cc"
+            "ui/common/drawing/adapter/ssd1677/display_setup.cc"
+            "boards/common/input/buttons/gpio/gpio_button_input.cc"
+            "infra/ota/resources_upgrade.cc"
+        )
+        if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
+            list(APPEND BOARD_SRCS
+                "boards/common/io/uart_gpio/uart_gpio.cc"
+                "boards/metalio-e-ink4-lite/power_hw.cc"
+                "boards/metalio-e-ink4-lite/metalio_e_ink4_lite_board.cc"
+            )
+        else()
+            list(APPEND BOARD_SRCS
+                "boards/common/power/topology/eink4_power_hw.cc"
+                "boards/metalio-e-ink-4/metalio_e_ink_4_board.cc"
+            )
+        endif()
+        list(APPEND BOARD_INCLUDE_DIRS
+            "boards/common/camera/uvc"
+            "ui/common/drawing/adapter/ssd1677"
+            "boards/common/input/buttons/gpio"
+            "boards/${BOARD_TYPE}"
+        )
         list(APPEND BOARD_SRCS
-            "boards/common/power/topology/eink4_power_hw.cc"
-            "boards/metalio-e-ink-4/metalio_e_ink_4_board.cc"
+            boards/common/camera/uvc/usb_uvc_still.cc
+            boards/common/camera/uvc/uvc_still_camera.cc
+            boards/common/camera/uvc/capture_adapter.cc
+        )
+        list(APPEND BOARD_SRCS
+            boards/common/input/buttons/button.cc
+        )
+        set(BOARD_REQUIRES
+            esp_lvgl_port
+            usb_host_uvc
+            usb
         )
     endif()
-    list(APPEND BOARD_INCLUDE_DIRS
-        "boards/common/camera/uvc"
-        "ui/common/drawing/adapter/ssd1677"
-        "boards/common/input/buttons/gpio"
-        "boards/${BOARD_TYPE}"
-    )
-    list(APPEND BOARD_SRCS
-        boards/common/camera/uvc/usb_uvc_still.cc
-        boards/common/camera/uvc/uvc_still_camera.cc
-        boards/common/camera/uvc/capture_adapter.cc
-    )
-    list(APPEND BOARD_SRCS
-        boards/common/input/buttons/button.cc
-    )
-    set(BOARD_REQUIRES
-        esp_lvgl_port
-        usb_host_uvc
-        usb
-    )
     # 资源清单限定打包范围；仅差异图片保留在 compact，公共图片按名称复用。
     set(_compact_dir "${PROJECT_DIR}/main/assets/profiles/compact")
     file(STRINGS "${_compact_dir}/resources.list" _compact_resources)
@@ -218,7 +301,7 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
         message(FATAL_ERROR "Hardware/display backend configuration mismatch")
     endif()
 endif()
-if(CONFIG_PRODUCT_GLOBAL)
+if(CONFIG_PRODUCT_GLOBAL AND NOT _is_generic_bsp)
     if(CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE)
         set(BOARD_TYPE metalio-e-ink4-lite-global)
     elseif(_board_ssd1677)

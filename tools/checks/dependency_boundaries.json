@@ -105,17 +105,7 @@
     }
   },
   "board_macro_ratchet": {
-    "reason": "存量 CONFIG_BOARD_TYPE_* 与 CONFIG_DISPLAY_BACKEND_* 收敛基线；严禁新增，迁移清零后须移除对应条目直至归零。",
-    "files": {
-      "boards/common/audio/bluetooth/bluetooth_audio.cc": 4,
-      "boards/common/audio/bluetooth/bluetooth_audio.h": 1,
-      "sysmgmt/storage/user_config.cc": 1,
-      "ui/apps/settings/settings_frontlight_tab.cc": 3,
-      "ui/apps/settings/settings_test/settings_test_display_screen.cc": 3,
-      "ui/apps/settings/settings_test/settings_test_screens.cc": 1,
-      "ui/common/drawing/adapter/lv_adapter_display.h": 2,
-      "ui/common/drawing/rendering/epd_reader_aa.cc": 2,
-      "ui/common/drawing/rendering/wallpaper_frame.cc": 2
-    }
+    "reason": "main/ 中 CONFIG_BOARD_TYPE_* 与 CONFIG_DISPLAY_BACKEND_* 已全部清零；严禁新增回退。",
+    "files": {}
   }
 }

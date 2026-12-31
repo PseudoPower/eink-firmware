@@ -1,12 +1,14 @@
 #include "display_setup.h"
 #include "config.h"
+#include "drivers/display/ssd1677/epd_panel.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
+#include "ui/common/drawing/adapter/ssd1677/lv_adapter_ssd1677.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/runtime/haptic_feedback.h"
 #include "sysmgmt/power/policy/power_policy.h"
 
 void TouchInput_AfterWake(void) {
-    if (auto* disp = LVAdapterDisplay::Instance()) {
+    if (auto* disp = LvAdapterSsd1677::Instance()) {
         disp->KickTouchInput();
     }
 }
@@ -35,7 +37,7 @@ static bool DisplaySetup_OnTouchVirtualKeyEvent(const char* name, TouchVkEvent e
 
 Display* DisplaySetup_Create(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t panel_io,
                              esp_lcd_touch_handle_t touch, bool cellular_hardware) {
-    Display* display = new LVAdapterDisplay(panel, panel_io, touch, DISPLAY_WIDTH, DISPLAY_HEIGHT, cellular_hardware);
+    Display* display = new LvAdapterSsd1677(panel, panel_io, touch, DISPLAY_WIDTH, DISPLAY_HEIGHT, cellular_hardware);
 
     if (touch == nullptr) {
         return display;
@@ -48,9 +50,16 @@ Display* DisplaySetup_Create(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_hand
         {"vk_prev", TOUCH_VK_PREV_X, TOUCH_VK_PREV_Y, kBootLongPressMs},
         {"vk_next", TOUCH_VK_NEXT_X, TOUCH_VK_NEXT_Y, kBootLongPressMs},
     };
-    if (auto* disp = LVAdapterDisplay::Instance()) {
+    if (auto* disp = LvAdapterSsd1677::Instance()) {
         disp->RegisterTouchVirtualKeys(kTouchKeys, sizeof(kTouchKeys) / sizeof(kTouchKeys[0]),
                                        DisplaySetup_OnTouchVirtualKeyEvent, nullptr);
     }
     return display;
+}
+
+Display* DisplaySetup_CreateForBsp(bool cellular_hardware) {
+    esp_lcd_panel_io_handle_t panel_io = nullptr;
+    esp_lcd_panel_handle_t panel = nullptr;
+    EpdPanel_Init(&panel_io, &panel);
+    return DisplaySetup_Create(panel, panel_io, nullptr, cellular_hardware);
 }

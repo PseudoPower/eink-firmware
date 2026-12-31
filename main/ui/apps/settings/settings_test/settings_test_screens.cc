@@ -24,6 +24,7 @@
 #include "drivers/sensor/sc7a20h/sc7a20h.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "business/diagnostics/panel_vcom.h"
+#include "bsp_profile.h"
 #include "config.h"
 #include "infra/storage/sd_paths.h"
 #include "ui/apps/settings/settings_test/settings_test_audio.h"
@@ -410,11 +411,9 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
         bool charging = false;
         bool discharging = false;
         auto& gauge = BatteryGauge::GetInstance();
-        #if CONFIG_BOARD_TYPE_METALIO_E_INK4_LITE
-        const bool ok = gauge.GetCachedBatteryLevel(level, charging, discharging);
-        #else
-        const bool ok = gauge.GetBatteryLevel(level, charging, discharging);
-        #endif
+        const bool ok = !bsp_has_cap(BSP_CAP_BATTERY_GAUGE)
+                            ? gauge.GetCachedBatteryLevel(level, charging, discharging)
+                            : gauge.GetBatteryLevel(level, charging, discharging);
         char d[32];
         if (ok) {
             std::snprintf(d, sizeof(d), "%d%%", level);
@@ -427,7 +426,7 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
 
     {
         struct tm dt = {};
-        const bool ok = Pcf8563::GetInstance().GetTime(dt);
+        const bool ok = bsp_has_cap(BSP_CAP_RTC) && Pcf8563::GetInstance().GetTime(dt);
         char d[40] = {};
         if (ok) {
             std::snprintf(d, sizeof(d), "%04d-%02d-%02d %02d:%02d", dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday,
@@ -471,7 +470,7 @@ lv_obj_t* SettingsTestAutoScreen::Create() {
 
     {
         int ax = 0, ay = 0, az = 0;
-        const bool ok = Sc7a20h::GetInstance().ReadAccelMg(ax, ay, az);
+        const bool ok = bsp_has_cap(BSP_CAP_IMU) && Sc7a20h::GetInstance().ReadAccelMg(ax, ay, az);
         char d[48] = {};
         if (ok) {
             std::snprintf(d, sizeof(d), "%d,%d,%d mg", ax, ay, az);

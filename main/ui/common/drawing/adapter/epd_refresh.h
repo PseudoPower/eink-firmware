@@ -81,6 +81,8 @@ enum class EpdPattern : int {
     Text,     // 文字
     Dither,   // 抖点
 };
+
+inline constexpr int kEpdTestModeGc16 = -1;  // 后端中立清晰灰阶测试模式（EPDiy 映射 MODE_GC16）
 struct EpdRefreshStats {
     uint32_t submitted;        // 已提交次数
     uint32_t completed;        // 已完成次数
@@ -187,6 +189,9 @@ bool EpdTestRequest(EpdPattern pattern, int mode, bool clean = false, int repeat
 
 /** @brief 停止显示测试。 */
 void EpdTestStop();
+
+/** @brief 同步后端 1bpp 字形抗锯齿状态（无 1bpp AA 侧缓冲的后端为 no-op）。 */
+void EpdSetGlyphAa(bool enabled);
 
 // 滚动帧与收尾帧的波形由所选后端决定。
 

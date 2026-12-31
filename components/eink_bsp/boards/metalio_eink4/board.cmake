@@ -1,6 +1,7 @@
 # Pure-hardware board manifest for Metalio E-Ink4 (ESP32-S3, 3.97" SPI EPD)
 
 set(BSP_BOARD_TARGET "esp32s3")
+set(BSP_BOARD_DISPLAY_DRIVER "ssd1677")
 
 set(BSP_BOARD_SRCS
     "boards/metalio_eink4/board_profile.c"

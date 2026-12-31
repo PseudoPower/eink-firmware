@@ -6,6 +6,7 @@
 #include "ui/apps/settings/settings_frontlight_tab.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
+#include "bsp_profile.h"
 #include "config.h"
 #include "ui/common/drawing/adapter/epd_refresh.h"
 
@@ -138,15 +139,15 @@ static void RefreshOptions() {
             SettingsSetListRowCurrent(s_ui.full_refresh_counts[i], count == kEpdFullRefreshOptions[i]);
         }
     }
-    #if CONFIG_DISPLAY_BACKEND_EPDIY
-    const auto page_effect = EpdGetScreenEffect();
-    for (int i = 0; i < 2; ++i) {
-        if (s_ui.page_effects[i]) {
-            SettingsSetListRowCurrent(s_ui.page_effects[i],
-                                      page_effect == (i == 0 ? EpdEffect::Wipe : EpdEffect::None));
+    if (bsp_has_cap(BSP_CAP_DISPLAY_PAGE_WIPE)) {
+        const auto page_effect = EpdGetScreenEffect();
+        for (int i = 0; i < 2; ++i) {
+            if (s_ui.page_effects[i]) {
+                SettingsSetListRowCurrent(s_ui.page_effects[i],
+                                          page_effect == (i == 0 ? EpdEffect::Wipe : EpdEffect::None));
+            }
         }
     }
-    #endif
     RefreshDepth();
 }
 
@@ -178,7 +179,6 @@ static void OnFullRefreshCountClicked(lv_event_t* event) {
     RefreshOptions();
 }
 
-#if CONFIG_DISPLAY_BACKEND_EPDIY
 static void OnPageEffectClicked(lv_event_t* event) {
     const auto selected = reinterpret_cast<intptr_t>(lv_event_get_user_data(event)) == 0
                               ? EpdEffect::Wipe : EpdEffect::None;
@@ -187,7 +187,6 @@ static void OnPageEffectClicked(lv_event_t* event) {
     }
     RefreshOptions();
 }
-#endif
 
 static void OnLightOptionClicked(lv_event_t* event) {
     auto& light = Frontlight::GetInstance();
@@ -330,16 +329,16 @@ void SettingsDisplayTab_Build(lv_obj_t* page) {
     lv_obj_set_style_text_font(full_refresh_hint, UiFont(UiFontRole::Caption), 0);
     lv_obj_set_style_text_color(full_refresh_hint, UiColorForeground(), 0);
     lv_obj_clear_flag(full_refresh_hint, LV_OBJ_FLAG_CLICKABLE);
-    #if CONFIG_DISPLAY_BACKEND_EPDIY
-    auto* page_effect = SettingsCreateSection(page, LangString_SETTINGS_SCREEN_PAGE_EFFECT);
-    auto* page_effect_group = SettingsCreateListGroup(page_effect);
-    const char* page_effect_names[] = {LangString_SETTINGS_SCREEN_PAGE_WIPE,
-                                      LangString_SETTINGS_SCREEN_PAGE_DIRECT};
-    for (int i = 0; i < 2; ++i) {
-        s_ui.page_effects[i] = SettingsCreateListRow(page_effect_group, page_effect_names[i], "",
-                                                   OnPageEffectClicked, i, false);
+    if (bsp_has_cap(BSP_CAP_DISPLAY_PAGE_WIPE)) {
+        auto* page_effect = SettingsCreateSection(page, LangString_SETTINGS_SCREEN_PAGE_EFFECT);
+        auto* page_effect_group = SettingsCreateListGroup(page_effect);
+        const char* page_effect_names[] = {LangString_SETTINGS_SCREEN_PAGE_WIPE,
+                                           LangString_SETTINGS_SCREEN_PAGE_DIRECT};
+        for (int i = 0; i < 2; ++i) {
+            s_ui.page_effects[i] = SettingsCreateListRow(page_effect_group, page_effect_names[i], "",
+                                                         OnPageEffectClicked, i, false);
+        }
     }
-    #endif
     #if BOARD_HAS_VCOM
     auto* depth_section = SettingsCreateSection(page);
     SettingsCreateSectionTitle(depth_section, LangString_SETTINGS_SCREEN_BLACK_DEPTH_TITLE);

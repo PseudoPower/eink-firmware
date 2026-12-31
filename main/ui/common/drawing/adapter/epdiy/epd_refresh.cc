@@ -1204,6 +1204,9 @@ void EpdSetTestActive(bool active) {
 }
 
 bool EpdTestRequest(EpdPattern p, int mode, bool clean, int repeats) {
+    if (mode == kEpdTestModeGc16) {
+        mode = MODE_GC16;
+    }
     if (!worker || !test_active.load() || repeats < 1 || repeats > 20 || (p == EpdPattern::Gray && mode == MODE_DU) ||
         (mode != MODE_DU && mode != MODE_GL16 && mode != MODE_GC16)) {
         return false;
@@ -1226,6 +1229,8 @@ void EpdTestStop() {
     ++cancel_generation;
     stop_test.store(true);
 }
+
+void EpdSetGlyphAa(bool) {}
 
 void EpdSetUiScrolling(bool scrolling) {
     ui_scrolling.store(scrolling);

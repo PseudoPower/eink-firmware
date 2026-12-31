@@ -1,15 +1,9 @@
 #include "ui/apps/settings/settings_test/settings_test_display_screen.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
+#include "bsp_display.h"
 #include "config.h"
 #include "ui/common/drawing/adapter/epd_refresh.h"
-
-#if CONFIG_DISPLAY_BACKEND_EPDIY
-#include "drivers/display/epdiy/epdiy.h"
-
-#else
-static constexpr int MODE_GC16 = 0;
-#endif
 #include <cstring>
 #include "sysmgmt/power/policy/power_policy.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
@@ -104,21 +98,31 @@ static lv_obj_t* Label(lv_obj_t* parent, const char* text, int x, int y, int wid
     return label;
 }
 
+static bool DisplayHasNativeGray() {
+    if (bsp_display_t* disp = bsp_display_get();
+        disp != nullptr && disp->ops != nullptr && disp->ops->get_caps != nullptr) {
+        bsp_display_caps_t caps{};
+        disp->ops->get_caps(disp->ctx, &caps);
+        return caps.gray_levels > 2u;
+    }
+    return EpdGetFrameBuffer().bits_per_pixel > 1;
+}
+
 static void RunGray() {
     EpdSetTestActive(true);
     // 原生灰度路径在 GC16 前执行物理清屏，不使用 DU。
     bool ok = true;
-    #if CONFIG_DISPLAY_BACKEND_EPDIY
-    ok = EpdTestRequest(EpdPattern::Gray, MODE_GC16, true);
-    #else
-    s_pattern = 0;
-    if (s_preview) {
-        lv_obj_invalidate(s_preview);
+    if (DisplayHasNativeGray()) {
+        ok = EpdTestRequest(EpdPattern::Gray, kEpdTestModeGc16, true);
+    } else {
+        s_pattern = 0;
+        if (s_preview) {
+            lv_obj_invalidate(s_preview);
+        }
+        if (auto* display = LVAdapterDisplay::Instance()) {
+            display->RequestFullOnNextCommit();
+        }
     }
-    if (auto* display = LVAdapterDisplay::Instance()) {
-        display->RequestFullOnNextCommit();
-    }
-    #endif
     if (s_note) {
         lv_label_set_text(s_note, ok ? LangString_SETTINGS_DISPLAY_GRAY_HINT : LangString_SETTINGS_DISPLAY_BUSY);
     }
@@ -172,17 +176,17 @@ lv_obj_t* SettingsTestDisplayScreen::Create() {
            mono ? (content_w - 12) / 2 : 300, [](lv_event_t*) {
                EpdSetTestActive(true);
                bool ok = true;
-               #if CONFIG_DISPLAY_BACKEND_EPDIY
-               ok = EpdTestRequest(EpdPattern::Dither, MODE_GC16, true);
-               #else
-        s_pattern = 1;
-        if (s_preview) {
-            lv_obj_invalidate(s_preview);
-        }
-        if (auto* display = LVAdapterDisplay::Instance()) {
-            display->RequestFullOnNextCommit();
-        }
-               #endif
+               if (DisplayHasNativeGray()) {
+                   ok = EpdTestRequest(EpdPattern::Dither, kEpdTestModeGc16, true);
+               } else {
+                   s_pattern = 1;
+                   if (s_preview) {
+                       lv_obj_invalidate(s_preview);
+                   }
+                   if (auto* display = LVAdapterDisplay::Instance()) {
+                       display->RequestFullOnNextCommit();
+                   }
+               }
                if (s_note)
                    lv_label_set_text(s_note,
                                      ok ? LangString_SETTINGS_DISPLAY_DITHER_HINT : LangString_SETTINGS_DISPLAY_BUSY);

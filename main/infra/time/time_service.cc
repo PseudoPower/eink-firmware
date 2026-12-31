@@ -3,6 +3,7 @@
 #include <mutex>
 #include <sys/time.h>
 #include <esp_log.h>
+#include "bsp_profile.h"
 #include "time_service.h"
 #include "drivers/rtc/pcf8563/pcf8563.h"
 #include "infra/network/time/ntp_server.h"
@@ -49,6 +50,9 @@ static void EnsureClockAutoLocked() {
 }
 
 static bool StoreRtcLocked() {
+    if (!bsp_has_cap(BSP_CAP_RTC)) {
+        return false;
+    }
     auto& rtc = Pcf8563::GetInstance();
     time_t now = time(nullptr);
     struct tm utc = {};
@@ -70,6 +74,9 @@ static bool StoreRtcLocked() {
 }
 
 bool TimeServiceRestoreRtc() {
+    if (!bsp_has_cap(BSP_CAP_RTC)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(s_clock_mutex);
     auto& rtc = Pcf8563::GetInstance();
     struct tm rtc_tm = {};

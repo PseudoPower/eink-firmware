@@ -6,6 +6,23 @@
 
 #define BSP_MAX_QUIESCE_HOOKS 4
 
+#if defined(__GNUC__) || defined(__clang__)
+#define BSP_BUS_WEAK __attribute__((weak))
+#else
+#define BSP_BUS_WEAK
+#endif
+
+/* Weak no-op defaults for boards without a shared/peripheral I2C bus. */
+BSP_BUS_WEAK esp_err_t bsp_bus_i2c_flash_acquire(void) {
+    return ESP_OK;
+}
+
+BSP_BUS_WEAK void bsp_bus_i2c_flash_release(void) {}
+
+BSP_BUS_WEAK bool bsp_bus_i2c_is_held_by_current_task(void) {
+    return false;
+}
+
 typedef struct {
     bsp_bus_quiesce_hook_fn_t fn;
     void *ctx;

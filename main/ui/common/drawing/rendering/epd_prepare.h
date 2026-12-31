@@ -143,6 +143,9 @@ static inline __attribute__((always_inline)) uint8_t EpdRevealPixel(unsigned old
     }
 }
 
+#ifndef BOARD_DISPLAY_GRAY_GAMMA
+#define BOARD_DISPLAY_GRAY_GAMMA 2.0
+#endif
 static_assert(BOARD_DISPLAY_GRAY_GAMMA > 0);
 inline constexpr auto kEpdOutputL8 = [] {
     std::array<uint8_t, 256> table{};

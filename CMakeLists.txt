@@ -82,7 +82,13 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_board_defaults
 execute_process(COMMAND "${PYTHON}" "${_board_sync}" sync
     --config "${_board_sdkconfig}" --state "${_board_state}" ${_board_defaults}
     COMMAND_ERROR_IS_FATAL ANY)
-if(IDF_TARGET STREQUAL "esp32s3")
+if(DEFINED BSP_BOARD AND NOT "${BSP_BOARD}" STREQUAL ""
+   AND NOT BSP_BOARD STREQUAL "metalio_eink4"
+   AND NOT BSP_BOARD STREQUAL "metalio_eink4_lite"
+   AND NOT BSP_BOARD STREQUAL "metalio_eink4_plus")
+    string(REPLACE "_" "-" _generic_project_name "${BSP_BOARD}")
+    project(${_generic_project_name})
+elseif(IDF_TARGET STREQUAL "esp32s3")
     if(_lite_selected)
         project(Metalio-E-Ink4-Lite)
     else()
@@ -182,10 +188,12 @@ else()
 endif()
 
 if(CONFIG_DISPLAY_BACKEND_SSD1677)
-    set(_uvc_fix "${PROJECT_SOURCE_DIR}/patches/usb_host_uvc")
-    idf_component_get_property(_uvc_dir espressif__usb_host_uvc COMPONENT_DIR)
-    configure_file("${_uvc_fix}/uvc_descriptor_parsing.c" "${_uvc_dir}/uvc_descriptor_parsing.c" COPYONLY)
-    configure_file("${_uvc_fix}/uvc_idf_version_priv.h" "${_uvc_dir}/private_include/uvc_idf_version_priv.h" COPYONLY)
+    if(TARGET idf::espressif__usb_host_uvc)
+        set(_uvc_fix "${PROJECT_SOURCE_DIR}/patches/usb_host_uvc")
+        idf_component_get_property(_uvc_dir espressif__usb_host_uvc COMPONENT_DIR)
+        configure_file("${_uvc_fix}/uvc_descriptor_parsing.c" "${_uvc_dir}/uvc_descriptor_parsing.c" COPYONLY)
+        configure_file("${_uvc_fix}/uvc_idf_version_priv.h" "${_uvc_dir}/private_include/uvc_idf_version_priv.h" COPYONLY)
+    endif()
     get_filename_component(_asset_name "${XINGZHI_BOARD_ASSET_DIR}" NAME)
     add_custom_target(attach_ota_resources ALL
         COMMAND ${PYTHON} "${PROJECT_SOURCE_DIR}/tools/assets/attach_upgrade_resources.py"

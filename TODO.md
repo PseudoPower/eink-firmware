@@ -82,24 +82,24 @@
   - **调用红线**：业务与 UI 层只通过 `bsp_board_get_profile()`、`bsp_has_cap()`、`bsp_display_get()->ops->get_caps()` 等能力查询分支，不再直接出现 `#if CONFIG_BOARD_TYPE_*` 或 `#if CONFIG_DISPLAY_BACKEND_*`。
 
 ### 第一步：仓内硬隔离具体拆分清单
-- [ ] **建立 `components/eink_bsp/` 组件骨架与纯 C11 契约头文件**：
+- [x] **建立 `components/eink_bsp/` 组件骨架与纯 C11 契约头文件**（Wave 5.1）：
   - 落地 `include/{bsp_types.h,bsp_profile.h,bsp_display.h,bsp_input.h,bsp_power.h}` 及可选扩展 `include/{bsp_frontlight.h,bsp_storage.h}`，严格对齐 [docs/eink-bsp-contract.md](docs/eink-bsp-contract.md)（Host 无 IDF `-std=c11 -Wpedantic -Werror` 与 C++20 语法自检通过）；
   - 将产品级默认值（阅读字号、页边距、默认语言、AP SSID、USB 厂商名、云服务配置）从 `main/boards/*/config.h` 迁回 `main/`，让板卡档案仅保留纯硬件事实与能力位图。
-- [ ] **改造构建系统，消除 `CMakeLists.txt` 二元硬分支**：
-  - 把 `main/CMakeLists.txt` 中 `if(_board_ssd1677) ... else() ...` 拆分为 `components/eink_bsp/Kconfig` + 每板独立的 `boards/<board>/board.cmake`（适配 `CMAKE_BUILD_EARLY_EXPANSION` 两阶段组件依赖展开，含 `LDFRAGMENTS` 与 `SOC_HOOKS`），并让 `build_board.py` 自动发现板卡；
+- [x] **改造构建系统，消除 `CMakeLists.txt` 二元硬分支**（Wave 5.2 & 5.4）：
+  - 把 `main/CMakeLists.txt` 中 `if(_board_ssd1677) ... else() ...` 拆分为 `components/eink_bsp/Kconfig` + 每板独立的 `boards/<board>/board.cmake`（适配 `CMAKE_BUILD_EARLY_EXPANSION` 两阶段组件依赖展开，含 `LDFRAGMENTS` 与 `SOC_HOOKS`），并让 `build_board.py` 自动发现任意非 Metalio 板卡；
   - 给 `BOARD_COMMON_SRCS` 瘦身，把 Metalio 专属芯片驱动（`cx25601n`、`bq27220_soc`、`pcf8563`、`sc7a20h`、`tca9555/pca9555`、`cst816s/ft6336u`）改为仅由使用它们的 `board.cmake` 显式引入，做到未选中的驱动零编译。
-- [ ] **拆分「产品功能宏」与「硬件能力查询」**：
-  - 清理散落在 `settings_screen.cc`、`book_settings_sheet.cc`、`weread_screen.cc`、`epd_reader_aa.cc`、`wallpaper_frame.cc` 等业务 UI 中的 `#if CONFIG_METALIO_READER` / `CONFIG_METALIO_LINKUI` / `CONFIG_DISPLAY_BACKEND_SSD1677` / `CONFIG_DISPLAY_BACKEND_EPDIY`，替换为语义化产品开关或 `bsp_has_cap()` / `bsp_display_caps_t` 运行时能力查询。
-- [ ] **迁出核心硬件子系统到 `components/eink_bsp/`**：
+- [x] **拆分「产品功能宏」与「硬件能力查询」**（Wave 5.3 & 5.4）：
+  - 清理散落在 `settings_screen.cc`、`book_settings_sheet.cc`、`weread_screen.cc`、`epd_reader_aa.cc`、`wallpaper_frame.cc`、`user_config.cc`、`settings_frontlight_tab.cc`、`settings_test_*`、`bluetooth_audio.*`、`lv_adapter_display.h` 等处的全部 `#if CONFIG_BOARD_TYPE_*` / `#if CONFIG_DISPLAY_BACKEND_*`，替换为运行时 `bsp_has_cap()` / `bsp_display_caps_t` 能力查询与后端中立 `LVAdapterDisplay` 接口（`board_macro_ratchet` 0/0 清零）。
+- [x] **迁出核心硬件子系统到 `components/eink_bsp/`**（Wave 5.2–5.4）：
   - **Bus & SoC**：将 `shared_i2c_bus` / `peripheral_i2c_bus` / `i2c_critical.lf` 与 `s31_sleep_sdk.cmake` 下沉至 `components/eink_bsp/{drivers/bus,soc/esp32s31}/`，暴露 `bsp_bus_quiesce_for_flash()` 供 `main/` `FlashAccessGuard` 维持 `Flash -> I2C -> NVS` 锁序；
   - **Display**：将 `main/boards/common/display/{ssd1677,epdiy}/` 下沉为 `bsp_display_ops_t` 后端实现（统一 `I1/I4/L8` 极性与默认竖屏坐标系，内置 DC 平衡/黑平衡）；刷新策略（周期全刷、翻页效果）、VCOM NVS 持久化与渲染桥接留在 `main/`；
   - **Input**：将 GPIO/IO 扩展器按键、`cst816s`/`ft6336u` 触控与盖板屏外虚拟键坐标转换下沉为 `bsp_input_ops_t`（对齐面板默认竖屏坐标系，消除 `book_vk.cc` 等处的板卡坐标硬编码，不泄漏越界触点）；手势识别与 BLE 翻页器留在 `main/`；
   - **Power**：将 `power_hw` 剥离功放/蜂窝/蓝牙/网络业务回调后下沉为 `bsp_power_ops_t`（含 `sleep_cancelled` 回调、`prepare_power_off` 与 `power_off` 拆分），并用 ESP-IDF SoC 能力宏（`SOC_PM_SUPPORT_EXT1_WAKEUP` / `SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP`）兼容跨芯片（S3/S31/C3/C6）；
   - **Frontlight & Storage**：将纯硬件前光 PWM 与 SDMMC/SDSPI 块设备挂载、停放及 TinyUSB MSC 切出为 `bsp_frontlight_ops_t` 与 `bsp_storage_ops_t`（`SdAccessTransaction` 与 `--wrap` 留在 `main/`）；
-  - **Board 基类瘦身**：将 `main/boards/common/board/board.h` 中音频、摄像头、蜂窝、震动、前光、触控改为可选能力接口（无对应硬件默认 no-op/`nullptr`），或随原厂清理一并退役。
-- [ ] **补上边界防回退检查与第一块非 Metalio 验证板**：
-  - 扩展 `tools/checks/check_dependencies.py`：禁止 `components/eink_bsp/` 反向依赖 `main/`、`lvgl`、`external/`、`nvs*`、`esp_wifi*`、`esp_http*`、`esp_bt*` 及产品宏；锁定 `main/` 中板型/屏控宏上限并清零；加入 Host 纯 C11/C++20 头文件语法门禁；
-  - 用一块常见非 Metalio ESP32-S3 SPI 墨水屏板（如 Waveshare 3.97 / X4 Pro / Seeed Sticky）做只增 `boards/<new-board>/`、不改 `main/` 的多板编译与点亮验证。
+  - **Board 基类瘦身**：将 `main/boards/common/board/board.h` 中音频、摄像头、蜂窝、震动、前光、触控改为可选能力接口（默认 no-op/`nullptr`），并落地通用能力驱动 `BspGenericBoard`。
+- [x] **补上边界防回退检查与第一块非 Metalio 验证板**（Wave 5.4；470/397 与 `generic_s3_spi_epd` 实机点亮均保持 **`待实机验证`**）：
+  - 扩展 `tools/checks/check_dependencies.py`：禁止 `components/eink_bsp/` 反向依赖 `main/`、`lvgl`、`external/`、`nvs*`、`esp_wifi*`、`esp_http*`、`esp_bt*` 及产品宏（0 例外）；`main/` 中板型/屏控宏已归零（0/0 across 0 files）；Host 纯 C11/C++20 头文件语法门禁通过；
+  - 落地首块非 Metalio ESP32-S3 3.97" SPI 验证板 `components/eink_bsp/boards/generic_s3_spi_epd/`（零 I2C/IO 扩展器/充电/电量计/RTC/IMU/触控/前光/EPDiy），完成 6 目标洁净构建与静态符号验收（实机点亮与硬件回归：**`待实机验证`**）。
 
 ### 第二步：何时抽为独立 `eink-bsp` 仓库（按需触发）
 满足以下任一条件时，通过 `git subtree split -P components/eink_bsp` 独立建仓，主仓通过 `idf_component.yml` 或 submodule 接入（业务代码零改动）：

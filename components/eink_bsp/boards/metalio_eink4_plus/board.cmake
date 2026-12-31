@@ -1,6 +1,7 @@
 # Pure-hardware board manifest for Metalio E-Ink4-Plus (ESP32-S31, 4.7" parallel EPD)
 
 set(BSP_BOARD_TARGET "esp32s31")
+set(BSP_BOARD_DISPLAY_DRIVER "epdiy")
 
 set(BSP_BOARD_SRCS
     "boards/metalio_eink4_plus/board_profile.c"

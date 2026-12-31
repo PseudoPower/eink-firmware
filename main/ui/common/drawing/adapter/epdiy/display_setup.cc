@@ -25,3 +25,7 @@ void DisplaySetup_SetSystemReady(Display* display) {
     }
     static_cast<LvAdapterEpdiy*>(display)->SetSystemReady();
 }
+
+Display* DisplaySetup_CreateForBsp(bool cellular_hardware) {
+    return DisplaySetup_Create(cellular_hardware);
+}

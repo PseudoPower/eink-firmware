@@ -83,6 +83,10 @@ static bool s_wallpaper_loading_shown = false;
 
 LvAdapterSsd1677* LvAdapterSsd1677::instance_ = nullptr;
 
+LVAdapterDisplay* LVAdapterDisplay::Instance() {
+    return LvAdapterSsd1677::Instance();
+}
+
 #pragma pack(push, 1)
 
 struct LvAdapterSsd1677A2i1Header {
@@ -3190,6 +3194,18 @@ bool EpdTestRequest(EpdPattern, int, bool, int) {
 }
 
 void EpdTestStop() {}
+
+void EpdSetGlyphAa(bool enabled) {
+    epd_i1_glyph_set_aa(enabled ? 1 : 0);
+}
+
+EpdEffect EpdGetScreenEffect() {
+    return EpdEffect::None;
+}
+
+bool EpdSetScreenEffect(EpdEffect effect) {
+    return effect == EpdEffect::None;
+}
 
 bool EpdSetVcomMv(int) {
     return false;
