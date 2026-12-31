@@ -389,6 +389,7 @@ struct WeReadScreenRuntime {
     uint32_t               last_perf_ch = UINT32_MAX;
     uint32_t               last_perf_page = UINT32_MAX;
     uint64_t               last_perf_doc_gen = 0ull;
+    uint32_t               last_logged_ch_fail_count = 0u;
 
     std::atomic<bool>      wake_queued{false};
     bool                   suspended = false;
@@ -592,6 +593,18 @@ bool TryResumeShellFromStandby(WeReadScreenRuntime *rt, bool user_initiated) {
 void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt) {
     if (rt == nullptr || rt->core == nullptr || rt->suspended) {
         return;
+    }
+    if (rt->wra_prov_ctx != nullptr) {
+        wra_provider_stats_t wra_st{};
+        weread_provider_get_stats(rt->wra_prov_ctx, &wra_st);
+        if (wra_st.chapter_fail_count != rt->last_logged_ch_fail_count) {
+            rt->last_logged_ch_fail_count = wra_st.chapter_fail_count;
+            ESP_LOGW(kTag, "chapter materialize failed: uid=%u wr_err=%d (%s) total_fails=%u",
+                     static_cast<unsigned>(wra_st.last_chapter_fail_uid),
+                     static_cast<int>(wra_st.last_chapter_fail_wr_err),
+                     wr_err_str(static_cast<wr_err_t>(wra_st.last_chapter_fail_wr_err)),
+                     static_cast<unsigned>(wra_st.chapter_fail_count));
+        }
     }
     ibr_core_stats_t st{};
     ibr_core_get_stats(rt->core, &st);
