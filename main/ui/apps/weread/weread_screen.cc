@@ -14,7 +14,11 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <lvgl.h>
+#include <ssid_manager.h>
+#include <wifi_station.h>
 
 #include "bsp_display.h"
 #include "bsp_profile.h"
@@ -192,6 +196,10 @@ struct Esp32HttpTransport {
 };
 
 Esp32HttpTransport *g_active_transport = nullptr;
+std::atomic<int64_t> g_net_wake_backoff_until_us{0};
+
+constexpr int64_t kNetWakeTimeoutUs = 8LL * 1000LL * 1000LL;
+constexpr int64_t kNetWakeBackoffUs = 15LL * 1000LL * 1000LL;
 
 /* Field diagnostics: one line per HTTPS request (path only, query stripped so no
  * tokens/vids are logged). grep "WeReadNet".
@@ -248,20 +256,60 @@ wr_err_t WraBackendHttpRequest(void *backend_ctx,
     if (tr == nullptr || tr->wr_hal.http_request == nullptr) {
         return WR_ERR_HTTP;
     }
+    if (tr->cancelled.load(std::memory_order_acquire)) {
+        return WR_ERR_ABORTED;
+    }
     char path[96];
     NetPathForLog(req != nullptr ? req->url : nullptr, path, sizeof(path));
     const char *method = (req != nullptr && req->method == WR_HTTP_POST) ? "POST" : "GET";
     const int64_t t_net0 = esp_timer_get_time();
-    if (!Board::GetInstance().IsNetworkReady()) {
-        if (!Board::GetInstance().IsWifiConfigMode()) {
-            (void)Board::GetInstance().EnsureNetworkReady(8000);
+
+    PowerNeedHold net_hold(PowerNeed::ForegroundNetwork);
+    auto &board = Board::GetInstance();
+    if (!board.IsNetworkReady()) {
+        const bool is_foreground_path =
+            std::strncmp(path, "/book/chapterdownload", 21) == 0 ||
+            std::strncmp(path, "/book/chapterInfos", 18) == 0 ||
+            std::strncmp(path, "/login", 6) == 0 ||
+            std::strncmp(path, "/wxticket", 9) == 0 ||
+            std::strncmp(path, "/connect/", 9) == 0;
+        const int64_t backoff_until = g_net_wake_backoff_until_us.load(std::memory_order_acquire);
+        if (board.IsWifiConfigMode() || !WifiStation::GetInstance().IsUserEnabled() ||
+            (!is_foreground_path && t_net0 < backoff_until)) {
+            ESP_LOGW("WeReadNet", "%s %s offline skip wait_ms=0", method, path);
+            return WR_ERR_HTTP;
         }
-        if (!Board::GetInstance().IsNetworkReady()) {
+        const int64_t deadline = t_net0 + kNetWakeTimeoutUs;
+        while (!board.IsNetworkReady() && !tr->cancelled.load(std::memory_order_acquire)) {
+            const int64_t rem_ms = (deadline - esp_timer_get_time()) / 1000;
+            if (rem_ms <= 0) {
+                break;
+            }
+            const int slice_ms = static_cast<int>(std::min<int64_t>(rem_ms, 500));
+            if (board.EnsureNetworkReady(slice_ms)) {
+                break;
+            }
+            if (!WifiStation::GetInstance().IsUserEnabled() || board.IsWifiConfigMode()) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (tr->cancelled.load(std::memory_order_acquire)) {
+            if (!board.IsNetworkReady()) {
+                board.PauseNetworkIfNotReady();
+            }
+            return WR_ERR_ABORTED;
+        }
+        if (!board.IsNetworkReady()) {
+            board.PauseNetworkIfNotReady();
+            g_net_wake_backoff_until_us.store(esp_timer_get_time() + kNetWakeBackoffUs,
+                                              std::memory_order_release);
             ESP_LOGW("WeReadNet", "%s %s offline wait_ms=%lld", method, path,
                      static_cast<long long>((esp_timer_get_time() - t_net0) / 1000));
             return WR_ERR_HTTP;
         }
     }
+    g_net_wake_backoff_until_us.store(0, std::memory_order_release);
     const int64_t t_req0 = esp_timer_get_time();
     NetRequestCounter counter{on_header, on_body, cb_ctx, 0u};
     const wr_err_t err = tr->wr_hal.http_request(
@@ -663,7 +711,21 @@ int8_t PalSysBatteryPercent(void * /*ctx*/) {
 
 bool PalSysNetworkOnline(void * /*ctx*/) {
     auto &board = Board::GetInstance();
-    return !board.IsWifiConfigMode() && board.IsNetworkReady();
+    if (board.IsWifiConfigMode()) {
+        return false;
+    }
+    if (board.IsNetworkReady()) {
+        return true;
+    }
+    /* In AppIdle, PowerPolicy pauses STA radio (IsLpPaused() == true) while
+     * keeping credentials/netif intact; WraBackendHttpRequest() wakes Wi-Fi on
+     * demand via PowerNeed::ForegroundNetwork + EnsureNetworkReady(). Report
+     * online whenever Wi-Fi is user-enabled with saved credentials so uncached
+     * chapter loads and sync jobs actually reach WraBackendHttpRequest(). */
+    if (!WifiStation::GetInstance().IsUserEnabled()) {
+        return false;
+    }
+    return !SsidManager::GetInstance().GetSsidList().empty();
 }
 
 void PalSysOpenNetworkSettings(void * /*ctx*/) {
@@ -1030,6 +1092,7 @@ void OnLeaveScreen() {
 lv_obj_t *WeReadScreen::Create() {
     PowerCpuWorkHold cpu_work;
     const int64_t t_create_start = esp_timer_get_time();
+    g_net_wake_backoff_until_us.store(0, std::memory_order_release);
     s_lifecycle.Unbind();
     DestroyRuntime();
     ScreenSetIsHome(false);
