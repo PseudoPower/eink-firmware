@@ -36,7 +36,7 @@ constexpr size_t kGlyphScratchDim = 128u;
 constexpr size_t kGlyphScratchHalf = kGlyphScratchDim * kGlyphScratchDim; /* 16 KiB */
 constexpr size_t kGlyphScratchBytes = kGlyphScratchHalf * 2u;             /* 32 KiB: draw + unpack */
 constexpr size_t kScratchTaskSlots = 3u;
-constexpr size_t kMaxVectorSlots = 8u;
+constexpr size_t kMaxVectorSlots = 3u;
 
 /* Ensure single_fontpack.py retains 25@2 & 30@2 glyphs for all ibreader,
  * ibr_ui_lvgl, and weread-app declarative UI labels on 470-reader-single builds. */
@@ -124,6 +124,14 @@ struct VectorFaceSlot {
     FaceWrap    wrap{};
 };
 
+struct BookFaceCacheEntry {
+    uint16_t         want_px = 0u;
+    bool             bold = false;
+    const rd_face_t *face = nullptr;
+};
+
+constexpr size_t kBookFaceCacheSlots = 4u;
+
 }  // namespace
 
 struct ibr_pal_font_esp32_s {
@@ -131,6 +139,15 @@ struct ibr_pal_font_esp32_s {
     uint32_t          tick = 0u;
     std::atomic<bool> sd_suspended{false};
     bool              owns_book_ef = false;
+
+    /* ibreader-owned rendering prefs (from /sdcard/ibreader/ibreader.conf) */
+    std::atomic<bool>    antialias{false};
+    std::atomic<uint8_t> aa_strength{1u};
+    std::string          font_file_override;
+    uint16_t             active_font_size_px = 0u;
+    std::atomic<uint32_t> resolve_epoch{1u};
+    BookFaceCacheEntry   resolve_cache[kBookFaceCacheSlots]{};
+    uint32_t             resolve_cache_epoch = 0u;
 
     FaceWrap       ui_small{};
     FaceWrap       ui_normal{};
@@ -200,25 +217,28 @@ int16_t FaceMeasureAdvance(void *raw_ctx, uint32_t codepoint) {
 }
 
 /* Coverage remap equivalent to page_text_raster: mono => any coverage is ink;
- * antialias => darken gray edges by aa_strength (FinishTextRaster). */
-const uint8_t *ReaderInkLut() {
+ * antialias => darken gray edges by aa_strength (FinishTextRaster).
+ * Uses ibreader's own antialias / aa_strength settings from ibreader.conf. */
+const uint8_t *ReaderInkLut(const ibr_pal_font_esp32_t *p) {
     static uint8_t s_lut[2][3][256];
     static std::atomic<bool> s_ready{false};
     if (!s_ready.load(std::memory_order_acquire)) {
         for (int strength = 0; strength < 3; ++strength) {
             for (int a = 0; a < 256; ++a) {
                 s_lut[0][strength][a] = a != 0 ? 255u : 0u;
-                int p = 255 - a;
-                if (p != 0 && p != 255) {
-                    p -= p * (2 - strength) * 2 / 5;
+                int p_val = 255 - a;
+                if (p_val != 0 && p_val != 255) {
+                    p_val -= p_val * (2 - strength) * 2 / 5;
                 }
-                s_lut[1][strength][a] = static_cast<uint8_t>(255 - p);
+                s_lut[1][strength][a] = static_cast<uint8_t>(255 - p_val);
             }
         }
         s_ready.store(true, std::memory_order_release);
     }
-    const int aa = BookReaderPrefsAntialias() != 0 ? 1 : 0;
-    const int strength = std::clamp(BookReaderPrefsTextValue(BookTextOption::AaStrength), 0, 2);
+    const int aa = (p != nullptr && p->antialias.load(std::memory_order_relaxed)) ? 1 : 0;
+    const int strength = (p != nullptr)
+                       ? std::clamp<int>(p->aa_strength.load(std::memory_order_relaxed), 0, 2)
+                       : 1;
     return s_lut[aa][strength];
 }
 
@@ -321,7 +341,7 @@ bool FaceGetGlyph(void *raw_ctx, uint32_t codepoint, rd_glyph_t *out) {
     /* Match the local reader's glyph weight (page_text_raster.cc): ibreader blends
      * coverage linearly and later thresholds at ~50%, which drops thin CJK strokes. */
     {
-        const uint8_t *lut = ReaderInkLut();
+        const uint8_t *lut = ReaderInkLut(w->parent);
         uint8_t *dst = unpack_mem;
         for (uint16_t y = 0u; y < gdsc.box_h; ++y) {
             const uint8_t *s = a8_ptr + static_cast<size_t>(y) * a8_stride;
@@ -496,8 +516,11 @@ const rd_face_t *ResolveVectorFace(ibr_pal_font_esp32_t *p, const char *path,
         }
     }
     auto &sl = p->vec_slots[victim];
-    if (sl.in_use && sl.ttf != nullptr) {
-        TtfRuntimeClose(sl.ttf);
+    if (sl.in_use) {
+        p->resolve_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        if (sl.ttf != nullptr) {
+            TtfRuntimeClose(sl.ttf);
+        }
     }
     sl.in_use   = true;
     sl.is_rom   = is_rom;
@@ -527,10 +550,13 @@ const rd_face_t *ResolveUiFont(void *raw_ctx, const rd_text_style_t *style) {
 }
 
 /* Log the selected reader face once per change (kind/size/aa) for field diagnostics. */
-const rd_face_t *LogBookFace(const rd_face_t *face, const char *kind, uint16_t want_px) {
+const rd_face_t *LogBookFace(const ibr_pal_font_esp32_t *p, const rd_face_t *face,
+                             const char *kind, uint16_t want_px) {
     static std::atomic<uint32_t> s_last_sig{0u};
-    const int aa = BookReaderPrefsAntialias() != 0 ? 1 : 0;
-    const int strength = std::clamp(BookReaderPrefsTextValue(BookTextOption::AaStrength), 0, 2);
+    const int aa = (p != nullptr && p->antialias.load(std::memory_order_relaxed)) ? 1 : 0;
+    const int strength = (p != nullptr)
+                       ? std::clamp<int>(p->aa_strength.load(std::memory_order_relaxed), 0, 2)
+                       : 1;
     /* Size is deliberately excluded: headings resolve larger faces on every layout. */
     const uint32_t sig = static_cast<uint32_t>(static_cast<uint8_t>(kind[0])) |
                          (static_cast<uint32_t>(static_cast<uint8_t>(kind[1])) << 8) |
@@ -544,23 +570,74 @@ const rd_face_t *LogBookFace(const rd_face_t *face, const char *kind, uint16_t w
     return face;
 }
 
+void CacheBookFace(ibr_pal_font_esp32_t *p, uint16_t want, bool bold, uint32_t epoch,
+                   const rd_face_t *face) {
+    if (p == nullptr || face == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(p->lock);
+    if (p->resolve_epoch.load(std::memory_order_acquire) != epoch) {
+        return;
+    }
+    if (p->resolve_cache_epoch != epoch) {
+        for (size_t i = 0u; i < kBookFaceCacheSlots; ++i) {
+            p->resolve_cache[i] = BookFaceCacheEntry{};
+        }
+        p->resolve_cache_epoch = epoch;
+    }
+    for (size_t i = 0u; i < kBookFaceCacheSlots; ++i) {
+        if (p->resolve_cache[i].face == nullptr ||
+            (p->resolve_cache[i].want_px == want && p->resolve_cache[i].bold == bold)) {
+            p->resolve_cache[i] = {want, bold, face};
+            return;
+        }
+    }
+    p->resolve_cache[0] = {want, bold, face};
+}
+
 const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
     auto *p = static_cast<ibr_pal_font_esp32_t *>(raw_ctx);
     if (p == nullptr) {
         return nullptr;
     }
     const uint16_t want = (style != nullptr && style->size_px > 0u) ? style->size_px : 28u;
+    const bool bold = (style != nullptr) && ((style->flags & RD_STYLE_BOLD) != 0u);
+    const uint32_t epoch = p->resolve_epoch.load(std::memory_order_acquire);
+
+    /* Fast cache hit: avoids RomFontQuery() + snprintf() + std::string checks on every line. */
+    {
+        std::lock_guard<std::mutex> guard(p->lock);
+        if (p->resolve_cache_epoch == epoch) {
+            for (size_t i = 0u; i < kBookFaceCacheSlots; ++i) {
+                const auto &ce = p->resolve_cache[i];
+                if (ce.face != nullptr && ce.want_px == want && ce.bold == bold) {
+                    return ce.face;
+                }
+            }
+        }
+    }
+
     const lv_font_t *fallback_lv = p->ui_normal.render_font;
 
-    BookReaderPrefsEnsureLoaded();
-    const char *pref_file = BookReaderPrefsFontFile();
+    /* Prefer explicit font_file from ibreader.conf; when empty, fall back to device font pref. */
+    std::string pref_copy;
+    {
+        std::lock_guard<std::mutex> guard(p->lock);
+        pref_copy = p->font_file_override;
+    }
+    const char *pref_file = pref_copy.empty() ? nullptr : pref_copy.c_str();
+    if (pref_file == nullptr) {
+        BookReaderPrefsEnsureLoaded();
+        pref_file = BookReaderPrefsFontFile();
+    }
 
     /* 1) 10 MiB XIP ROM vector font (@rom.ttf) when selected or installed without explicit SD override */
     if (RomFontSupported()) {
         const RomFontInfo rom = RomFontQuery();
         if (rom.installed && (RomFontIsFile(pref_file) || pref_file == nullptr || pref_file[0] == '\0')) {
             if (const rd_face_t *rom_face = ResolveVectorFace(p, kRomFontFile, true, want, fallback_lv)) {
-                return LogBookFace(rom_face, "rom", want);
+                CacheBookFace(p, want, bold, epoch, rom_face);
+                return LogBookFace(p, rom_face, "rom", want);
             }
         }
     }
@@ -568,11 +645,16 @@ const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
     /* 2) SD card .ttf/.otf or .ef reader font */
     if (!p->sd_suspended.load(std::memory_order_acquire) &&
         pref_file != nullptr && pref_file[0] != '\0' && !RomFontIsFile(pref_file)) {
-        if (HasVectorExt(pref_file)) {
+        if (HasVectorExt(pref_file) && std::strstr(pref_file, "..") == nullptr) {
             char full_path[SD_FILE_PATH_CAPACITY]{};
-            std::snprintf(full_path, sizeof(full_path), "%s/%s", SD_PATH_FONT_SRC, pref_file);
+            if (pref_file[0] == '/') {
+                std::snprintf(full_path, sizeof(full_path), "%s", pref_file);
+            } else {
+                std::snprintf(full_path, sizeof(full_path), "%s/%s", SD_PATH_FONT_SRC, pref_file);
+            }
             if (const rd_face_t *sd_ttf = ResolveVectorFace(p, full_path, false, want, fallback_lv)) {
-                return LogBookFace(sd_ttf, "sd_ttf", want);
+                CacheBookFace(p, want, bold, epoch, sd_ttf);
+                return LogBookFace(p, sd_ttf, "sd_ttf", want);
             }
         } else if (HasEfExt(pref_file) && !SdAccessIsQuiescing() &&
                    SdAccessStatus().code == StorageErrorCode::None) {
@@ -586,19 +668,22 @@ const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
                 InitFaceWrap(&p->book_ef, p, bf, BookLayoutFont(), fallback_lv,
                              static_cast<uint16_t>(bf->line_height > 4 ? bf->line_height - 4 : 30),
                              0u, nullptr, true);
-                return LogBookFace(&p->book_ef.face, "ef", want);
+                return LogBookFace(p, &p->book_ef.face, "ef", want);
             }
         }
     }
 
     /* 3) Built-in Flash fontpack (25px / 30px / UiFont()) fallback */
     if (want <= 26u && p->ui_small.render_font != nullptr) {
-        return LogBookFace(&p->ui_small.face, "fp25", want);
+        CacheBookFace(p, want, bold, epoch, &p->ui_small.face);
+        return LogBookFace(p, &p->ui_small.face, "fp25", want);
     }
-    if (style != nullptr && (style->flags & RD_STYLE_BOLD) != 0u && p->ui_bold.render_font != nullptr) {
+    if (bold && p->ui_bold.render_font != nullptr) {
+        CacheBookFace(p, want, bold, epoch, &p->ui_bold.face);
         return &p->ui_bold.face;
     }
-    return LogBookFace(&p->ui_normal.face, "fp30", want);
+    CacheBookFace(p, want, bold, epoch, &p->ui_normal.face);
+    return LogBookFace(p, &p->ui_normal.face, "fp30", want);
 }
 
 }  // namespace
@@ -681,12 +766,48 @@ void ibr_pal_font_esp32_bind(ibr_pal_font_esp32_t *fonts, ibr_pal_t *inout_pal) 
     inout_pal->book_font.ctx     = fonts;
 }
 
+void ibr_pal_font_esp32_apply_prefs(ibr_pal_font_esp32_t *fonts,
+                                    bool antialias,
+                                    uint8_t aa_strength,
+                                    const char *font_file,
+                                    uint16_t font_size_px) {
+    if (fonts == nullptr) {
+        return;
+    }
+    const uint8_t clamped_strength = static_cast<uint8_t>(std::min<unsigned>(aa_strength, 2u));
+    const bool aa_changed = fonts->antialias.exchange(antialias, std::memory_order_acq_rel) != antialias;
+    const bool strength_changed =
+        fonts->aa_strength.exchange(clamped_strength, std::memory_order_acq_rel) != clamped_strength;
+    std::lock_guard<std::mutex> guard(fonts->lock);
+    const std::string next_file = (font_file != nullptr) ? font_file : "";
+    const bool file_changed = (fonts->font_file_override != next_file);
+    const bool size_changed = (fonts->active_font_size_px != 0u &&
+                               font_size_px != 0u &&
+                               fonts->active_font_size_px != font_size_px);
+    if (file_changed) {
+        fonts->font_file_override = next_file;
+    }
+    if (font_size_px != 0u) {
+        fonts->active_font_size_px = font_size_px;
+    }
+    if (file_changed || size_changed) {
+        /* Release obsolete TtfRuntime instances (~1.3 MiB PSRAM each) before the
+         * upcoming relayout opens the new size/file, so PSRAM never crosses
+         * kFirmwarePsramReserveBytes and evicts TtfFace's 2 MiB SD read cache. */
+        CloseVectorSlotsLocked(fonts, false);
+    }
+    if (aa_changed || strength_changed || file_changed || size_changed) {
+        fonts->resolve_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+}
+
 void ibr_pal_font_esp32_suspend_sd(ibr_pal_font_esp32_t *fonts) {
     if (fonts == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> guard(fonts->lock);
     fonts->sd_suspended.store(true, std::memory_order_release);
+    fonts->resolve_epoch.fetch_add(1u, std::memory_order_acq_rel);
     CloseVectorSlotsLocked(fonts, true);
     if (fonts->owns_book_ef) {
         ReleaseBookFont(false);
@@ -700,4 +821,5 @@ void ibr_pal_font_esp32_resume_sd(ibr_pal_font_esp32_t *fonts) {
     }
     std::lock_guard<std::mutex> guard(fonts->lock);
     fonts->sd_suspended.store(false, std::memory_order_release);
+    fonts->resolve_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }

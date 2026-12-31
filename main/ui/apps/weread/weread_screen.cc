@@ -32,6 +32,7 @@
 #include "infra/inkbook/ibr_pal_mem_esp32.h"
 #include "infra/inkbook/ibr_pal_task_esp32.h"
 #include "infra/storage/sd_paths.h"
+#include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/product_defaults.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/apps/settings/network/network_screen.h"
@@ -40,6 +41,7 @@
 #include "ui/common/drawing/font/rom_font.h"
 #include "ui/common/drawing/font/ui_fonts.h"
 #include "ui/common/drawing/rendering/epd_content_policy.h"
+#include "ui/common/drawing/rendering/epd_reader_aa.h"
 #include "ui/common/drawing/ui_theme.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
@@ -120,6 +122,7 @@ void EnsureStorageDirectories() {
     SdAccessTransaction tx;
     if (tx && !SdAccessIsQuiescing()) {
         (void)SdEnsureDir(SD_PATH_WEREAD);
+        (void)SdEnsureDir(SD_PATH_IBREADER);
         (void)SdEnsureDir(kBooksRootDir);
         s_dirs_ensured_once      = true;
         s_dirs_ensured_mount_gen = mgen;
@@ -321,7 +324,6 @@ struct WeReadScreenRuntime {
     bsp_display_caps_t     disp_caps{};
     bool                   chrome_fullscreen = false;
     bool                   chrome_status_bar = true;
-    bool                   saving_prefs = false;
 
     uint32_t               last_perf_ch = UINT32_MAX;
     uint32_t               last_perf_page = UINT32_MAX;
@@ -453,67 +455,35 @@ private:
 void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt);
 
 /* -------------------------------------------------------------------------
- * BookReaderPrefs <-> ibr_reader_prefs_t Bidirectional Sync (NVS)
+ * Standalone ibreader.conf Defaults & Runtime Prefs Binding
+ * (Stored at /sdcard/ibreader/ibreader.conf, independent of legacy BookReaderPrefs)
  * ------------------------------------------------------------------------- */
-void LoadReaderPrefsFromNvs(ibr_reader_prefs_t *out) {
+void BuildInitialReaderPrefs(ibr_reader_prefs_t *out) {
     ibr_reader_prefs_default(out);
     BookReaderPrefsEnsureLoaded();
-
     const char *pref_file = BookReaderPrefsFontFile();
-    const bool has_rom_vec = RomFontSupported() && RomFontQuery().installed &&
-                             (RomFontIsFile(pref_file) || pref_file == nullptr || pref_file[0] == '\0');
+    const bool has_rom_vec = RomFontSupported() && RomFontQuery().installed;
     const bool has_sd_vec  = (pref_file != nullptr && HasVectorFontExt(pref_file));
-    const int nvs_font_sz  = BookReaderPrefsFontSize();
-    const int base_sz      = (has_rom_vec || has_sd_vec)
-                           ? ((nvs_font_sz > 0) ? nvs_font_sz : BOARD_READER_FONT_SIZE)
-                           : 30;
-    out->font_size_px     = static_cast<uint16_t>(
+    const int base_sz      = (has_rom_vec || has_sd_vec) ? BOARD_READER_FONT_SIZE : 30;
+    out->font_size_px      = static_cast<uint16_t>(
         std::clamp<int>(base_sz, IBR_CORE_MIN_FONT_PX, IBR_CORE_MAX_FONT_PX));
-    out->line_gap_preset  = static_cast<uint8_t>(std::clamp(BookReaderPrefsSpacingPreset(), 0, 3));
-    out->para_gap_preset  = static_cast<uint8_t>(std::clamp(BookReaderPrefsParaGapPreset(), 0, 3));
-    out->margin_preset    = static_cast<uint8_t>(std::clamp(BookReaderPrefsMarginPreset(), 0, 3));
-    out->indent_enabled   = (BookReaderPrefsTextValue(BookTextOption::Indent) != 0);
-    out->justify_enabled  = (BookReaderPrefsTextAlign() == kBookReaderTextAlignJustify);
-    out->image_mode       = BookReaderPrefsInlineImages()
-                          ? static_cast<uint8_t>(RD_IMAGE_ALL)
-                          : static_cast<uint8_t>(RD_IMAGE_HIDDEN);
-    out->antialias        = (BookReaderPrefsAntialias() != 0);
-    out->show_footer      = (BookReaderPrefsHideProgress() == 0);
-    out->prefetch_next    = true;
+    out->aa_strength       = 1u;
+    out->antialias         = false;
+    out->show_footer       = false;
+    out->prefetch_next     = true;
+}
+
+void ApplyReaderPrefsToRuntime(WeReadScreenRuntime *rt, const ibr_reader_prefs_t *prefs) {
+    if (rt == nullptr || prefs == nullptr) {
+        return;
+    }
+    ibr_pal_font_esp32_apply_prefs(rt->font_pal, prefs->antialias, prefs->aa_strength,
+                                   prefs->font_file, prefs->font_size_px);
+    EpdSetReaderAaEnabled(rt->chrome_fullscreen && prefs->antialias);
 }
 
 void OnReaderPrefsChanged(void *raw_ctx, const ibr_reader_prefs_t *prefs) {
-    auto *rt = static_cast<WeReadScreenRuntime *>(raw_ctx);
-    if (rt == nullptr || prefs == nullptr || rt->saving_prefs) {
-        return;
-    }
-    rt->saving_prefs = true;
-    BookReaderPrefsEnsureLoaded();
-
-    BookReaderPrefsSetSpacingPreset(std::clamp<int>(prefs->line_gap_preset, 0, 3));
-    BookReaderPrefsSetParaGapPreset(std::clamp<int>(prefs->para_gap_preset, 0, 3));
-    BookReaderPrefsSetMarginPreset(std::clamp<int>(prefs->margin_preset, 0, 3));
-    (void)BookReaderPrefsSetTextValue(BookTextOption::Indent, prefs->indent_enabled ? 2 : 0);
-    BookReaderPrefsSetTextAlign(prefs->justify_enabled ? kBookReaderTextAlignJustify
-                                                       : kBookReaderTextAlignLeft);
-    BookReaderPrefsSetInlineImages(prefs->image_mode != static_cast<uint8_t>(RD_IMAGE_HIDDEN) ? 1 : 0);
-    BookReaderPrefsSetAntialias(prefs->antialias ? 1 : 0);
-
-    const bool cur_footer = (BookReaderPrefsHideProgress() == 0);
-    if (cur_footer != prefs->show_footer) {
-        BookReaderPrefsSetFooterMask(prefs->show_footer ? kBookReaderFooterDefault : 0);
-    }
-
-    const char *cur_font = BookReaderPrefsFontFile();
-    if (cur_font != nullptr && (RomFontIsFile(cur_font) || HasVectorFontExt(cur_font))) {
-        const int clamped = std::clamp<int>(
-            static_cast<int>(prefs->font_size_px), BOARD_READER_FONT_MIN, BOARD_READER_FONT_MAX);
-        if (BookReaderPrefsFontSize() != clamped) {
-            BookReaderPrefsSetFontFile(cur_font, clamped);
-        }
-    }
-
-    rt->saving_prefs = false;
+    ApplyReaderPrefsToRuntime(static_cast<WeReadScreenRuntime *>(raw_ctx), prefs);
 }
 
 /* -------------------------------------------------------------------------
@@ -655,6 +625,7 @@ void PalInputWakeUi(void *raw_ctx) {
                     return;
                 }
                 {
+                    PowerCpuWorkHold cpu_work;
                     ScopedUiOp op("wake_poll");
                     (void)ibr_lvgl_shell_poll(g_rt->shell);
                 }
@@ -699,7 +670,13 @@ void OnChromeVisibility(void *raw_ctx, bool fullscreen_reader, bool show_status_
     rt->chrome_fullscreen = fullscreen_reader;
     rt->chrome_status_bar = show_status_bar;
 
-    BookReaderPrefsSyncGlyphAa(fullscreen_reader ? 1 : 0);
+    bool aa_on = false;
+    if (fullscreen_reader && rt->core != nullptr) {
+        ibr_reader_prefs_t prefs{};
+        ibr_core_get_reader_prefs(rt->core, &prefs);
+        aa_on = prefs.antialias;
+    }
+    EpdSetReaderAaEnabled(aa_on);
 
     if (rt->body != nullptr && lv_obj_is_valid(rt->body)) {
         if (fullscreen_reader) lv_obj_add_flag(rt->body, LV_OBJ_FLAG_HIDDEN);
@@ -798,12 +775,14 @@ bool OnReaderTap(void *raw_ctx, int16_t x, int16_t y, uint16_t w, uint16_t h) {
     case BookTapZoneAction::kNone:
         return true;
     case BookTapZoneAction::kPrev: {
+        PowerCpuWorkHold cpu_work;
         ScopedUiOp op("tap_prev");
         (void)ibr_lvgl_shell_handle_key(rt->shell, IBR_KEY_PREV);
         LogReaderPerfIfNeeded(rt);
         return true;
     }
     case BookTapZoneAction::kNext: {
+        PowerCpuWorkHold cpu_work;
         ScopedUiOp op("tap_next");
         (void)ibr_lvgl_shell_handle_key(rt->shell, IBR_KEY_NEXT);
         LogReaderPerfIfNeeded(rt);
@@ -872,6 +851,7 @@ bool OnVkKey(const char *key) {
             return true;
         }
         {
+            PowerCpuWorkHold cpu_work;
             ScopedUiOp op("key_prev");
             (void)ibr_lvgl_shell_handle_key(g_rt->shell, IBR_KEY_PREV);
         }
@@ -883,6 +863,7 @@ bool OnVkKey(const char *key) {
             return true;
         }
         {
+            PowerCpuWorkHold cpu_work;
             ScopedUiOp op("key_next");
             (void)ibr_lvgl_shell_handle_key(g_rt->shell, IBR_KEY_NEXT);
         }
@@ -910,6 +891,7 @@ bool OnBootClick() {
     if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
         return true;
     }
+    PowerCpuWorkHold cpu_work;
     ScopedUiOp op("boot_click");
     if (ibr_core_in_reader(g_rt->core)) {
         ibr_lvgl_shell_toggle_menu(g_rt->shell);
@@ -990,7 +972,7 @@ void DestroyRuntime() {
     }
     rt->suspended = true;
     rt->http_transport.SetCancelled(true);
-    BookReaderPrefsSyncGlyphAa(0);
+    EpdSetReaderAaEnabled(false);
     DetachDisplayPerf();
 
     if (rt->shell != nullptr) {
@@ -1033,6 +1015,7 @@ void OnLeaveScreen() {
 }  // namespace
 
 lv_obj_t *WeReadScreen::Create() {
+    PowerCpuWorkHold cpu_work;
     const int64_t t_create_start = esp_timer_get_time();
     s_lifecycle.Unbind();
     DestroyRuntime();
@@ -1181,9 +1164,10 @@ lv_obj_t *WeReadScreen::Create() {
     core_cfg.pal                   = &rt->pal;
     core_cfg.books_dir             = kBooksRootDir;
     core_cfg.cache_dir             = SD_PATH_WEREAD;
+    core_cfg.config_path           = SD_PATH_IBREADER_CONFIG;
     core_cfg.full_refresh_interval = BOARD_DISPLAY_PARTIALS_PER_FULL;
     core_cfg.enable_prerender      = true;
-    LoadReaderPrefsFromNvs(&core_cfg.initial_prefs);
+    BuildInitialReaderPrefs(&core_cfg.initial_prefs);
     core_cfg.on_prefs_changed      = OnReaderPrefsChanged;
     core_cfg.prefs_ctx             = rt;
 
@@ -1193,6 +1177,11 @@ lv_obj_t *WeReadScreen::Create() {
         ESP_LOGE(kTag, "ibr_core / weread provider mount failed");
         DestroyRuntime();
         return scr;
+    }
+    {
+        ibr_reader_prefs_t active_prefs{};
+        ibr_core_get_reader_prefs(rt->core, &active_prefs);
+        ApplyReaderPrefsToRuntime(rt, &active_prefs);
     }
 
     const lv_font_t *f_body = UiFont(UiFontRole::Body);

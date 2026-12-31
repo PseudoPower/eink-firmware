@@ -26,9 +26,11 @@ static constexpr const char* TAG = "fontpack_lv";
 
 struct FontpackLvglFontpackLvFont {
     lv_font_t lv{};
-    lv_font_t sd{};  // 与主字库同规格的 SD 回退字体
+    lv_font_t sd{};      // 与主字库同规格的 SD 回退字体
+    lv_font_t scaled{};  // 裁剪单槽字库缺 25px 字形时，从 Flash 30px 实时缩放回退
     uint16_t size = 0;
     uint16_t bpp = 0;
+    uint16_t scaled_src_size = 0;
     uint8_t embolden = 0;  // 在 LVGL 字形绘制缓冲内向右扩展的像素数
     bool inited = false;
 };
@@ -203,9 +205,14 @@ static bool GetGlyphDscCb(const lv_font_t* font, lv_font_glyph_dsc_t* dsc_out, u
             dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
             return true;
         }
-        // 大字库文件不在卡上才提示。系统字体为 TTF 时不提示。
+        // 大字库文件不在卡上才提示。系统字体为 TTF 或可由缩放回退补齐时不提示。
         if (sd_absent && letter >= 0x20 && UiFontFile()[0] == '\0') {
-            epdfont_notify_missing_glyph(true);
+            GlyphInfo scaled_probe{};
+            const bool has_scaled = (font->fallback == &f->scaled && f->scaled_src_size != 0 &&
+                                     get_glyph(letter, f->scaled_src_size, f->bpp, &scaled_probe));
+            if (!has_scaled) {
+                epdfont_notify_missing_glyph(true);
+            }
         }
         return false;
     }
@@ -299,6 +306,164 @@ static const void* GetGlyphBitmapCb(lv_font_glyph_dsc_t* g_dsc, lv_draw_buf_t* d
     return draw_buf;
 }
 
+static uint16_t ScaleDimRounded(uint16_t value, uint16_t num, uint16_t den) {
+    if (value == 0 || den == 0) {
+        return 0;
+    }
+    const uint32_t scaled = (static_cast<uint32_t>(value) * num + den / 2u) / den;
+    return static_cast<uint16_t>(std::max<uint32_t>(1u, scaled));
+}
+
+static int16_t ScaleOffsetRounded(int16_t value, uint16_t num, uint16_t den) {
+    if (value == 0 || den == 0) {
+        return 0;
+    }
+    const int32_t prod = static_cast<int32_t>(value) * num;
+    const int32_t half = static_cast<int32_t>(den) / 2;
+    return static_cast<int16_t>(prod >= 0 ? (prod + half) / den : (prod - half) / den);
+}
+
+static inline uint8_t SamplePackedGlyphA8(const GlyphInfo& g, uint16_t bpp, uint32_t sx, uint32_t sy) {
+    const uint32_t pos = sy * g.width + sx;
+    if (bpp == 1) {
+        const uint32_t byte_idx = pos >> 3;
+        if (byte_idx >= g.bmp_len) return 0;
+        return ((g.bitmap[byte_idx] >> (7u - (pos & 7u))) & 1u) ? 255u : 0u;
+    }
+    if (bpp == 2) {
+        const uint32_t byte_idx = pos >> 2;
+        if (byte_idx >= g.bmp_len) return 0;
+        const uint32_t shift = (3u - (pos & 3u)) * 2u;
+        return static_cast<uint8_t>(((g.bitmap[byte_idx] >> shift) & 3u) * 85u);
+    }
+    const uint32_t byte_idx = pos >> 1;
+    if (byte_idx >= g.bmp_len) return 0;
+    const uint32_t shift = (1u - (pos & 1u)) * 4u;
+    return static_cast<uint8_t>(((g.bitmap[byte_idx] >> shift) & 15u) * 17u);
+}
+
+static bool GetScaledGlyphDscCb(const lv_font_t* font, lv_font_glyph_dsc_t* dsc_out, uint32_t letter,
+                                uint32_t /*letter_next*/) {
+    auto* f = static_cast<FontpackLvglFontpackLvFont*>(const_cast<void*>(font->dsc));
+    if (f == nullptr || dsc_out == nullptr || f->scaled_src_size == 0 || !font_loader_is_ready()) {
+        return false;
+    }
+    if (IsZeroWidthFormat(letter)) {
+        *dsc_out = {};
+        dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+        return true;
+    }
+    if (letter == '\t' || letter == 0x2028u || letter == 0x2029u) {
+        letter = ' ';
+    } else if (letter == 0x2011u) {
+        letter = '-';
+    }
+    GlyphInfo g{};
+    if (!get_glyph(letter, f->scaled_src_size, f->bpp, &g)) {
+        return false;
+    }
+    uint16_t dst_w = ScaleDimRounded(g.width, f->size, f->scaled_src_size);
+    uint16_t dst_h = ScaleDimRounded(g.height, f->size, f->scaled_src_size);
+    if (dst_h > f->lv.line_height) {
+        dst_h = f->lv.line_height;
+    }
+    uint16_t dst_adv = ScaleDimRounded(g.advance, f->size, f->scaled_src_size);
+    if ((letter == ' ' || letter == '\t') && dst_adv == 0) {
+        dst_adv = f->size / 3;
+    }
+    if (f->embolden && dst_w > UINT16_MAX - f->embolden) {
+        return false;
+    }
+    const int16_t dst_ox = ScaleOffsetRounded(g.x_offset, f->size, f->scaled_src_size);
+    const int16_t raw_oy = ScaleOffsetRounded(g.y_offset, f->size, f->scaled_src_size);
+    const int32_t min_oy = -static_cast<int32_t>(f->lv.base_line);
+    const int32_t max_oy = static_cast<int32_t>(f->lv.line_height) - static_cast<int32_t>(f->lv.base_line) - dst_h;
+    const int16_t dst_oy = static_cast<int16_t>(std::clamp<int32_t>(raw_oy, min_oy, std::max(min_oy, max_oy)));
+
+    dsc_out->adv_w = dst_adv;
+    dsc_out->box_w = dst_w + (dst_w > 0 ? f->embolden : 0);
+    dsc_out->box_h = dst_h;
+    dsc_out->ofs_x = dst_ox;
+    dsc_out->ofs_y = dst_oy;
+    dsc_out->stride = 0;
+    dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
+    dsc_out->is_placeholder = 0;
+    dsc_out->gid.index = letter;
+    return true;
+}
+
+static const void* GetScaledGlyphBitmapCb(lv_font_glyph_dsc_t* g_dsc, lv_draw_buf_t* draw_buf) {
+    if (g_dsc == nullptr || g_dsc->resolved_font == nullptr || g_dsc->req_raw_bitmap) {
+        return nullptr;
+    }
+    auto* f = static_cast<FontpackLvglFontpackLvFont*>(const_cast<void*>(g_dsc->resolved_font->dsc));
+    if (f == nullptr || f->scaled_src_size == 0 || g_dsc->gid.index == 0) {
+        return nullptr;
+    }
+    GlyphInfo g{};
+    if (!get_glyph(g_dsc->gid.index, f->scaled_src_size, f->bpp, &g) ||
+        g.width == 0 || g.height == 0 || g.bmp_len == 0 || g.bitmap == nullptr) {
+        return nullptr;
+    }
+    const uint16_t out_w = g_dsc->box_w;
+    const uint16_t dst_h = g_dsc->box_h;
+    if (out_w == 0 || dst_h == 0 || (f->embolden && out_w <= f->embolden)) {
+        return nullptr;
+    }
+    const uint16_t dst_w = static_cast<uint16_t>(out_w - f->embolden);
+    if (draw_buf == nullptr || draw_buf->data == nullptr) {
+        return nullptr;
+    }
+    const uint32_t stride_out = draw_buf->header.stride != 0
+                                    ? draw_buf->header.stride
+                                    : lv_draw_buf_width_to_stride(out_w, LV_COLOR_FORMAT_A8);
+    const size_t need = static_cast<size_t>(stride_out) * dst_h;
+    if (stride_out < out_w || need > draw_buf->data_size) {
+        return nullptr;
+    }
+    std::memset(draw_buf->data, 0, need);
+
+    /* Exact rational box-filter downsampling (sw x sh -> dst_w x dst_h) with zero extra heap/stack. */
+    const uint32_t sw = g.width;
+    const uint32_t sh = g.height;
+    const uint32_t dw = dst_w;
+    const uint32_t dh = dst_h;
+    const uint32_t total_w = sw * sh;
+    for (uint32_t dy = 0; dy < dh; ++dy) {
+        const uint32_t y0 = dy * sh;
+        const uint32_t y1 = y0 + sh;
+        const uint32_t sy_begin = y0 / dh;
+        const uint32_t sy_end = std::min(sh, (y1 + dh - 1u) / dh);
+        uint8_t* dst_row = draw_buf->data + static_cast<size_t>(dy) * stride_out;
+        for (uint32_t dx = 0; dx < dw; ++dx) {
+            const uint32_t x0 = dx * sw;
+            const uint32_t x1 = x0 + sw;
+            const uint32_t sx_begin = x0 / dw;
+            const uint32_t sx_end = std::min(sw, (x1 + dw - 1u) / dw);
+            uint32_t acc = 0;
+            for (uint32_t sy = sy_begin; sy < sy_end; ++sy) {
+                const uint32_t wy = std::min(y1, (sy + 1u) * dh) - std::max(y0, sy * dh);
+                for (uint32_t sx = sx_begin; sx < sx_end; ++sx) {
+                    const uint32_t wx = std::min(x1, (sx + 1u) * dw) - std::max(x0, sx * dw);
+                    acc += static_cast<uint32_t>(SamplePackedGlyphA8(g, f->bpp, sx, sy)) * wx * wy;
+                }
+            }
+            const uint8_t avg = static_cast<uint8_t>((acc + total_w / 2u) / total_w);
+            /* Suppress faint sub-pixel fringe (< 1/6 coverage) so 1-bit E-Ink labels stay crisp. */
+            dst_row[dx] = (avg >= 42u) ? avg : 0u;
+        }
+    }
+    if (f->embolden) {
+        EmboldenGlyphA8(draw_buf->data, dst_w, dst_h, stride_out, f->embolden);
+    }
+    draw_buf->header.w = out_w;
+    draw_buf->header.h = dst_h;
+    draw_buf->header.cf = LV_COLOR_FORMAT_A8;
+    draw_buf->header.stride = stride_out;
+    lv_draw_buf_flush_cache(draw_buf, nullptr);
+    return draw_buf;
+}
+
 static void EstimateMetrics(FontpackLvglFontpackLvFont* f) {
     // 用若干典型字估算行高 / 基线
     int16_t max_ascent = 0;
@@ -371,8 +536,21 @@ static FontpackLvglFontpackLvFont* FindOrCreate(uint16_t size, uint16_t bpp, uin
     slot->sd = slot->lv;
     slot->sd.static_bitmap = 0;
     slot->sd.fallback = nullptr;
+    if (size == 25 && bpp == 2 && font_loader_is_ready()) {
+        GlyphInfo probe{};
+        if (get_glyph(0x4E2Du /* 中 */, 30, bpp, &probe)) {
+            slot->scaled_src_size = 30;
+            slot->scaled = slot->lv;
+            slot->scaled.get_glyph_dsc = GetScaledGlyphDscCb;
+            slot->scaled.get_glyph_bitmap = GetScaledGlyphBitmapCb;
+            slot->scaled.static_bitmap = 0;
+            slot->scaled.fallback = nullptr;
+            slot->sd.fallback = &slot->scaled;
+        }
+    }
     slot->inited = true;
-    ESP_LOGI(TAG, "lv_font size=%u bpp=%u synth=%u line_h=%u base=%d", size, bpp, static_cast<unsigned>(embolden),
+    ESP_LOGI(TAG, "lv_font size=%u bpp=%u synth=%u scaled_fb=%u line_h=%u base=%d", size, bpp,
+             static_cast<unsigned>(embolden), static_cast<unsigned>(slot->scaled_src_size),
              slot->lv.line_height, static_cast<int>(slot->lv.base_line));
     return slot;
 }

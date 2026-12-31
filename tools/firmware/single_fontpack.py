@@ -34,10 +34,18 @@ def gb2312_level1():
 def build_single_fontpack(root: Path, src_font: Path, out_font: Path) -> tuple[int, int]:
     font = src_font.read_bytes()
     ui_codes = set(range(32, 127)) | {9, ord("中"), ord("国"), 0x3000, 0xFFFD}
-    for path in (root / "main").rglob("*"):
-        if path.suffix in (".c", ".cc", ".cpp", ".h", ".hpp"):
-            for literal in LITERAL.findall(path.read_text(encoding="utf-8", errors="ignore")):
-                ui_codes.update(map(ord, literal))
+    scan_roots = [
+        root / "main",
+        root / "external/ibreader/libs/ui_lvgl",
+        root / "external/weread-app/src",
+    ]
+    for scan_dir in scan_roots:
+        if not scan_dir.is_dir():
+            continue
+        for path in scan_dir.rglob("*"):
+            if path.suffix in (".c", ".cc", ".cpp", ".h", ".hpp"):
+                for literal in LITERAL.findall(path.read_text(encoding="utf-8", errors="ignore")):
+                    ui_codes.update(map(ord, literal))
     common_30 = gb2312_level1() | set(range(0x2000, 0x206F)) | set(range(0x3000, 0x303F)) | set(range(0xFF00, 0xFFEF))
 
     magic, version, flags, count, index, data, reserved = HEADER.unpack_from(font)
