@@ -47,6 +47,7 @@
 #include "ui/common/drawing/rendering/epd_content_policy.h"
 #include "ui/common/drawing/rendering/epd_reader_aa.h"
 #include "ui/common/drawing/ui_theme.h"
+#include "ui/common/runtime/haptic_feedback.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
 #include "ui/common/runtime/page_lifecycle.h"
@@ -1127,8 +1128,9 @@ lv_obj_t *WeReadScreen::Create() {
 
     auto status = ScreenCreateStatusBar(scr);
     lv_obj_t *page_header = ScreenCreatePageHeader(scr, status.height);
-    lv_obj_align(ScreenCreateBackButton(page_header, OnHeaderBackClicked),
-                 LV_ALIGN_LEFT_MID, kScreenListSideInset, 0);
+    lv_obj_t *back_btn = ScreenCreateBackButton(page_header, OnHeaderBackClicked);
+    lv_obj_set_ext_click_area(back_btn, UiSx(18));
+    lv_obj_align(back_btn, LV_ALIGN_LEFT_MID, kScreenListSideInset, 0);
     ScreenCreatePageTitle(page_header, "微信读书", kScreenTitleSide);
 
     const int32_t top   = static_cast<int32_t>(status.height) + kScreenListContentTop;
@@ -1299,6 +1301,7 @@ lv_obj_t *WeReadScreen::Create() {
     lv_cfg.on_set_content_role  = OnSetContentRole;
     lv_cfg.on_exit_requested    = OnExitRequested;
     lv_cfg.on_reader_tap        = OnReaderTap;
+    lv_cfg.on_attach_haptic     = [](void * /*ctx*/, lv_obj_t *obj) { HapticAttachClick(obj); };
     lv_cfg.host_ctx             = rt;
 
     if (ibr_lvgl_shell_create(&rt->shell, &lv_cfg) != IKB_OK) {
