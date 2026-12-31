@@ -190,6 +190,36 @@ struct Esp32HttpTransport {
 
 Esp32HttpTransport *g_active_transport = nullptr;
 
+/* Field diagnostics: one line per HTTPS request (path only, query stripped so no
+ * tokens/vids are logged). grep "WeReadNet". */
+struct NetBodyCounter {
+    wr_http_on_body_cb inner = nullptr;
+    void              *inner_ctx = nullptr;
+    size_t             bytes = 0u;
+};
+
+bool CountNetBody(const uint8_t *chunk, size_t len, void *raw) {
+    auto *nc = static_cast<NetBodyCounter *>(raw);
+    nc->bytes += len;
+    return nc->inner != nullptr ? nc->inner(chunk, len, nc->inner_ctx) : true;
+}
+
+void NetPathForLog(const char *url, char *out, size_t cap) {
+    out[0] = '\0';
+    if (url == nullptr || cap == 0u) {
+        return;
+    }
+    const char *p = std::strstr(url, "://");
+    p = (p != nullptr) ? std::strchr(p + 3, '/') : url;
+    if (p == nullptr) {
+        p = "/";
+    }
+    size_t n = std::strcspn(p, "?#");
+    n = std::min(n, cap - 1u);
+    std::memcpy(out, p, n);
+    out[n] = '\0';
+}
+
 void *WraBackendCreateCtx() {
     return g_active_transport;
 }
@@ -204,15 +234,31 @@ wr_err_t WraBackendHttpRequest(void *backend_ctx,
     if (tr == nullptr || tr->wr_hal.http_request == nullptr) {
         return WR_ERR_HTTP;
     }
+    char path[96];
+    NetPathForLog(req != nullptr ? req->url : nullptr, path, sizeof(path));
+    const char *method = (req != nullptr && req->method == WR_HTTP_POST) ? "POST" : "GET";
+    const int64_t t_net0 = esp_timer_get_time();
     if (!Board::GetInstance().IsNetworkReady()) {
         if (!Board::GetInstance().IsWifiConfigMode()) {
             (void)Board::GetInstance().EnsureNetworkReady(8000);
         }
         if (!Board::GetInstance().IsNetworkReady()) {
+            ESP_LOGW("WeReadNet", "%s %s offline wait_ms=%lld", method, path,
+                     static_cast<long long>((esp_timer_get_time() - t_net0) / 1000));
             return WR_ERR_HTTP;
         }
     }
-    return tr->wr_hal.http_request(tr->wr_hal.ctx, req, on_header, on_body, cb_ctx, resp);
+    const int64_t t_req0 = esp_timer_get_time();
+    NetBodyCounter counter{on_body, cb_ctx, 0u};
+    const wr_err_t err = tr->wr_hal.http_request(tr->wr_hal.ctx, req, on_header,
+                                                 CountNetBody, &counter, resp);
+    const int64_t t_req1 = esp_timer_get_time();
+    ESP_LOGI("WeReadNet", "%s %s err=%d status=%d bytes=%u net_wait_ms=%lld req_ms=%lld",
+             method, path, static_cast<int>(err), resp != nullptr ? resp->status_code : -1,
+             static_cast<unsigned>(counter.bytes),
+             static_cast<long long>((t_req0 - t_net0) / 1000),
+             static_cast<long long>((t_req1 - t_req0) / 1000));
+    return err;
 }
 
 void WraBackendSetCancelled(void *backend_ctx, bool cancelled) {
@@ -302,6 +348,107 @@ struct WeReadScreenRuntime {
 };
 
 WeReadScreenRuntime *g_rt = nullptr;
+
+/* -------------------------------------------------------------------------
+ * Field Perf Diagnostics (grep "WeReadPerf")
+ *   frame  : one LVGL render pass (CPU time) + time since the last touch/key
+ *   epd    : physical refresh completed (prep + drive) + time since last input
+ *   ui op  : UI-thread call into ibr_lvgl_shell that took >= kSlowUiOpMs
+ * ------------------------------------------------------------------------- */
+constexpr int64_t kSlowUiOpMs = 60;
+
+struct DisplayPerf {
+    lv_display_t *disp = nullptr;
+    int64_t       t_start = 0;
+    int64_t       t_phase = 0;
+    int64_t       lvgl_us = 0;
+    int64_t       flush_us = 0;
+    unsigned      stripes = 0u;
+    bool          in_render = false;
+    uint32_t      epd_updates = 0u;
+} s_dperf;
+
+void OnDisplayPerfEvent(lv_event_t *e) {
+    const lv_event_code_t code = lv_event_get_code(e);
+    const int64_t now = esp_timer_get_time();
+    if (code == LV_EVENT_RENDER_START) {
+        s_dperf.t_start = s_dperf.t_phase = now;
+        s_dperf.lvgl_us = s_dperf.flush_us = 0;
+        s_dperf.stripes = 0u;
+        s_dperf.in_render = true;
+    } else if (code == LV_EVENT_FLUSH_START && s_dperf.in_render) {
+        s_dperf.lvgl_us += now - s_dperf.t_phase;
+        s_dperf.t_phase = now;
+        ++s_dperf.stripes;
+    } else if (code == LV_EVENT_FLUSH_FINISH && s_dperf.in_render) {
+        s_dperf.flush_us += now - s_dperf.t_phase;
+        s_dperf.t_phase = now;
+    } else if (code == LV_EVENT_RENDER_READY && s_dperf.in_render) {
+        s_dperf.lvgl_us += now - s_dperf.t_phase;
+        s_dperf.in_render = false;
+        const int64_t total_ms = (now - s_dperf.t_start) / 1000;
+        if (total_ms >= 3) {  // skip 1 Hz status-bar ticks
+            ESP_LOGI(kPerfTag, "frame lvgl=%lldms flush=%lldms stripes=%u cf=%d since_input=%ums",
+                     static_cast<long long>(s_dperf.lvgl_us / 1000),
+                     static_cast<long long>(s_dperf.flush_us / 1000), s_dperf.stripes,
+                     s_dperf.disp ? static_cast<int>(lv_display_get_color_format(s_dperf.disp)) : -1,
+                     s_dperf.disp ? static_cast<unsigned>(lv_display_get_inactive_time(s_dperf.disp)) : 0u);
+        }
+    }
+}
+
+void AttachDisplayPerf(lv_display_t *disp) {
+    if (disp == nullptr || s_dperf.disp == disp) {
+        return;
+    }
+    s_dperf = DisplayPerf{};
+    s_dperf.disp = disp;
+    s_dperf.epd_updates = EpdGetStats().updates;
+    lv_display_add_event_cb(disp, OnDisplayPerfEvent, LV_EVENT_ALL, nullptr);
+}
+
+void DetachDisplayPerf() {
+    if (s_dperf.disp != nullptr) {
+        lv_display_remove_event_cb_with_user_data(s_dperf.disp, OnDisplayPerfEvent, nullptr);
+    }
+    s_dperf = DisplayPerf{};
+}
+
+void LogEpdDoneIfNeeded() {
+    if (s_dperf.disp == nullptr) {
+        return;
+    }
+    const EpdRefreshStats st = EpdGetStats();
+    if (st.updates == s_dperf.epd_updates) {  // physical refreshes only
+        return;
+    }
+    s_dperf.epd_updates = st.updates;
+    const int64_t ago_ms = st.last_done_us > 0 ? (esp_timer_get_time() - st.last_done_us) / 1000 : 0;
+    const int64_t since_input = static_cast<int64_t>(lv_display_get_inactive_time(s_dperf.disp)) - ago_ms;
+    if (since_input > 10000) {  // idle status-bar ticks are not user-visible latency
+        return;
+    }
+    ESP_LOGI(kPerfTag, "epd done mode=%d prep=%ums drive=%ums since_input=%lldms",
+             st.mode, static_cast<unsigned>(st.last_prep_ms), static_cast<unsigned>(st.last_ms),
+             static_cast<long long>(std::max<int64_t>(0, since_input)));
+}
+
+class ScopedUiOp {
+public:
+    explicit ScopedUiOp(const char *name) : name_(name), t0_(esp_timer_get_time()) {}
+    ~ScopedUiOp() {
+        const int64_t ms = (esp_timer_get_time() - t0_) / 1000;
+        if (ms >= kSlowUiOpMs) {
+            ESP_LOGI(kPerfTag, "ui op=%s ms=%lld", name_, static_cast<long long>(ms));
+        }
+    }
+    ScopedUiOp(const ScopedUiOp &) = delete;
+    ScopedUiOp &operator=(const ScopedUiOp &) = delete;
+
+private:
+    const char *name_;
+    int64_t     t0_;
+};
 
 void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt);
 
@@ -437,7 +584,7 @@ void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt) {
         sess->cur.missing ? 1u : std::max<uint32_t>(1u, sess->cur.layout.page_count);
     ESP_LOGI(kPerfTag,
              "ch=%u page=%u/%u open_us=%u read_us=%u layout_us=%u img_us=%u raster_us=%u "
-             "stack_free=%u internal_free=%u psram_largest=%u",
+             "pre_hits=%u pre_jobs=%u stack_free=%u internal_free=%u psram_largest=%u",
              static_cast<unsigned>(sess->cur.chapter_index + 1u),
              static_cast<unsigned>(sess->cur_page + 1u),
              static_cast<unsigned>(pcnt),
@@ -446,6 +593,8 @@ void LogReaderPerfIfNeeded(WeReadScreenRuntime *rt) {
              static_cast<unsigned>(sess->last_timings.layout_us),
              static_cast<unsigned>(sess->last_timings.image_us),
              static_cast<unsigned>(sess->last_timings.raster_us),
+             static_cast<unsigned>(st.prerender_hits),
+             static_cast<unsigned>(st.prerender_jobs_done),
              static_cast<unsigned>(ibr_pal_task_esp32_min_stack_free(rt->task_pal)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
@@ -505,7 +654,10 @@ void PalInputWakeUi(void *raw_ctx) {
                 if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, false)) {
                     return;
                 }
-                (void)ibr_lvgl_shell_poll(g_rt->shell);
+                {
+                    ScopedUiOp op("wake_poll");
+                    (void)ibr_lvgl_shell_poll(g_rt->shell);
+                }
                 LogReaderPerfIfNeeded(g_rt);
             },
             reinterpret_cast<void *>(static_cast<uintptr_t>(gen)),
@@ -645,14 +797,18 @@ bool OnReaderTap(void *raw_ctx, int16_t x, int16_t y, uint16_t w, uint16_t h) {
     switch (act) {
     case BookTapZoneAction::kNone:
         return true;
-    case BookTapZoneAction::kPrev:
+    case BookTapZoneAction::kPrev: {
+        ScopedUiOp op("tap_prev");
         (void)ibr_lvgl_shell_handle_key(rt->shell, IBR_KEY_PREV);
         LogReaderPerfIfNeeded(rt);
         return true;
-    case BookTapZoneAction::kNext:
+    }
+    case BookTapZoneAction::kNext: {
+        ScopedUiOp op("tap_next");
         (void)ibr_lvgl_shell_handle_key(rt->shell, IBR_KEY_NEXT);
         LogReaderPerfIfNeeded(rt);
         return true;
+    }
     case BookTapZoneAction::kMenu:
     case BookTapZoneAction::kSettings:
     case BookTapZoneAction::kFontSettings:
@@ -698,8 +854,11 @@ void OnHeaderBackClicked(lv_event_t * /*e*/) {
         ScreenGoHome();
         return;
     }
-    if (!ibr_lvgl_shell_handle_back(g_rt->shell)) {
-        ScreenGoHome();
+    {
+        ScopedUiOp op("header_back");
+        if (!ibr_lvgl_shell_handle_back(g_rt->shell)) {
+            ScreenGoHome();
+        }
     }
     LogReaderPerfIfNeeded(g_rt);
 }
@@ -712,7 +871,10 @@ bool OnVkKey(const char *key) {
         if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
             return true;
         }
-        (void)ibr_lvgl_shell_handle_key(g_rt->shell, IBR_KEY_PREV);
+        {
+            ScopedUiOp op("key_prev");
+            (void)ibr_lvgl_shell_handle_key(g_rt->shell, IBR_KEY_PREV);
+        }
         LogReaderPerfIfNeeded(g_rt);
         return true;
     }
@@ -720,7 +882,10 @@ bool OnVkKey(const char *key) {
         if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
             return true;
         }
-        (void)ibr_lvgl_shell_handle_key(g_rt->shell, IBR_KEY_NEXT);
+        {
+            ScopedUiOp op("key_next");
+            (void)ibr_lvgl_shell_handle_key(g_rt->shell, IBR_KEY_NEXT);
+        }
         LogReaderPerfIfNeeded(g_rt);
         return true;
     }
@@ -745,6 +910,7 @@ bool OnBootClick() {
     if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, true)) {
         return true;
     }
+    ScopedUiOp op("boot_click");
     if (ibr_core_in_reader(g_rt->core)) {
         ibr_lvgl_shell_toggle_menu(g_rt->shell);
     } else {
@@ -775,8 +941,12 @@ void OnPeriodicUpdate() {
     if (g_rt->pending_fs_reattach && !TryResumeShellFromStandby(g_rt, false)) {
         return;
     }
-    (void)ibr_lvgl_shell_poll(g_rt->shell);
+    {
+        ScopedUiOp op("poll");
+        (void)ibr_lvgl_shell_poll(g_rt->shell);
+    }
     LogReaderPerfIfNeeded(g_rt);
+    LogEpdDoneIfNeeded();
 }
 
 void OnPowerEvent(UiPagePowerEvent event) {
@@ -821,6 +991,7 @@ void DestroyRuntime() {
     rt->suspended = true;
     rt->http_transport.SetCancelled(true);
     BookReaderPrefsSyncGlyphAa(0);
+    DetachDisplayPerf();
 
     if (rt->shell != nullptr) {
         /* owns_core = true -> tears down LVGL widgets, frees PSRAM buffers,
@@ -1069,6 +1240,7 @@ lv_obj_t *WeReadScreen::Create() {
 
     s_lifecycle.Bind(scr, {OnPeriodicUpdate, OnPowerEvent, OnLeaveScreen, 100u});
 
+    AttachDisplayPerf(disp);
     const int64_t t_before_sync = esp_timer_get_time();
     (void)ibr_lvgl_shell_sync(rt->shell, true);
     const int64_t t_done = esp_timer_get_time();

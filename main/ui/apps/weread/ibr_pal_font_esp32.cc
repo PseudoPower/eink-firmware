@@ -199,6 +199,29 @@ int16_t FaceMeasureAdvance(void *raw_ctx, uint32_t codepoint) {
                                 : static_cast<int>(w->face.em_width));
 }
 
+/* Coverage remap equivalent to page_text_raster: mono => any coverage is ink;
+ * antialias => darken gray edges by aa_strength (FinishTextRaster). */
+const uint8_t *ReaderInkLut() {
+    static uint8_t s_lut[2][3][256];
+    static std::atomic<bool> s_ready{false};
+    if (!s_ready.load(std::memory_order_acquire)) {
+        for (int strength = 0; strength < 3; ++strength) {
+            for (int a = 0; a < 256; ++a) {
+                s_lut[0][strength][a] = a != 0 ? 255u : 0u;
+                int p = 255 - a;
+                if (p != 0 && p != 255) {
+                    p -= p * (2 - strength) * 2 / 5;
+                }
+                s_lut[1][strength][a] = static_cast<uint8_t>(255 - p);
+            }
+        }
+        s_ready.store(true, std::memory_order_release);
+    }
+    const int aa = BookReaderPrefsAntialias() != 0 ? 1 : 0;
+    const int strength = std::clamp(BookReaderPrefsTextValue(BookTextOption::AaStrength), 0, 2);
+    return s_lut[aa][strength];
+}
+
 bool FaceGetGlyph(void *raw_ctx, uint32_t codepoint, rd_glyph_t *out) {
     if (out == nullptr) {
         return false;
@@ -293,6 +316,22 @@ bool FaceGetGlyph(void *raw_ctx, uint32_t codepoint, rd_glyph_t *out) {
     }
     if (a8_ptr == nullptr) {
         return false;
+    }
+
+    /* Match the local reader's glyph weight (page_text_raster.cc): ibreader blends
+     * coverage linearly and later thresholds at ~50%, which drops thin CJK strokes. */
+    {
+        const uint8_t *lut = ReaderInkLut();
+        uint8_t *dst = unpack_mem;
+        for (uint16_t y = 0u; y < gdsc.box_h; ++y) {
+            const uint8_t *s = a8_ptr + static_cast<size_t>(y) * a8_stride;
+            uint8_t *d = dst + static_cast<size_t>(y) * gdsc.box_w;
+            for (uint16_t x = 0u; x < gdsc.box_w; ++x) {
+                d[x] = lut[s[x]];
+            }
+        }
+        a8_ptr    = dst;
+        a8_stride = gdsc.box_w;
     }
 
     out->bitmap    = a8_ptr;
@@ -487,6 +526,24 @@ const rd_face_t *ResolveUiFont(void *raw_ctx, const rd_text_style_t *style) {
     return &p->ui_normal.face;
 }
 
+/* Log the selected reader face once per change (kind/size/aa) for field diagnostics. */
+const rd_face_t *LogBookFace(const rd_face_t *face, const char *kind, uint16_t want_px) {
+    static std::atomic<uint32_t> s_last_sig{0u};
+    const int aa = BookReaderPrefsAntialias() != 0 ? 1 : 0;
+    const int strength = std::clamp(BookReaderPrefsTextValue(BookTextOption::AaStrength), 0, 2);
+    /* Size is deliberately excluded: headings resolve larger faces on every layout. */
+    const uint32_t sig = static_cast<uint32_t>(static_cast<uint8_t>(kind[0])) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(kind[1])) << 8) |
+                         (static_cast<uint32_t>(aa) << 24) | (static_cast<uint32_t>(strength) << 25) |
+                         (1u << 28);
+    if (s_last_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+        ESP_LOGI(kTag, "book_face kind=%s want=%u size=%d line_h=%d aa=%d aa_strength=%d ink=%s",
+                 kind, static_cast<unsigned>(want_px), face ? face->size_px : -1,
+                 face ? face->line_height : -1, aa, strength, aa ? "darken" : "any_coverage");
+    }
+    return face;
+}
+
 const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
     auto *p = static_cast<ibr_pal_font_esp32_t *>(raw_ctx);
     if (p == nullptr) {
@@ -503,7 +560,7 @@ const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
         const RomFontInfo rom = RomFontQuery();
         if (rom.installed && (RomFontIsFile(pref_file) || pref_file == nullptr || pref_file[0] == '\0')) {
             if (const rd_face_t *rom_face = ResolveVectorFace(p, kRomFontFile, true, want, fallback_lv)) {
-                return rom_face;
+                return LogBookFace(rom_face, "rom", want);
             }
         }
     }
@@ -515,7 +572,7 @@ const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
             char full_path[SD_FILE_PATH_CAPACITY]{};
             std::snprintf(full_path, sizeof(full_path), "%s/%s", SD_PATH_FONT_SRC, pref_file);
             if (const rd_face_t *sd_ttf = ResolveVectorFace(p, full_path, false, want, fallback_lv)) {
-                return sd_ttf;
+                return LogBookFace(sd_ttf, "sd_ttf", want);
             }
         } else if (HasEfExt(pref_file) && !SdAccessIsQuiescing() &&
                    SdAccessStatus().code == StorageErrorCode::None) {
@@ -529,19 +586,19 @@ const rd_face_t *ResolveBookFont(void *raw_ctx, const rd_text_style_t *style) {
                 InitFaceWrap(&p->book_ef, p, bf, BookLayoutFont(), fallback_lv,
                              static_cast<uint16_t>(bf->line_height > 4 ? bf->line_height - 4 : 30),
                              0u, nullptr, true);
-                return &p->book_ef.face;
+                return LogBookFace(&p->book_ef.face, "ef", want);
             }
         }
     }
 
     /* 3) Built-in Flash fontpack (25px / 30px / UiFont()) fallback */
     if (want <= 26u && p->ui_small.render_font != nullptr) {
-        return &p->ui_small.face;
+        return LogBookFace(&p->ui_small.face, "fp25", want);
     }
     if (style != nullptr && (style->flags & RD_STYLE_BOLD) != 0u && p->ui_bold.render_font != nullptr) {
         return &p->ui_bold.face;
     }
-    return &p->ui_normal.face;
+    return LogBookFace(&p->ui_normal.face, "fp30", want);
 }
 
 }  // namespace
