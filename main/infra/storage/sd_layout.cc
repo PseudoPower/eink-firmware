@@ -2,8 +2,10 @@
 #include <esp_random.h>
 #include "infra/storage/sd_paths.h"
 #include "sd_work_file.h"
+#if !CONFIG_EINK_MINIMAL_UI
 #include "infra/network/endpoints/api_endpoints.h"
 #include "lang_literals.h"
+#endif
 
 struct SdLayoutDirectory {
     const char* path;    // 已登记目录
@@ -129,9 +131,9 @@ static int SdWriteTextIfAbsent(const char* path, const char* body, size_t body_l
  * @return 1 两份都已就绪（或本轮写成功），0 目录不可用或任一份写失败
  */
 int SdEnsureUploadReadme(void) {
-#if CONFIG_METALIO_LINKUI
-    return 1;  // Never clean up legacy root files.
-#endif
+#if CONFIG_METALIO_LINKUI || CONFIG_EINK_MINIMAL_UI
+    return 1;  // Never clean up legacy root files or pull legacy lang_literals in minimal UI.
+#else
     static const char* kTag = "sd_paths";
     if (!SdEnsureDir(SD_MOUNT_POINT "/metalio") || !SdEnsureDir(SD_APP_ROOT)) {
         ESP_LOGW(kTag, "ensure %s for upload readme failed errno=%d", SD_APP_ROOT, errno);
@@ -161,6 +163,7 @@ int SdEnsureUploadReadme(void) {
     const int zh_ok = SdWriteTextIfAbsent(SD_PATH_UPLOAD_README_ZH, zh, strlen(zh));
     const int en_ok = SdWriteTextIfAbsent(SD_PATH_UPLOAD_README_EN, en, strlen(en));
     return (zh_ok && en_ok) ? 1 : 0;
+#endif
 }
 
 int SdCreateWorkFile(SdWorkArea area, const char* prefix, char* path, size_t capacity) {

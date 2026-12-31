@@ -17,7 +17,9 @@
 
 #include "boards/common/storage/sd_access.h"
 #include "infra/storage/sd_paths.h"
+#if !CONFIG_EINK_MINIMAL_UI
 #include "sysmgmt/power/policy/power_policy.h"
+#endif
 
 namespace {
 
@@ -295,8 +297,10 @@ RomFontStatus RomFontInstallFromFile(const char* sd_path, const char* filename,
         }
     } guard;
 
+#if !CONFIG_EINK_MINIMAL_UI
     PowerNeedHold awake(PowerNeed::StandbyInhibit);
     PowerCpuWorkHold cpu_work;
+#endif
 
     auto* buf = static_cast<uint8_t*>(heap_caps_malloc(kSectorSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!buf) return RomFontStatus::kNoMemory;
@@ -459,8 +463,10 @@ RomFontStatus RomFontClear() {
         }
     } guard;
 
+#if !CONFIG_EINK_MINIMAL_UI
     PowerNeedHold awake(PowerNeed::StandbyInhibit);
     PowerCpuWorkHold cpu_work;
+#endif
     if (esp_partition_erase_range(part, 0, kSectorSize) != ESP_OK) {
         return RomFontStatus::kFlashError;
     }

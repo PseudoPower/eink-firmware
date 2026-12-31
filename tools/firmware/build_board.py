@@ -15,8 +15,10 @@ ALIASES = {
     "470-reader": "metalio_eink4_plus",
     "470-reader-single": "metalio_eink4_plus",
     "470-reader-linkui": "metalio_eink4_plus",
+    "470-minimal": "metalio_eink4_plus",
     "397": "metalio_eink4",
     "397-reader": "metalio_eink4",
+    "397-minimal": "metalio_eink4",
     "397-lite": "metalio_eink4_lite",
     "metalio-e-ink4-plus": "metalio_eink4_plus",
     "metalio-e-ink-4": "metalio_eink4",
@@ -55,7 +57,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "board",
-        help="470-reader-single, 470-reader-linkui, 470-reader, 470, 397-reader, 397, 397-lite, "
+        help="470-reader-single, 470-reader-linkui, 470-reader, 470, 470-minimal, "
+             "397-reader, 397, 397-lite, 397-minimal, generic_s3_spi_epd-minimal, "
              "or a BSP board directory name under components/eink_bsp/boards/; append -global for Global",
     )
     parser.add_argument("action", choices=["build", "reconfigure", "menuconfig"], nargs="?", default="build")
@@ -68,6 +71,9 @@ def main():
     linkui = args.board == "470-reader-linkui"
     single = args.board == "470-reader-single"
     base_name = args.board[:-7] if international else args.board
+    minimal = base_name.endswith("-minimal")
+    if minimal:
+        base_name = base_name[:-8]
     bsp_board = ALIASES.get(base_name, base_name)
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", bsp_board):
         parser.error("Invalid board directory name")
@@ -135,6 +141,7 @@ def main():
                       else "CONFIG_PRODUCT_DOMESTIC=y\n# CONFIG_PRODUCT_GLOBAL is not set\n")
     # All profiles build unified pure Wi-Fi E-Ink reader firmware.
     selected_text += "CONFIG_METALIO_READER=y\nCONFIG_WR_WITH_IKB=y\n# CONFIG_BT_ENABLED is not set\n"
+    selected_text += ("CONFIG_EINK_MINIMAL_UI=y\n" if minimal else "# CONFIG_EINK_MINIMAL_UI is not set\n")
     if linkui:
         selected_text += (
             "CONFIG_METALIO_LINKUI=y\n"
@@ -162,6 +169,7 @@ def main():
         sys.executable, str(Path(idf) / "tools/idf.py"), "-B", str(build),
         "-D", "IDF_TARGET=" + target,
         "-D", "BSP_BOARD=" + bsp_board,
+        "-D", "EINK_MINIMAL_UI=" + ("ON" if minimal else "OFF"),
         "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
         "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults),
         args.action,
@@ -187,6 +195,7 @@ def main():
         if ((bsp_selection + "=y") not in active or
                 ("CONFIG_METALIO_LINKUI=y" in active) != linkui or
                 ("CONFIG_METALIO_SINGLE_SLOT=y" in active) != single or
+                ("CONFIG_EINK_MINIMAL_UI=y" in active) != minimal or
                 "CONFIG_METALIO_READER=y" not in active or
                 "CONFIG_WR_WITH_IKB=y" not in active or
                 "CONFIG_BT_ENABLED=y" in active or

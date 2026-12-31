@@ -23,6 +23,7 @@ See the [project README](../README.md) for features/getting started and the [too
 - [`eink_bsp` HAL and minimal interface contract v1.0 (Chinese)](eink-bsp-contract.md)
 - [WeRead Provider migration and firmware acceptance (Chinese)](weread-provider.md)
 - [Five-repo Plan B Round 2 & hardware BSP isolation implementation plan (Chinese)](implementation-plan.md)
+- [Zero-LVGL minimalist E-Ink system UI design & specification (Wave 7.1, Chinese)](minimal-ui-design.md)
 - [ELF apps, loader and development](../tools/elf_app/README.md)
 - [UI scheduling and reader work](ui-scheduling.md)
 - [Display and refresh](../main/ui/README.md)
