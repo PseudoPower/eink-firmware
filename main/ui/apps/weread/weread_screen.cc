@@ -13,6 +13,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <lvgl.h>
 
 #include "bsp_display.h"
@@ -79,14 +80,27 @@ bool HasVectorFontExt(const char *name) {
     return ext != nullptr && (::strcasecmp(ext, ".ttf") == 0 || ::strcasecmp(ext, ".otf") == 0);
 }
 
+bool s_migrated_once = false;
+unsigned s_migrated_mount_gen = 0u;
+bool s_dirs_ensured_once = false;
+unsigned s_dirs_ensured_mount_gen = 0u;
+bool s_recovered_once = false;
+unsigned s_recovered_mount_gen = 0u;
+
 void MigrateLegacyWeReadDirIfNeeded() {
     if (std::strcmp(SD_PATH_WEREAD_LEGACY, SD_PATH_WEREAD) == 0) {
+        return;
+    }
+    const unsigned mgen = SdAccessMountGeneration();
+    if (s_migrated_once && s_migrated_mount_gen == mgen) {
         return;
     }
     SdAccessTransaction tx;
     if (!tx || SdAccessIsQuiescing()) {
         return;
     }
+    s_migrated_once      = true;
+    s_migrated_mount_gen = mgen;
     struct stat st{};
     if (::stat(SD_PATH_WEREAD_LEGACY, &st) != 0 || !S_ISDIR(st.st_mode)) {
         return;
@@ -98,18 +112,17 @@ void MigrateLegacyWeReadDirIfNeeded() {
     }
 }
 
-void EnsureStorageDirectories(const ibr_pal_t &pal) {
-    bool admitted = false;
-    {
-        SdAccessTransaction tx;
-        if (tx && !SdAccessIsQuiescing()) {
-            admitted = true;
-            (void)SdEnsureDir(SD_PATH_WEREAD);
-            (void)SdEnsureDir(kBooksRootDir);
-        }
+void EnsureStorageDirectories() {
+    const unsigned mgen = SdAccessMountGeneration();
+    if (s_dirs_ensured_once && s_dirs_ensured_mount_gen == mgen) {
+        return;
     }
-    if (admitted && pal.fs.recover_dir != nullptr) {
-        (void)pal.fs.recover_dir(pal.fs.ctx, SD_PATH_WEREAD);
+    SdAccessTransaction tx;
+    if (tx && !SdAccessIsQuiescing()) {
+        (void)SdEnsureDir(SD_PATH_WEREAD);
+        (void)SdEnsureDir(kBooksRootDir);
+        s_dirs_ensured_once      = true;
+        s_dirs_ensured_mount_gen = mgen;
     }
 }
 
@@ -282,6 +295,7 @@ struct WeReadScreenRuntime {
     ibr_pal_image_esp32_t *img_pal = nullptr;
     ibr_pal_font_esp32_t  *font_pal = nullptr;
     ibr_pal_t              pal{};
+    ikb_err_t (*orig_recover_dir)(void *ctx, const char *dir_path) = nullptr;
     ibr_core_t            *core = nullptr;
     ibr_lvgl_shell_t      *shell = nullptr;
     void                  *wra_prov_ctx = nullptr;
@@ -818,6 +832,7 @@ void DestroyRuntime() {
         ibr_core_destroy(rt->core);
         rt->core = nullptr;
     }
+    weread_provider_set_initial_client(nullptr, false);
     weread_provider_set_http_backend(nullptr);
     weread_provider_set_platform_hooks(nullptr);
 
@@ -847,6 +862,7 @@ void OnLeaveScreen() {
 }  // namespace
 
 lv_obj_t *WeReadScreen::Create() {
+    const int64_t t_create_start = esp_timer_get_time();
     s_lifecycle.Unbind();
     DestroyRuntime();
     ScreenSetIsHome(false);
@@ -931,6 +947,25 @@ lv_obj_t *WeReadScreen::Create() {
 
     ibr_pal_mem_esp32_bind(rt->mem_pal, &rt->pal);
     ibr_pal_fs_esp32_bind(rt->fs_pal, &rt->pal);
+    rt->orig_recover_dir = rt->pal.fs.recover_dir;
+    if (rt->orig_recover_dir != nullptr) {
+        rt->pal.fs.recover_dir = [](void *fs_ctx, const char *dir_path) -> ikb_err_t {
+            if (g_rt == nullptr || g_rt->orig_recover_dir == nullptr) {
+                return IKB_OK;
+            }
+            const bool is_weread_root = (dir_path != nullptr && std::strcmp(dir_path, SD_PATH_WEREAD) == 0);
+            const unsigned mgen = SdAccessMountGeneration();
+            if (is_weread_root && s_recovered_once && s_recovered_mount_gen == mgen) {
+                return IKB_OK;
+            }
+            const ikb_err_t rc = g_rt->orig_recover_dir(fs_ctx, dir_path);
+            if (is_weread_root && rc == IKB_OK) {
+                s_recovered_once      = true;
+                s_recovered_mount_gen = mgen;
+            }
+            return rc;
+        };
+    }
     ibr_pal_task_esp32_bind(rt->task_pal, &rt->pal);
 
     if (ibr_pal_image_esp32_create(&rt->img_pal, &rt->pal.large_alloc) != IKB_OK ||
@@ -955,7 +990,7 @@ lv_obj_t *WeReadScreen::Create() {
 
     g_active_transport = &rt->http_transport;
     MigrateLegacyWeReadDirIfNeeded();
-    EnsureStorageDirectories(rt->pal);
+    EnsureStorageDirectories();
 
     rt->wr_client = wr_client_create(&rt->http_transport.wr_hal, nullptr);
     if (rt->wr_client != nullptr) {
@@ -968,6 +1003,7 @@ lv_obj_t *WeReadScreen::Create() {
 
     weread_provider_set_http_backend(&kEsp32WraHttpBackend);
     weread_provider_set_platform_hooks(&kEsp32WraPlatformHooks);
+    weread_provider_set_initial_client(rt->wr_client, false);
 
     ibr_core_cfg_t core_cfg{};
     ibr_core_cfg_default(&core_cfg);
@@ -982,8 +1018,7 @@ lv_obj_t *WeReadScreen::Create() {
 
     if (rt->wr_client == nullptr ||
         ibr_core_create(&rt->core, &core_cfg) != IKB_OK ||
-        ibr_core_add_provider(rt->core, weread_provider_get(), &rt->wra_prov_ctx) != IKB_OK ||
-        weread_provider_attach_client(rt->wra_prov_ctx, rt->wr_client, false) != IKB_OK) {
+        ibr_core_add_provider(rt->core, weread_provider_get(), &rt->wra_prov_ctx) != IKB_OK) {
         ESP_LOGE(kTag, "ibr_core / weread provider mount failed");
         DestroyRuntime();
         return scr;
@@ -1034,7 +1069,13 @@ lv_obj_t *WeReadScreen::Create() {
 
     s_lifecycle.Bind(scr, {OnPeriodicUpdate, OnPowerEvent, OnLeaveScreen, 100u});
 
+    const int64_t t_before_sync = esp_timer_get_time();
     (void)ibr_lvgl_shell_sync(rt->shell, true);
+    const int64_t t_done = esp_timer_get_time();
+    ESP_LOGI(kPerfTag, "screen_open init_us=%lld sync_us=%lld total_us=%lld",
+             static_cast<long long>(t_before_sync - t_create_start),
+             static_cast<long long>(t_done - t_before_sync),
+             static_cast<long long>(t_done - t_create_start));
     LogReaderPerfIfNeeded(rt);
     return scr;
 }

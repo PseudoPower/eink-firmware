@@ -14,6 +14,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lvgl.h>
@@ -426,6 +427,7 @@ const rd_face_t *ResolveVectorFace(ibr_pal_font_esp32_t *p, const char *path,
         }
     }
 
+    const int64_t t_open_start = esp_timer_get_time();
     TtfRuntime *ttf = nullptr;
     if (is_rom) {
         ttf = TtfRuntimeOpen(kRomFontFile, static_cast<int>(clamped_px), TtfRuntimeUse::Reader);
@@ -439,6 +441,10 @@ const rd_face_t *ResolveVectorFace(ibr_pal_font_esp32_t *p, const char *path,
     if (ttf == nullptr) {
         return nullptr;
     }
+    ESP_LOGI(kTag, "open_ttf size=%u rom=%d us=%lld",
+             static_cast<unsigned>(clamped_px),
+             is_rom ? 1 : 0,
+             static_cast<long long>(esp_timer_get_time() - t_open_start));
 
     size_t victim = 0u;
     for (size_t i = 0u; i < kMaxVectorSlots; ++i) {
