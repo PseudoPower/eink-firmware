@@ -25,7 +25,9 @@ STOCK_ONLY = (
     "opus_encode", "opus_decode", "mp3dec_", "_binary_factory_test_audio_ogg",
 )
 READER_ONLY = (
-    "WeReadScreen::Create()", "wr_hal_esp32_create", "wr_auth_start_qr", "wr_auth_poll_qr",
+    "WeReadScreen::Create()", "ibr_core_create", "ibr_lvgl_shell_create",
+    "weread_provider_get", "rd_source_weread_create",
+    "wr_hal_esp32_create", "wr_auth_start_qr", "wr_auth_poll_qr",
     "wr_auth_login", "wr_auth_refresh", "wr_shelf_sync_ids", "wr_shelf_fetch_books",
     "wr_book_get_chapters", "wr_book_cover", "wr_image_read",
 )

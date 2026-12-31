@@ -411,9 +411,11 @@ set(FIRMWARE_SRCS
         "infra/image/jpeg/jpeg_memory.cc"
 
         "ui/apps/files/files_screen.cc"
-        "business/weread/weread_library.cc"
-        "business/weread/weread_reading.cc"
-        "business/weread/weread_service.cc"
+        "infra/inkbook/ibr_pal_mem_esp32.cc"
+        "infra/inkbook/ibr_pal_fs_esp32.cc"
+        "infra/inkbook/ibr_pal_task_esp32.cc"
+        "infra/inkbook/ibr_pal_image_esp32.cc"
+        "ui/apps/weread/ibr_pal_font_esp32.cc"
         "ui/apps/weread/weread_screen.cc"
         ${BOOK_SCREEN_SRCS}
         ${CLOUD_SCREEN_SRCS}

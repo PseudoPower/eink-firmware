@@ -162,6 +162,7 @@ def main() -> None:
             f"-I{INKBOOK / 'libs/ikb/include'}",
             f"-I{IBREADER / 'libs/reader/include'}",
             f"-I{IBREADER / 'libs/pal/include'}",
+            f"-I{IBREADER / 'libs/core/include'}",
             f"-I{IBREADER / 'libs/ui/include'}",
             f"-I{IBREADER / 'apps/reader'}",
             f"-isystem{IBREADER / 'third_party'}",
@@ -175,6 +176,7 @@ def main() -> None:
         c_sources = (
             sorted((INKBOOK / "libs/ikb/src").glob("*.c"))
             + sorted((IBREADER / "libs/reader/src").glob("*.c"))
+            + sorted((IBREADER / "libs/core/src").glob("*.c"))
             + sorted((IBREADER / "libs/ui/src").glob("*.c"))
             + [IBREADER / "apps/reader/font_builtin.c"]
             + sorted((LIBWEREAD / "src").rglob("*.c"))

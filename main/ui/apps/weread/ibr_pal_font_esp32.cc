@@ -37,13 +37,17 @@ constexpr size_t kGlyphScratchBytes = kGlyphScratchHalf * 2u;             /* 32 
 constexpr size_t kScratchTaskSlots = 3u;
 constexpr size_t kMaxVectorSlots = 8u;
 
-/* Ensure single_fontpack.py retains 25@2 & 30@2 glyphs for all ibreader &
- * weread-app declarative UI labels on 470-reader-single builds. */
+/* Ensure single_fontpack.py retains 25@2 & 30@2 glyphs for all ibreader,
+ * ibr_ui_lvgl, and weread-app declarative UI labels on 470-reader-single builds. */
 [[maybe_unused]] constexpr const char *kRetainedIbrUiLiterals =
     "微信读书本地书库书源扫码登录网络设置离线书架刷新目录离线管理同步进度账号"
     "合并导出删除缓存重试加载章节返回退出阅读字号插图注释页章共本已就绪待展开"
     "缺图需购买未缓存损坏整书已合并使用手机微信扫描二维码确认正在后台连接拉取"
-    "全部仅行内仅占位隐藏关闭当前处于模式请重试选择书籍清理失败禁止";
+    "全部仅行内仅占位隐藏关闭当前处于模式请重试选择书籍清理失败禁止"
+    "上一页下一页暂无内容上一章下一章读完字体行距紧凑标准宽松特宽段距无边距"
+    "窄宽缩进开关两端对齐左对齐抗锯齿黑白字页脚已显示沉浸阅读下一章预载已开"
+    "已关更多本页脚注上一条下一条我的书架书籍与离线操作采用云端保留本地稍后"
+    "处理阅读进度冲突取消小大内置默认";
 
 uint32_t DecodeUtf8One(const uint8_t *s, size_t rem, size_t *out_adv) {
     if (rem == 0u) {
