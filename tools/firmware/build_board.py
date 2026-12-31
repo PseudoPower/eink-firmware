@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from resolve_version import render_header, resolve as resolve_fw_version, write_header_if_changed
+
 ROOT = Path(__file__).resolve().parents[2]
 BSP_BOARDS_DIR = ROOT / "components/eink_bsp/boards"
 ALIASES = {
@@ -158,10 +160,14 @@ def main():
     if not selected_defaults.exists() or selected_defaults.read_text(encoding="utf-8") != selected_text:
         selected_defaults.write_text(selected_text, encoding="utf-8")
     defaults.append(selected_defaults)
+    ver_info = resolve_fw_version(ROOT)
+    fw_build_version = str(ver_info["project_ver"])
+    write_header_if_changed(build / "esp-idf/main/generated/build_version.h", render_header(ver_info))
     command = [
         sys.executable, str(Path(idf) / "tools/idf.py"), "-B", str(build),
         "-D", "IDF_TARGET=" + target,
         "-D", "BSP_BOARD=" + bsp_board,
+        "-D", "FW_BUILD_VERSION=" + fw_build_version,
         "-D", "SDKCONFIG=" + str(build / "sdkconfig"),
         "-D", "SDKCONFIG_DEFAULTS=" + ";".join(str(p) for p in defaults),
         args.action,

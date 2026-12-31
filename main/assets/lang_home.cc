@@ -1078,6 +1078,7 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(OTA_ALREADY_LATEST, "当前已是最新版本", "Firmware is up to date")                                                                                                                    \
     X(SETTINGS_ABOUT_FW, "固件版本", "Firmware version")                                                                                                                                   \
     X(SETTINGS_ABOUT_FW_VER_FMT, "v%s", "v%s")                                                                                                                                             \
+    X(SETTINGS_ABOUT_ENGINE, "阅读引擎", "Reader engine")                                                                                                                                  \
     X(SETTINGS_ABOUT_BUILD, "编译时间", "Build time")                                                                                                                                      \
     X(SETTINGS_ABOUT_MAC, "MAC 地址", "MAC")                                                                                                                                               \
     X(SETTINGS_ABOUT_FLASH, "Flash 容量", "Flash")                                                                                                                                         \

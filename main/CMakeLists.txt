@@ -588,6 +588,18 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     LV_LVGL_H_INCLUDE_SIMPLE
 )
 
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    set(_build_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/build_version.h")
+    execute_process(
+        COMMAND "${PYTHON}" "${PROJECT_DIR}/tools/firmware/resolve_version.py"
+            --root "${PROJECT_DIR}" --header "${_build_version_header}"
+        RESULT_VARIABLE _build_version_rc
+    )
+    if(NOT _build_version_rc EQUAL 0)
+        message(FATAL_ERROR "Failed to generate ${_build_version_header}")
+    endif()
+endif()
+
 if(CONFIG_FATFS_CODEPAGE_936)
     idf_component_get_property(_fatfs_dir fatfs COMPONENT_DIR)
     set(_cp936_generator "${PROJECT_DIR}/tools/firmware/generate_fatfs_cp936.py")

@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 
+#include <esp_app_desc.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -22,6 +23,7 @@
 
 #include "bsp_display.h"
 #include "bsp_profile.h"
+#include "build_version.h"
 #include "boards/common/board/board.h"
 #include "boards/common/storage/sd_access.h"
 #include "business/reader/book_reader_prefs.h"
@@ -1132,6 +1134,32 @@ lv_obj_t *WeReadScreen::Create() {
     lv_obj_set_ext_click_area(back_btn, UiSx(18));
     lv_obj_align(back_btn, LV_ALIGN_LEFT_MID, kScreenListSideInset, 0);
     ScreenCreatePageTitle(page_header, "微信读书", kScreenTitleSide);
+    {
+        const esp_app_desc_t *app_desc = esp_app_get_description();
+        const char *ver_str = (app_desc != nullptr && app_desc->version[0] != '\0')
+                            ? app_desc->version
+                            : FW_PROJECT_VER;
+        const char *dash = std::strchr(ver_str, '-');
+        char ver_badge[32];
+        if (dash != nullptr) {
+            const size_t base_len = std::min<size_t>(static_cast<size_t>(dash - ver_str), 20u);
+            std::snprintf(ver_badge, sizeof(ver_badge), "v%.*s+", static_cast<int>(base_len), ver_str);
+        } else {
+            std::snprintf(ver_badge, sizeof(ver_badge), "v%s", ver_str);
+        }
+        const lv_font_t *cap_font = UiFont(UiFontRole::Caption);
+        lv_obj_t *ver_lbl = lv_label_create(page_header);
+        lv_obj_remove_style_all(ver_lbl);
+        lv_label_set_text(ver_lbl, ver_badge);
+        lv_label_set_long_mode(ver_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_size(ver_lbl, UiSx(190),
+                        (cap_font != nullptr && cap_font->line_height > 0) ? cap_font->line_height : UiSy(30));
+        lv_obj_set_style_text_font(ver_lbl, cap_font, 0);
+        lv_obj_set_style_text_color(ver_lbl, UiColorForeground(), 0);
+        lv_obj_set_style_text_align(ver_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_clear_flag(ver_lbl, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(ver_lbl, LV_ALIGN_RIGHT_MID, -kScreenListSideInset, 0);
+    }
 
     const int32_t top   = static_cast<int32_t>(status.height) + kScreenListContentTop;
     const int32_t body_h = std::max<int32_t>(120, static_cast<int32_t>(disp_h) - top);
@@ -1325,7 +1353,11 @@ lv_obj_t *WeReadScreen::Create() {
     const int64_t t_before_sync = esp_timer_get_time();
     (void)ibr_lvgl_shell_sync(rt->shell, true);
     const int64_t t_done = esp_timer_get_time();
-    ESP_LOGI(kPerfTag, "screen_open init_us=%lld sync_us=%lld total_us=%lld",
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+    ESP_LOGI(kPerfTag, "screen_open ver=v%s fw=%s %s init_us=%lld sync_us=%lld total_us=%lld",
+             (app_desc != nullptr && app_desc->version[0] != '\0') ? app_desc->version : FW_PROJECT_VER,
+             FW_GIT_SHA,
+             FW_SUBMODULES_LOG,
              static_cast<long long>(t_before_sync - t_create_start),
              static_cast<long long>(t_done - t_before_sync),
              static_cast<long long>(t_done - t_create_start));

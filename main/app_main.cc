@@ -2,6 +2,7 @@
  * @file app_main.cc
  * @brief 初始化公共运行环境并启动应用
  */
+#include <esp_app_desc.h>
 #include <esp_event.h>
 #include <esp_log.h>
 #if !CONFIG_METALIO_LINKUI
@@ -9,6 +10,7 @@
 #else
 #include "boards/common/storage/linkui_storage.h"
 #endif
+#include "build_version.h"
 #include "infra/network/background_polling.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/sd_access.h"
@@ -41,7 +43,13 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(LinkuiInitStorage());
 #endif
 
-    ESP_LOGI(TAG, "Board bring-up");
+    const esp_app_desc_t* app = esp_app_get_description();
+    ESP_LOGI(TAG, "Board bring-up fw=v%s (%s) built=%s %s [%s]",
+             (app != nullptr && app->version[0] != '\0') ? app->version : FW_PROJECT_VER,
+             FW_GIT_SHA,
+             (app != nullptr) ? app->date : "",
+             (app != nullptr) ? app->time : "",
+             FW_SUBMODULES_LOG);
     if (!Application::GetInstance().Start()) {
         ESP_LOGW(TAG, "startup incomplete");
     }

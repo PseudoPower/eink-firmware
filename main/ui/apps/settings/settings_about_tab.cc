@@ -27,6 +27,7 @@
 #include "ui/apps/settings/settings_tabs.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
+#include "build_version.h"
 #include "boards/common/board/board.h"
 #include "ui/apps/settings/settings_common.h"
 #include "ui/apps/settings/settings_network_tab.h"
@@ -422,13 +423,22 @@ void SettingsAboutTab_Build(lv_obj_t* page, lv_event_cb_t /*open_binding*/) {
     auto* list = SettingsCreateListGroup(page);
     lv_obj_add_event_cb(list, [](lv_event_t*) { SettingsAboutTab_Reset(); }, LV_EVENT_DELETE, nullptr);
     const auto* app = esp_app_get_description();
-    char version[48];
-    std::snprintf(version, sizeof(version), LangString_SETTINGS_ABOUT_FW_VER_FMT, app->version);
+    const char* raw_ver = (app != nullptr && app->version[0] != '\0') ? app->version : FW_PROJECT_VER;
+    char ver_core[56];
+    if (FW_GIT_SHA[0] != '\0' && std::strcmp(FW_GIT_SHA, "unknown") != 0 &&
+        std::strstr(raw_ver, FW_GIT_SHA) == nullptr) {
+        std::snprintf(ver_core, sizeof(ver_core), "%s (%s)", raw_ver, FW_GIT_SHA);
+    } else {
+        std::snprintf(ver_core, sizeof(ver_core), "%s", raw_ver);
+    }
+    char version[64];
+    std::snprintf(version, sizeof(version), LangString_SETTINGS_ABOUT_FW_VER_FMT, ver_core);
 #if !CONFIG_METALIO_LINKUI && !CONFIG_METALIO_SINGLE_SLOT
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_FW, version, OnFirmwareRowClicked);
 #else
     SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_FW, version, nullptr);
 #endif
+    SettingsCreateListRow(list, LangString_SETTINGS_ABOUT_ENGINE, FW_ENGINE_SUMMARY, nullptr);
     BuildHardwareInfo(page, app);
 }
 

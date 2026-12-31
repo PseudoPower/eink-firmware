@@ -25,6 +25,7 @@ extern const char* LangString_WALLPAPER_ENTER_LOADING;
 extern const char* LangString_CLOUD_FETCH_FAIL;
 extern const char* LangString_OTA_CHECK_FAILED;
 extern const char* LangString_OTA_ALREADY_LATEST;
+extern const char* LangString_SETTINGS_ABOUT_ENGINE;
 extern const char* LangString_SETTINGS_TEST_MARGIN;
 extern const char* LangString_SETTINGS_SCREEN_MARGIN_TITLE;
 extern const char* LangString_SETTINGS_SCREEN_MARGIN_SET_OK;

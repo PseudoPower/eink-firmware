@@ -2,7 +2,7 @@
 # https://docs.espressif.com/projects/esp-idf/en/latest/api-guides/build-system.html
 cmake_minimum_required(VERSION 3.16)
 
-set(PROJECT_VER "2.0.94")
+set(PROJECT_VER "0.1.0")
 
 add_compile_options(-Wno-missing-field-initializers)
 
@@ -32,6 +32,27 @@ foreach(_ext_comp IN ITEMS
     list(APPEND EXTRA_COMPONENT_DIRS "${_ext_comp}")
 endforeach()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+if(DEFINED FW_BUILD_VERSION AND NOT "${FW_BUILD_VERSION}" STREQUAL "")
+    set(PROJECT_VER "${FW_BUILD_VERSION}")
+else()
+    execute_process(
+        COMMAND "${PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/tools/firmware/resolve_version.py"
+            --root "${CMAKE_CURRENT_LIST_DIR}" --base "${PROJECT_VER}" --project-ver
+        OUTPUT_VARIABLE _resolved_project_ver
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _resolved_project_ver_rc
+    )
+    if(_resolved_project_ver_rc EQUAL 0 AND NOT "${_resolved_project_ver}" STREQUAL "")
+        set(PROJECT_VER "${_resolved_project_ver}")
+    endif()
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/.git/HEAD")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/.git/HEAD")
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/.git/packed-refs")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/.git/packed-refs")
+endif()
 
 set(_profile_defaults)
 foreach(_profile IN LISTS SDKCONFIG_DEFAULTS)
