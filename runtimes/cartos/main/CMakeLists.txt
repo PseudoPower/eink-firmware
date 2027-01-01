@@ -41,7 +41,8 @@ set(_shared
     sysmgmt/runtime_hooks.cc
     sysmgmt/system_control.cc
     sysmgmt/system_state.cc
-    sysmgmt/tasks/task_executor.cc)
+    sysmgmt/tasks/task_executor.cc
+    ui/common/drawing/font/rom_font.cc)
 set(_includes
     boards/common/board boards/common/bus boards/common/display boards/common/haptics boards/common/input
     boards/common/input/buttons boards/common/io boards/common/monitor boards/common/power

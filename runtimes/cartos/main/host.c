@@ -159,16 +159,27 @@ static void start_panel(void)
     cart_eink_input_init(&d.input, &input, c->board);
 }
 
+static cart_font_cfg_t font_cfg(void)
+{
+    return d.cfg.font
+        ? (cart_font_cfg_t){.data = d.cfg.font, .size = d.cfg.font_size, .cache_bytes = FONT_CACHE}
+        : (cart_font_cfg_t){.data = font_start, .size = (size_t)(font_end - font_start), .cache_bytes = FONT_CACHE};
+}
+
 static void start_font(void)
 {
     const cart_sys_hal_t sys = large_heap(&d.font_hal, NULL);
-    const cart_font_cfg_t cfg = {.data = font_start, .size = (size_t)(font_end - font_start), .cache_bytes = FONT_CACHE};
-    must(cart_font_create(&sys, &cfg, &d.font), "font");
+    cart_font_cfg_t cfg = font_cfg();
+    if (d.cfg.font && cart_font_create(&sys, &cfg, &d.font) != CART_OK) {
+        d.cfg.font = NULL; /* 不能用时换回自带字体 */
+        cfg = font_cfg();
+    }
+    if (!d.font) must(cart_font_create(&sys, &cfg, &d.font), "font");
 }
 
 static void charge_font(void)
 {
-    const cart_font_cfg_t cfg = {.data = font_start, .size = (size_t)(font_end - font_start), .cache_bytes = FONT_CACHE};
+    const cart_font_cfg_t cfg = font_cfg();
     const size_t bytes = cart_font_footprint(&cfg);
     cart_mem_account_t account = {.pool = CART_MEM_SYSTEM};
     must(cart_bind_service(d.host, CART_UI_SERVICE, CART_UI_VERSION, &account.svc_id), "font account");

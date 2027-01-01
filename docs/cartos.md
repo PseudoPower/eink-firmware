@@ -15,7 +15,7 @@ python tools/firmware/build_board.py 397-cartos   # ESP32-S3
 | `470-cartos` | `partitions/470-single.csv` | 一个，4480 KiB | 被覆盖，只能从电脑用备份恢复；10 MiB 的 `user_font` 保留 |
 | `397-cartos` | `partitions/16m.csv` | 两个，各 5 MiB | 保留在另一个槽，可以切回 |
 
-470 采用单槽是为了保留 ROM 字体：两个应用与这个字体分区放不进 16 MiB。470 已能在真机上启动并画出桌面，397 尚未在真机上运行。
+470 采用单槽是为了保留 ROM 字体：两个应用与这个字体分区放不进 16 MiB。界面与阅读都使用 `user_font` 中的字体，没有有效字体时使用自带的霞鹜臻楷。CartOS 还不能写入这个分区，字体须由旧固件或 `subset_ttf.py --rom-out` 写入。470 已能在真机上启动并画出桌面，397 尚未在真机上运行。
 
 ## 组成
 

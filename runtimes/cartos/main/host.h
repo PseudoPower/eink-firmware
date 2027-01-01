@@ -12,6 +12,8 @@ extern "C" {
 typedef struct {
     const bsp_board_profile_t* board;
     const bsp_display_t* display; /* 已初始化 */
+    const uint8_t* font;          /* 一直映射着的字体文件，须可信；NULL 用自带字体 */
+    size_t font_size;
     cart_guard_t refreshing;      /* 刷新期间持有，在刷新任务中调用 */
     void (*read_supply)(void* ctx, cart_power_state_t* out);
     bool (*load)(void* ctx, uint32_t id, uint32_t* out); /* 设置项，见 cart_settings_v1.h */

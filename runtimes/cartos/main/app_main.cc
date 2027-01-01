@@ -24,6 +24,7 @@
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/power/power_lifecycle.h"
 #include "sysmgmt/system_control.h"
+#include "ui/common/drawing/font/rom_font.h"
 
 static constexpr const char* TAG = "Main";
 static constexpr int64_t kReportUs = 60 * 1000000LL;
@@ -163,10 +164,14 @@ extern "C" void app_main(void) {
     const bsp_display_t* display = BoardStart(OnInput);
     ESP_ERROR_CHECK(display ? ESP_OK : ESP_FAIL);
 
+    // 用户烧录的 ROM 字体。写入时先校验整个文件再提交头部，这里只核对头部。
+    static const auto rom_font = RomFontAcquire();
     static bool refreshing = false;
     const host_cfg_t cfg = {
         .board = bsp_board_get_profile(),
         .display = display,
+        .font = rom_font ? rom_font->data : nullptr,
+        .font_size = rom_font ? rom_font->size : 0,
         .refreshing = {BeginRefresh, EndRefresh, &refreshing},
         .read_supply = ReadSupply,
         .load = LoadSetting,
