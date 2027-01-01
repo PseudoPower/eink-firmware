@@ -2469,7 +2469,8 @@ void Test4D_P2WakePlaceholderRecoveryAndCycles(const fs::path &root) {
     }
 
     /* 5) Remount SD + second resume -> wra_resume detects 102 on disk -> renders real text
-     *    immediately with 0 manual page turns and 0 re-downloads! */
+     *    immediately with 0 manual page turns and 0 re-downloads of 102 (only 1 immediate
+     *    background prefetch queued for the unmaterialized next chapter 103)! */
     SimulatedSdRemount();
     assert(ibr_shell_resume(shell) == IKB_OK);
     assert(h.present_count > present_before_fail);
@@ -2482,7 +2483,9 @@ void Test4D_P2WakePlaceholderRecoveryAndCycles(const fs::path &root) {
 
     wra_provider_stats_t pst_after_wake{};
     weread_provider_get_stats(wra_ctx, &pst_after_wake);
-    assert(pst_after_wake.jobs_submitted == pst_before_sleep.jobs_submitted); /* 0 re-downloads! */
+    assert(pst_after_wake.jobs_submitted == pst_before_sleep.jobs_submitted + 1u);
+    assert(pst_after_wake.inflight_jobs == 1u);
+    assert(!fs::exists(ikc103));
 
     /* 6) Inject a late pre-sleep task completion after wake -> current page/progress untouched! */
     assert(sess->cur.layout.page_count >= 4u);
@@ -4576,6 +4579,103 @@ void Test5G_Large3000ChapterCatalogUnderEsp32PsramBudget(const fs::path &root) {
         static_cast<unsigned>(http_st.chapter_info_calls));
 }
 
+/* ---- Test 5H: WeRead immediate on-open prefetch -> next_cache warm -> 0us cross-chapter + Page 0 prerender hit ---- */
+void Test5H_WeReadImmediatePrefetchWarmNextAndPrerenderHit(const fs::path &root) {
+    const fs::path cache_dir = root / "test5h_preload_warm";
+    SeedThreeChapterBookFixture(cache_dir, /*unpack_102=*/false);
+
+    wr_hal_t ihal{};
+    wr_client_t *ic = OpenTestInspectorClient(cache_dir, "92", &ihal);
+
+    wr_book_t ba{};
+    std::strcpy(ba.book_id, "BOOK_A");
+    ba.version      = 1;
+    ba.format       = WR_FORMAT_EPUB;
+    ba.chapter_size = 3;
+
+    char ikc102[620]{};
+    assert(wr_ikc_chapter_path(ic, &ba, 102, ikc102, sizeof(ikc102)) == WR_OK);
+    assert(!fs::exists(ikc102));
+
+    TestSdPlatformHooks sd_hooks;
+    const wra_platform_hooks_t phooks = sd_hooks.Hooks();
+
+    Esp32PalHarness h;
+    h.Init(684u, 1216u, 16u, IKB_PIX_I4, nullptr, /*manual_io=*/true);
+    h.net_online = false;
+
+    weread_provider_set_http_backend(nullptr);
+    weread_provider_set_platform_hooks(&phooks);
+
+    ibr_shell_cfg_t sh_cfg{};
+    ibr_shell_cfg_default(&sh_cfg);
+    sh_cfg.pal              = &h.pal;
+    sh_cfg.cache_dir        = cache_dir.c_str();
+    sh_cfg.enable_prerender = true;
+
+    ibr_shell_t *shell = nullptr;
+    assert(ibr_shell_create(&shell, &sh_cfg) == IKB_OK);
+    void *wra_ctx = nullptr;
+    assert(ibr_shell_add_provider(shell, weread_provider_get(), &wra_ctx) == IKB_OK);
+    assert(ibr_shell_force_present(shell) == IKB_OK);
+
+    /* 1) Open BOOK_A -> lands on Chapter 101 Page 0 and IMMEDIATELY queues prefetch(102) */
+    SendKey(shell, IBR_KEY_SELECT);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    assert(sess != nullptr && !sess->cur.missing && sess->cur.chapter_uid == 101u);
+    assert(sess->cur_page == 0u && sess->cur.layout.page_count >= 3u);
+
+    wra_provider_stats_t pst_open{};
+    weread_provider_get_stats(wra_ctx, &pst_open);
+    assert(pst_open.jobs_submitted == 1u && pst_open.inflight_jobs == 1u);
+    assert(!fs::exists(ikc102));
+
+    /* 2) Complete prefetch(102) in background IO + poll UI -> 102.ikc materialized on Page 0! */
+    assert(ibr_pal_task_esp32_run_one_io(h.task));
+    assert(ibr_shell_poll_providers(shell) == IKB_OK);
+    assert(fs::exists(ikc102));
+
+    /* 3) Advance to penultimate page so prerender worker warms next_cache + Page 0 of Chapter 102 */
+    while (sess->cur_page + 2u < sess->cur.layout.page_count) {
+        SendKey(shell, IBR_KEY_NEXT);
+    }
+    assert(sess->cur.chapter_uid == 101u);
+    h.pal.task.wait_prerender(h.pal.task.ctx);
+    assert(sess->next_cache.valid && !sess->next_cache.missing
+           && sess->next_cache.chapter_uid == 102u);
+
+    /* Turn to final page of 101, let prerender settle (102 Page 0 stays cached/rendered) */
+    SendKey(shell, IBR_KEY_NEXT);
+    assert(sess->cur.chapter_uid == 101u && sess->cur_page + 1u == sess->cur.layout.page_count);
+    h.pal.task.wait_prerender(h.pal.task.ctx);
+
+    ibr_shell_stats_t sh_before{};
+    ibr_shell_get_stats(shell, &sh_before);
+
+    /* 4) Cross chapter boundary -> zero open/read/layout time + Page 0 prerender hit! */
+    SendKey(shell, IBR_KEY_NEXT);
+    assert(sess->cur.chapter_uid == 102u && !sess->cur.missing && sess->cur_page == 0u);
+    assert(sess->last_timings.open_us == 0u);
+    assert(sess->last_timings.read_us == 0u);
+    assert(sess->last_timings.layout_us == 0u);
+
+    ibr_shell_stats_t sh_after{};
+    ibr_shell_get_stats(shell, &sh_after);
+    assert(sh_after.prerender_hits > sh_before.prerender_hits);
+
+    DrainManualIoAndPoll(h.task, shell, 4);
+    ibr_shell_destroy(shell);
+    weread_provider_set_platform_hooks(nullptr);
+    wr_client_destroy(ic);
+    h.DestroyAndAssertClean();
+
+    std::printf(
+        "PASS  Test 5H (PreloadWarm): on-open prefetch(102) -> next_cache 0us switch "
+        "+ Page 0 prerender hit (hits %u -> %u)\n",
+        static_cast<unsigned>(sh_before.prerender_hits),
+        static_cast<unsigned>(sh_after.prerender_hits));
+}
+
 }  // namespace
 
 int main() {
@@ -4601,6 +4701,7 @@ int main() {
     Test5E_P13StandbyConversionDenialRetryAndCycles(work_root);
     Test5F_P21CorruptBookIkbIsolationAnd1000ChapterScan(work_root);
     Test5G_Large3000ChapterCatalogUnderEsp32PsramBudget(work_root);
+    Test5H_WeReadImmediatePrefetchWarmNextAndPrerenderHit(work_root);
 
     fs::remove_all(work_root);
     WaitTaskExitsSettled();
