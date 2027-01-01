@@ -31,7 +31,8 @@
   - [x] 验证休眠时先停止新任务，等待读写结束并释放文件句柄后再卸卡。唤醒后重新挂载，恢复阅读位置，确认旧任务的迟到通知不会刷新当前页面。
   - [x] 完成第二轮方案 B 复核与固件静态集成验收（P0-1/P0-2/P1-1/P1-2/P1-3/P2-1 及 Provider ABI V2：主机 PAL 故障注入 Test 5A–5F + 静态 ABI V2 与 `470`/`470-reader`/`470-reader-single`/`397-reader` 4 目标洁净构建已全部通过；470/397 实机结果保持 **待实机验证**，详见[固件迁移与验收](docs/weread-provider.md)与[总实现计划](docs/implementation-plan.md)）。
   - [ ] 补测慢网翻页、同书跨章迟到通知和落盘后尚未消费通知即休眠的 470、397 实机结果（主机模拟 `test_eink_pal_integration.py` Test 4A–4D 与完整固件构建已通过，470/397 实机待验证）。
-  - [ ] 待 `weread-app` 与 `ibreader` 在 S31 实机验收通过后，删除 `main/business/weread/` 与 `main/ui/apps/weread/`（以及旧本地阅读器 `main/business/reader/`、`main/ui/apps/book/` 的重复排版管线）。
+  - [x] 删除 `main/business/weread/` 与 `tools/firmware/test_weread.{py,cc}`（已不参与编译，提前退役；协议测试在 `external/libweread`）。
+  - [ ] 待 `weread-app` 与 `ibreader` 在 S31 实机验收通过后，删除 `main/ui/apps/weread/`（以及旧本地阅读器 `main/business/reader/`、`main/ui/apps/book/` 的重复排版管线）。
 
 ---
 

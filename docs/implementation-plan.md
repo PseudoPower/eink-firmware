@@ -134,7 +134,7 @@ flowchart LR
 3. 依次运行：
    - `python3 tools/checks/check_dependencies.py`
    - `python3 tools/firmware/test_eink_pal_integration.py`
-   - `python3 tools/firmware/test_weread.py` & `python3 tools/tests/test_lifecycle_fixes.py`
+   - `python3 tools/tests/test_lifecycle_fixes.py`（原 `test_weread.py` 已随 `main/business/weread/` 于 2027-01-01 删除，改跑 `external/libweread` 的 `ctest`）
    - 空构建目录通过 [build_board.py](../tools/firmware/build_board.py) 重编 `470`、`470-reader`、`470-reader-single`、`397-reader`（复查 `CONFIG_WR_WITH_IKB=y`、镜像校验与分区余量）。
 4. Wave 4 回填五仓文档勾选状态、提交号、测试指标与 ABI 矩阵结果；470 / 397 实机行按实测情况填写，未测项严格保持 **`待实机验证`**。
 
@@ -174,7 +174,7 @@ flowchart LR
 在 Track A 实机验证闭环且 Track B 硬件边界固化后，按 [TODO.md](../TODO.md) §2 执行纯净阅读器瘦身与许可审计闭环：
 
 1. **原厂业务与冗余模块裁撤**：
-   - 确认 S31/S3 `ibreader` + `weread-app` 实机验收通过后，退役旧 `main/business/{weread,reader}/`、`main/ui/apps/{weread（旧残留）,book}/` 重复排版管线；
+   - 确认 S31/S3 `ibreader` + `weread-app` 实机验收通过后，退役旧 `main/business/reader/`（`main/business/weread/` 已删除）、`main/ui/apps/{weread（旧残留）,book}/` 重复排版管线；
    - 移除云端绑定与对话助手（`yunxin_binding`、`cloudzao_endpoints`、`device_config_client`、`conversation`、`assistant`、`workbuddy`、`mcp_tool`、`infra/protocols`、`a2ui`）；
    - 移除蜂窝/电话/短信与音频/蓝牙子系统（`telephony`、`sms`、`nt26_board`、`uart_eth_modem`、`audio`、`audiobook`、`bluetooth`）及原厂冗余应用（`app_store`、`checklist`、`weather`、未使用图标与音频资产）；
    - 收敛 `CMakeLists.txt` 与 `build_board.py` 为纯净阅读器固件，清理 `esp-opus`、`minimp3`、`esp-ml307` 等无用组件，退役原厂重型 `Board` 基类。
@@ -248,6 +248,6 @@ flowchart LR
 1. **470（ESP32-S31）与 397（ESP32-S3）`*-reader` 实机回归（`待实机验证`）**：真机验证微信读书扫码/取消/重登、两批书架同步、慢网翻页与同书跨章晚到通知、落盘未消费即休眠/卸载/失败挂载/重挂唤醒，以及方案 B 第二轮 P0-1/P0-2/P1-1/P1-2/P1-3/P2-1 实机验收（详见 [weread-provider.md](weread-provider.md)）。
 2. **`generic_s3_spi_epd` 非 Metalio 验证板实机点亮（`待实机验证`）**：在物理 ESP32-S3 + 3.97" SSD1677 + 1-bit SDMMC + 5 按键开发板上确认纯硬件 `eink_bsp` 驱动点亮与交互无误。
 3. **后续按需项（依赖上述实机验收或业务触发）**：
-   - 470/397 实机通过 `ibreader` + `weread-app` 验收后，删除旧 `main/business/{weread,reader}/` 与 `main/ui/apps/{weread,book}/` 重复管线；
+   - 470/397 实机通过 `ibreader` + `weread-app` 验收后，删除旧 `main/business/reader/` 与 `main/ui/apps/{weread,book}/` 重复管线；
    - 按 [TODO.md](../TODO.md) §3 第二步触发条件，执行 `tools/firmware/split_eink_bsp.sh --branch eink-bsp-split` 推向独立 `eink-bsp` 仓库；
    - *（可选未来硬件工作，`待实机验证`）* 若需脱离 `EPDiy` LGPL-3.0 方案 B，可基于 ESP-IDF `esp_lcd`（Apache-2.0）重写 470 并行屏驱动。

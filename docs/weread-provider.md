@@ -45,7 +45,7 @@
 |---|---|---|
 | `python3 tools/checks/check_dependencies.py` | PASS | 942 文件、4,374 项目引用、48 条既有白名单、0 边界违规 |
 | `python3 tools/firmware/test_eink_pal_integration.py` | PASS | Test 1（浅睡卸卡 0 句柄 + Fail-Closed 恢复 + 旧代次隔离）、Test 2（断电 `.ikc`/`.ikb` `.tmp`/`.bak` 原子恢复与非 InkBook `.bak` 保留）、Test 3（225+ 页图文浸泡压测：S31 `684×1216 I4` + S3 `480×800 I1` + 紧 PSRAM 512 KiB 水位守卫，0 泄漏）、Test 4A（P0 在线扫码/轮询取消/24 本两批书架/断网重开）、Test 4B（P1 慢网同步不阻塞翻页与 `.wrp`/`.wrq` 落盘）、Test 4C（P1 晚到补章防回跳与对照组精确锚点）、Test 4D（P2 落盘未消费即休眠 + 失败挂载零读卡 + 重挂免翻页直显 + 旧任务隔离 + 3 轮循环零增长）；任务栈契约审计（`ibr_io` 内部 SRAM + `vTaskDelete`，`ibr_pre` PSRAM + `vTaskDeleteWithCaps`）全部通过 |
-| `python3 tools/firmware/test_weread.py` | PASS | 13 项 `libweread` + 旧业务回归用例全部通过 |
+| `python3 tools/firmware/test_weread.py`（已退役） | PASS | 13 项 `libweread` + 旧业务回归用例全部通过。脚本已随旧业务代码于 2027-01-01 删除，见 `external/libweread` 的测试 |
 | `python3 tools/tests/test_lifecycle_fixes.py` | PASS | `render_lcd.c` 生命周期故障注入通过 |
 
 ### 2. 完整 ESP-IDF v6.1 固件构建与静态验收

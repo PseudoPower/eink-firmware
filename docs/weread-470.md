@@ -45,7 +45,7 @@ python -m pip check
 
 在设置中连上 Wi-Fi，等待设备对时。从桌面或阅读主题的应用页进入「微信读书」，点「微信扫码登录」，用手机微信扫描并确认。登录成功后自动同步书架。翻页键或触屏可翻页，点书名查看章节目录，返回会保留当前书架页。书架和目录均可手动刷新。点章节标题阅读正文，联网打开过的文字章节可在本机断网续读。
 
-- `main/ui/apps/weread/` 在 UI 线程更新 LVGL 控件。进入、刷新、选择书籍、批量缓存或打包 EPUB 时向 `main/business/weread/` 投递工作；离页时停止接收旧结果并打断长轮询，待机暂停时释放动态字体与传输任务、保留书架/目录/当前阅读页与字节偏移，唤醒后自动恢复。已经确认的注销会继续完成本地写入。
+- `main/ui/apps/weread/` 在 UI 线程更新 LVGL 控件。进入、刷新、选择书籍、批量缓存或打包 EPUB 时向 `external/weread-app` 投递工作；离页时停止接收旧结果并打断长轮询，待机暂停时释放动态字体与传输任务、保留书架/目录/当前阅读页与字节偏移，唤醒后自动恢复。已经确认的注销会继续完成本地写入。
 - `TaskDomain::WeRead` 串行处理请求，内部 RAM 任务栈为 16 KiB，空闲时释放。协议缓冲申请 PSRAM。每批请求 20 本书，书架上限 4096 本，单本目录上限 16384 条。书架 ID 响应上限 512 KiB，单批详情或目录响应上限 2 MiB。快照逐行处理，完整书架和当前目录仍需驻留内存。
 - 设备 ID 和会话保存在 NVS 的 `weread` 命名空间。重启后自动恢复，访问令牌过期时尝试续期一次，凭据失效后重新扫码。沿用现有开发配置，NVS 和 Flash 未启用静态加密。退出登录会清除会话并保留设备 ID 和 SD 缓存，阅读版的恢复出厂设置会清除上述 NVS 命名空间和已挂载卡上的缓存。
 - SD 根目录为 `/sdcard/weread/<账号散列>/`，书架为 `shelf.jsonl`，目录为 `books/<书目录>/v<版本>/toc.jsonl`。检测到旧的 `/sdcard/metalio/e-ink/settings/system/weread` 时会迁移。旧进度、队列和备份须能从书架匹配到书籍及版本，遇到冲突保留双方。映射或搬移不完整时保留未迁移文件，暂缓清理和写入 `.layout_v2`，后续访问可重试。书架和目录为明文，账号散列只用于隔离。
@@ -83,12 +83,11 @@ test -f dependencies.lock || cp tools/firmware/locks/470.lock dependencies.lock
 python tools/firmware/build_board.py 470
 python tools/firmware/build_board.py 470-reader
 python tools/firmware/verify_470.py
-python tools/firmware/test_weread.py
 ```
 
 [470 依赖快照](../tools/firmware/locks/470.lock) 对应这次基线。根目录 `dependencies.lock` 和 `managed_components/` 由各板型共享，复现基线建议用全新工作副本。不要在同一工作副本并发构建其他板型。默认镜像含编译时间，重新构建后哈希可能不同。
 
-`tools/firmware/test_weread.py` 在本机用 C/C++17 编译器、zlib 和 IDF 已下载的 cJSON 运行。测试使用真实 C 核心和固件元数据代码、模拟 HTTP 和键值存储，以及临时文件。覆盖扫码状态、重建客户端、401 自动续期、第二批请求中断、异常响应、离线读取、封面账号隔离、快照损坏、富文本章节（标题/脚注/插图）、`.wrc`/`.epub` 本地读取、UTF-8 分页、WRP1/2/3 进度恢复、WRQ1 校验、离线重试、同秒冲突、回读不一致和上传过程中的新翻页、整书暂停与重试、存储失败、正文 CRC 和退出。测试不连接真实账号，不覆盖 ESP-IDF 的 TLS、NVS 驱动和屏幕显示。
+旧业务代码 `main/business/weread/` 及其主机脚本 `test_weread.py` 已于 2027-01-01 删除，协议、缓存与同步由 `external/libweread` 的 `test_core`、`test_sync`、`test_ikc` 覆盖。运行方法：以 `-DWEREAD_BUILD_TESTS=ON -DWR_WITH_IKB=ON` 配置 `external/libweread/libweread` 后执行 `ctest`。测试不连接真实账号，不覆盖 ESP-IDF 的 TLS、NVS 驱动和屏幕显示。
 
 `verify_470.py` 使用默认目录，核对两份 sdkconfig、分区表、六个烧录文件的偏移和大小、引导与应用镜像校验值、ELF 哈希和关键符号。它依赖上面的工具链及当前优化设置。ESP-IDF 可能仍会生成共用的 SDK 和第三方静态库，可通过最终 ELF 判断实际链接内容。
 
