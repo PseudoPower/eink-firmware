@@ -165,7 +165,7 @@ public:
         }
         GpioButtonInput_Init(boot_button_, power_button_, volume_up_button_, volume_down_button_, power_key_);
         SystemMonitor_Start();
-        PowerPolicy::GetInstance().Init(this);
+        PowerPolicy::GetInstance().Init();
         if (auto* display = LVAdapterDisplay::Instance()) {
             display->SetSystemReady();
         }

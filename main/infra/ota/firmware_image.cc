@@ -11,7 +11,7 @@
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
 #include "firmware_image.h"
-#include "boards/common/board/board.h"
+#include "infra/network/http/esp_network.h"
 #include "boards/common/bus/flash_access.h"
 
 static constexpr const char* TAG = "FirmwareImage";
@@ -108,12 +108,7 @@ bool FirmwareImage::Upgrade(const std::string& firmware_url) {
              static_cast<long long>((esp_timer_get_time() - erase_started_us) / 1000));
     bool image_header_checked = false;
 
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        ESP_LOGE(TAG, "operation=download_image result=no_network");
-        return false;
-    }
-    auto http = network->CreateHttp(0);
+    auto http = EspNetwork::GetInstance().CreateHttp(0);
     if (!http) {
         ESP_LOGE(TAG, "operation=download_image result=no_memory");
         return false;

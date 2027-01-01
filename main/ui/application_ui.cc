@@ -12,7 +12,7 @@
 #include "config.h"
 #include "sdkconfig.h"
 #include "sysmgmt/power/policy/power_policy.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "ui/common/runtime/standby_presentation.h"
 #include "ui/application_ui.h"
 #include "ui/apps/book/book_nav.h"
 #include "ui/apps/book/book_screen.h"
@@ -155,7 +155,7 @@ void UiInitializeApplications() {
                     disp->SetSystemReady();
                 }
             },
-        .init_power_policy = [](Board* board) { PowerPolicy::GetInstance().Init(board); },
+        .init_power_policy = [] { PowerPolicy::GetInstance().Init(); },
     });
     BookInstallMissingFontHint();
     DisplayUiConfigure({CreateStartupPage, BookScreen::PreparePowerOff, IsPageWaveVisible});

@@ -24,7 +24,7 @@
 #include "infra/diagnostics/firmware_memory.h"
 #include "infra/storage/sd_paths.h"
 #include "infra/storage/file_size.h"
-#include "sysmgmt/system_notice.h"
+#include "ui/common/drawing/rendering/system_notice.h"
 #include "sysmgmt/tasks/task_executor.h"
 #include "ui/apps/settings/settings_common.h"
 #include "ui/common/drawing/display.h"

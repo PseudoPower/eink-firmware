@@ -55,7 +55,7 @@ Wi-Fi 暂停恢复与传输热点占用共用 `infra/network/wifi_radio.*`。空
 
 ### 1. 显示待机页并发出暂停请求
 
-`StandbyPresentation::Show()` 保留底层页面，显示经典待机页或选定壁纸，收起快捷控制面板，并通过 `BeginStandbyEnterPaint()` 延迟物理提交，让待机画面在准备完成后统一定格。此时不提前关闭前光。
+策略经 `RuntimeLifecycleHooks` 调用界面，下文写的是现网界面中对应的实现。`StandbyPresentation::Show()` 保留底层页面，显示经典待机页或选定壁纸，收起快捷控制面板，并通过 `BeginStandbyEnterPaint()` 延迟物理提交，让待机画面在准备完成后统一定格。此时不提前关闭前光。
 
 | 软件对象 | 进入待机时的处理 |
 |---|---|

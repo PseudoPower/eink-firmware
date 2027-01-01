@@ -10,7 +10,7 @@
 #include <freertos/task.h>
 #include <lvgl.h>
 #include "infra/tasks/task_create.h"
-#include "sysmgmt/power/standby_wallpaper.h"
+#include "ui/common/runtime/standby_wallpaper.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
 #include "boards/common/storage/sd_access.h"

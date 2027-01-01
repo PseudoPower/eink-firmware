@@ -6,8 +6,8 @@
 #include <atomic>
 #include <esp_log.h>
 #include "ui/apps/cloud/cloud_screen.h"
-#include "sysmgmt/update/update_presentation.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "ui/common/runtime/update_presentation.h"
+#include "ui/common/runtime/standby_presentation.h"
 #include "ui/common/runtime/input/boot_key_handler.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "ui/common/runtime/input/vk_key_handler.h"

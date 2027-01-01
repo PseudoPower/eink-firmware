@@ -9,7 +9,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-#include "boards/common/board/board.h"
 #include "power_policy.h"
 #include "sysmgmt/device_state.h"
 
@@ -23,7 +22,7 @@ enum class PowerPolicyMode : uint8_t {
 inline constexpr uint64_t kPowerPolicyLightSleepSliceUs = 60ULL * 1000 * 1000;  // 单次浅睡切片上限
 inline constexpr bool kPowerPolicyStandbyLpUseLightSleep = true;  // true=浅睡；false=vTaskDelay（串口排查）
 
-extern Board* power_policy_board;                                           // 当前板实例
+extern bool power_policy_initialized;                                      // 板级就绪，可以调整硬件
 extern SemaphoreHandle_t power_policy_mu;                                   // 策略互斥锁
 extern uint8_t power_policy_need_ref[static_cast<int>(PowerNeed::kCount)];  // PowerNeed 重入计数
 extern DeviceState power_policy_device_state;                               // 最近一次业务态

@@ -4,6 +4,11 @@
 #include "esp_tcp.h"
 #include "http_client.h"
 
+EspNetwork& EspNetwork::GetInstance() {
+    static EspNetwork network;
+    return network;
+}
+
 EspNetwork::EspNetwork() {}
 
 EspNetwork::~EspNetwork() {}

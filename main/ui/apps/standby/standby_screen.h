@@ -1,6 +1,6 @@
 #pragma once
 #include <lvgl.h>
-#include "sysmgmt/power/standby_presentation.h"
+#include "ui/common/runtime/standby_presentation.h"
 
 class StandbyScreen {
 public:

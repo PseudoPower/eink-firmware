@@ -1,5 +1,4 @@
 #include <atomic>
-#include <lvgl.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -11,11 +10,8 @@
 #include "config.h"
 #include "infra/storage/settings.h"
 #include "power_policy_priv.h"
-#include "business/diagnostics/log_upload.h"
 #include "sysmgmt/power/power_lifecycle.h"
-#include "sysmgmt/power/standby_presentation.h"
-#include "ui/common/runtime/lvgl/ui_dispatch.h"
-#include "sysmgmt/system_notice.h"
+#include "sysmgmt/runtime_hooks.h"
 
 static const char* TAG = "PowerPolicy";
 
@@ -24,7 +20,7 @@ static constexpr const char* kCpuModeNvsKey = "cpu_mode";
 static constexpr const char* kNetGraceNvsKey = "net_grace_s";
 static constexpr const char* kStandbyOffNvsKey = "standby_off_s";
 
-Board* power_policy_board = nullptr;
+bool power_policy_initialized = false;
 SemaphoreHandle_t power_policy_mu = nullptr;
 uint8_t power_policy_need_ref[static_cast<int>(PowerNeed::kCount)] = {};
 DeviceState power_policy_device_state = kDeviceStateUnknown;
@@ -155,7 +151,7 @@ static bool ProvisioningStandbyGraceHoldsLocked() {
 }
 
 static bool ShouldStayInStandbyUiLocked() {
-    if (StandbyPresentation::IsActive()) {
+    if (RuntimeHooks().standby_is_shown()) {
         return true;
     }
     if (power_policy_standby_wake_exit) {
@@ -165,7 +161,7 @@ static bool ShouldStayInStandbyUiLocked() {
 }
 
 static PowerPolicyMode EvaluateProvisioningLocked() {
-    if (StandbyPresentation::IsActive()) {
+    if (RuntimeHooks().standby_is_shown()) {
         return PowerPolicyMode::StandbyUi;
     }
     if (AnyNetNeed()) {
@@ -189,7 +185,7 @@ static bool IsWifiBoard() {
 }
 
 static void RestoreProvisioningUiAsync(void* /*arg*/) {
-    UiRestoreProvisioningStatus();
+    RuntimeHooks().on_provisioning_restored();
 }
 
 // 与 boot_key EnterStandbyAsync 同形：无 lambda；进待机前先停传输
@@ -204,9 +200,9 @@ static void EnterStandbyUiShowCb(void* /*arg*/) {
     if (!still_idle) {
         return;
     }
-    LogUploadCancel();
-    UiStopTransferForStandby();
-    StandbyPresentation::Show();
+    RuntimeHooks().cancel_log_upload();
+    RuntimeHooks().on_stop_transfers();
+    RuntimeHooks().standby_show();
 }
 
 static PowerPolicyMode EvaluateLocked() {
@@ -216,7 +212,7 @@ static PowerPolicyMode EvaluateLocked() {
     if (IsProvisioningStateLocked()) {
         return EvaluateProvisioningLocked();
     }
-    if (StandbyPresentation::IsActive()) {
+    if (RuntimeHooks().standby_is_shown()) {
         return PowerPolicyMode::StandbyUi;
     }
     if (NeedsHardNetActiveLocked()) {
@@ -486,12 +482,12 @@ void PowerPolicyFlushHardwareOutsideLock() {
     xSemaphoreGive(power_policy_mu);
     if (show_standby) {
         // 与电源键同：勿经 MainEventLoop，避免被百问等网占死
-        if (!ScreenLvAsyncUrgent(EnterStandbyUiShowCb)) {
-            ScreenLvAsync(EnterStandbyUiShowCb);
+        if (!RuntimeHooks().post_to_ui(EnterStandbyUiShowCb, nullptr, true)) {
+            RuntimeHooks().post_to_ui(EnterStandbyUiShowCb, nullptr, false);
         }
     }
     if (restore_prov) {
-        ScreenLvAsync(RestoreProvisioningUiAsync);
+        RuntimeHooks().post_to_ui(RestoreProvisioningUiAsync, nullptr, false);
     }
 }
 
@@ -507,7 +503,7 @@ bool PowerPolicy::HasPendingHardwareWork() const {
 }
 
 void PowerPolicyBeginPowerOffLocked() {
-    LogUploadCancel();
+    RuntimeHooks().cancel_log_upload();
     if (power_policy_shutdown_requested) {
         return;
     }
@@ -545,17 +541,17 @@ void PowerPolicyQueueMainRailForModeLocked(bool want_off) {
 }
 
 void PowerPolicyApplyLocked(PowerPolicyMode next) {
-    if (power_policy_board == nullptr) {
+    if (!power_policy_initialized) {
         return;
     }
 
     const PowerPolicyMode prev = power_policy_mode;
     const bool want_main_rail_off =
-        (next == PowerPolicyMode::AppIdle) || (next == PowerPolicyMode::StandbyUi && StandbyPresentation::IsActive());
+        (next == PowerPolicyMode::AppIdle) || (next == PowerPolicyMode::StandbyUi && RuntimeHooks().standby_is_shown());
 
     const bool want_network_off = (IsWifiBoard() && !WifiStation::GetInstance().IsUserEnabled()) ||
                                   next == PowerPolicyMode::AppIdle ||
-                                  (next == PowerPolicyMode::StandbyUi && StandbyPresentation::IsActive());
+                                  (next == PowerPolicyMode::StandbyUi && RuntimeHooks().standby_is_shown());
     if (want_network_off) {
         if (!power_policy_network_stopped_by_policy) {
             power_policy_network_stopped_by_policy = true;
@@ -571,7 +567,7 @@ void PowerPolicyApplyLocked(PowerPolicyMode next) {
     if (next == prev) {
         if (next == PowerPolicyMode::StandbyUi && !power_policy_standby_wake_exit && !power_policy_shutdown_requested) {
             PowerPolicyArmStandbyLpTaskLocked();
-            if (StandbyPresentation::IsActive()) {
+            if (RuntimeHooks().standby_is_shown()) {
                 PowerPolicyQueueMainRailForModeLocked(true);
             }
         }
@@ -613,11 +609,11 @@ PowerPolicy& PowerPolicy::GetInstance() {
     return inst;
 }
 
-void PowerPolicy::Init(Board* board) {
+void PowerPolicy::Init() {
     ESP_ERROR_CHECK(power_hw_sleep_init());
     LoadPowerPrefsFromNvs();
     SelfCheckThresholdsOnce();
-    power_policy_board = board;
+    power_policy_initialized = true;
     // 首次读取 Wi-Fi NVS 必须早于使用 PSRAM 栈的外设任务启动。
     if (IsWifiBoard()) {
         WifiStation::GetInstance();
@@ -657,7 +653,7 @@ void PowerPolicy::Acquire(PowerNeed need) {
     if (ref < 255) {
         ++ref;
     }
-    if (!StandbyPresentation::IsActive() && (NeedsHardNetActiveLocked() || AnyFullNeed() ||
+    if (!RuntimeHooks().standby_is_shown() && (NeedsHardNetActiveLocked() || AnyFullNeed() ||
                                        NeedHeld(PowerNeed::StandbyInhibit) || NeedHeld(PowerNeed::UsbVirtualDisk))) {
         power_policy_standby_ui_requested = false;
         power_policy_standby_show_pending = false;
@@ -692,7 +688,7 @@ void PowerPolicy::Release(PowerNeed need) {
         power_policy_last_user_activity_us = esp_timer_get_time();
     }
     // 等网任务可能在待机请求后才完成恢复；归还需求时重新校正暂停状态。
-    if (need == PowerNeed::ForegroundNetwork && StandbyPresentation::IsActive() &&
+    if (need == PowerNeed::ForegroundNetwork && RuntimeHooks().standby_is_shown() &&
         (!IsWifiBoard() || !WifiStation::GetInstance().IsLpPaused())) {
         power_policy_network_stopped_by_policy = false;
     }
@@ -738,8 +734,8 @@ void PowerPolicy::NotifyUserActivity() {
     xSemaphoreTake(power_policy_mu, portMAX_DELAY);
     const int64_t now = esp_timer_get_time();
 
-    if (power_policy_touch_asleep && power_policy_board != nullptr) {
-        if (power_policy_board->TouchWakeByReset() == ESP_OK) {
+    if (power_policy_touch_asleep && power_policy_initialized) {
+        if (RuntimeHooks().touch_wake()) {
             power_policy_touch_asleep = false;
         }
     }
@@ -793,7 +789,7 @@ void PowerPolicy::OnStandbyOverlayDismissed() {
 }
 
 void PowerPolicy::RequestPowerOff() {
-    LogUploadCancel();
+    RuntimeHooks().cancel_log_upload();
     if (power_policy_mu == nullptr) {
         PowerLifecycleBeginPowerOff();
         return;
@@ -814,7 +810,7 @@ void PowerPolicy::OnPowerOffFailed() {
     power_policy_last_user_activity_us = esp_timer_get_time();
     PowerPolicyResetStandbyElapsedLocked();
     xSemaphoreGive(power_policy_mu);
-    if (StandbyPresentation::IsActive()) {
+    if (RuntimeHooks().standby_is_shown()) {
         PowerPolicyRequestDismissStandbyOverlay();
     }
     RequestReevaluate();

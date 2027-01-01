@@ -2,8 +2,10 @@
 
 #include <esp_err.h>
 
-/** @brief 在板级初始化前绑定电源生命周期协作入口。 */
-void PowerLifecycleInit();
+struct RuntimeLifecycleHooks;
+
+/** @brief 在板级初始化前绑定运行时实现与电源生命周期协作入口。 */
+void PowerLifecycleInit(const RuntimeLifecycleHooks& hooks);
 
 /** @brief 暂停当前联网射频，保留网络对象。 */
 esp_err_t PowerLifecyclePauseNetwork();

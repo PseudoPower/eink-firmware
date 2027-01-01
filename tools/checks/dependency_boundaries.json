@@ -41,31 +41,17 @@
       }
     },
     "system_presentation": {
-      "reason": "系统启动、电源或升级与现有显示门面的装配边界。",
+      "reason": "现网启动流程与界面的装配。其余系统管理代码经 sysmgmt/runtime_hooks.h 调用运行时。",
       "includes": {
         "sysmgmt/application.cc": [
           "ui/application_ui.h",
           "ui/common/drawing/display.h",
           "ui/common/drawing/font/fontpack_lvgl.h",
           "ui/common/drawing/font/ui_fonts.h",
+          "ui/common/drawing/rendering/system_notice.h",
           "ui/common/runtime/lvgl/ui_dispatch.h",
+          "ui/common/runtime/standby_presentation.h",
           "ui/common/widgets/screen_common.h"
-        ],
-        "sysmgmt/power/policy/power_policy.cc": [
-          "ui/common/runtime/lvgl/ui_dispatch.h"
-        ],
-        "sysmgmt/power/policy/power_policy_standby_lp.cc": [
-          "ui/common/runtime/lvgl/ui_dispatch.h"
-        ],
-        "sysmgmt/power/power_lifecycle.cc": [
-          "ui/common/drawing/adapter/epd_refresh.h",
-          "ui/common/drawing/adapter/lv_adapter_display.h",
-          "ui/common/drawing/display.h",
-          "ui/common/drawing/font/ttf_convert.h",
-          "ui/common/runtime/lvgl/ui_dispatch.h"
-        ],
-        "sysmgmt/update/firmware_update.cc": [
-          "ui/common/drawing/display.h"
         ]
       }
     },

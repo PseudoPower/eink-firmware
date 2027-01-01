@@ -30,7 +30,7 @@
 #include "ui/common/drawing/rendering/epd_page_transition.h"
 #include "ui/common/drawing/rendering/epd_prepare.h"
 #include "ui/common/drawing/rendering/epd_reader_aa.h"
-#include "sysmgmt/update/update_presentation.h"
+#include "ui/common/runtime/update_presentation.h"
 #include "config.h"
 
 extern "C" {

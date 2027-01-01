@@ -164,7 +164,7 @@ public:
         ExpanderButtonInput_Init();
 
         SystemMonitor_Start();
-        PowerPolicy::GetInstance().Init(this);
+        PowerPolicy::GetInstance().Init();
 
         if (display_ != nullptr) {
             DisplaySetup_SetSystemReady(display_);

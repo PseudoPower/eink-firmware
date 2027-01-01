@@ -47,7 +47,7 @@
 #include "ui/common/runtime/page_lifecycle.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/apps/wallpaper/wallpaper_screen.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "ui/common/runtime/standby_presentation.h"
 #include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
 

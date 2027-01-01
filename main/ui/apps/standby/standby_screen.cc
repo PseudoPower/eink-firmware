@@ -7,7 +7,7 @@
 #include "ui/common/widgets/screen_frontlight.h"
 #include "ui/apps/standby/standby_screen.h"
 #include "ui/apps/standby/standby_classic.h"
-#include "sysmgmt/power/standby_wallpaper.h"
+#include "ui/common/runtime/standby_wallpaper.h"
 #include "business/wallpaper/wallpaper_active.h"
 #include "sysmgmt/power/power_lifecycle.h"
 #include "ui/common/drawing/display_orient.h"

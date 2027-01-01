@@ -398,8 +398,7 @@ bool WifiBoard::IsWifiConfigMode() {
 }
 
 NetworkInterface* WifiBoard::GetNetwork() {
-    static EspNetwork network;
-    return &network;
+    return &EspNetwork::GetInstance();
 }
 
 NetworkStatus WifiBoard::GetNetworkStatus() {

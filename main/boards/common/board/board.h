@@ -56,7 +56,7 @@ class Display;
 struct BoardGenericHooks {
     Display* (*create_display)(bool cellular_hardware) = nullptr;
     void (*set_display_ready)() = nullptr;
-    void (*init_power_policy)(Board* board) = nullptr;
+    void (*init_power_policy)() = nullptr;
 };
 
 /** @brief 启动阶段由上层登记通用 BSP 板装配钩子，早于 Board::GetInstance()。 */

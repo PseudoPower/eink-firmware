@@ -124,7 +124,7 @@ main/
 
 UI按首页、应用和公共部件组织。页面拥有控件树、界面定时器与订阅；离页时解除订阅并使旧结果失效。业务操作的取消、保存和资源释放由对应功能域负责，离页不等同于操作完成。
 
-阅读偏好及NVS迁移由 `business/reader/book_reader_prefs.*` 管理；ELF数据事务由 `business/app_store/app_data_store.*` 管理。两者不包含UI头文件。对话模块经 `conversation_presentation.h` 交付状态和意图，实现位于UI侧，不传递LVGL控件。系统提示入口为 `sysmgmt/system_notice.h`。
+阅读偏好及NVS迁移由 `business/reader/book_reader_prefs.*` 管理；ELF数据事务由 `business/app_store/app_data_store.*` 管理。两者不包含UI头文件。对话模块经 `conversation_presentation.h` 交付状态和意图，实现位于UI侧，不传递LVGL控件。系统提示入口为 `ui/common/drawing/rendering/system_notice.h`。
 
 内置应用由 `ui/application_ui.*` 统一登记名称、图标与首屏，首页只维护主题排列。首页和待机使用应用标识打开待办，待机入口先完成硬件唤醒。`business/checklist` 独立提供刷新、删除和完成能力，开机、百问和待办页共用请求互斥及缓存提交；页面只持有只读结果和显示快照，离页不影响业务收尾。业务发布结果前归还网络占用，批量操作保留重试和部分成功语义。
 
@@ -162,7 +162,7 @@ flowchart TD
 
 文件传输网页的布局、样式、脚本和标识图片由中英文共用。构建生成的入口页面仅保存对应语言字典；设备直接发送 gzip 资源，由浏览器解压并渲染。
 
-显示适配器通过 `ui/common/runtime/display_ui.*` 接收应用装配绑定的启动页工厂、延后恢复工厂、关机前页面收尾和波形占用查询，不包含书库、助手、首页或产测页面头。应用入口维护页面选择及恢复优先级；适配器维护刷新冻结、系统就绪时机和物理输出。波纹翻页的正文区域由阅读页随请求提交，后端不查询阅读页几何状态。待机像素通过 `sysmgmt/power/standby_wallpaper.h` 的呈现端口提供，缓存及解码所有权仍由待机实现持有。
+显示适配器通过 `ui/common/runtime/display_ui.*` 接收应用装配绑定的启动页工厂、延后恢复工厂、关机前页面收尾和波形占用查询，不包含书库、助手、首页或产测页面头。应用入口维护页面选择及恢复优先级；适配器维护刷新冻结、系统就绪时机和物理输出。波纹翻页的正文区域由阅读页随请求提交，后端不查询阅读页几何状态。待机像素通过 `ui/common/runtime/standby_wallpaper.h` 的呈现端口提供，缓存及解码所有权仍由待机实现持有。
 
 公共控件入口 `ui/common/widgets/screen_common.h` 声明状态栏、提示、公共样式及居中选项窗。选项窗使用无网点遮罩的竖排按钮，删除操作仅在确认后执行。导航接口位于 `runtime/screen_common_nav.h`，异步交付、完成对象和重绘合并位于 `runtime/lvgl/ui_dispatch.h`。新增调用直接包含对应职责的头文件。
 
@@ -238,7 +238,7 @@ USB 制造商与文件传输热点名称前缀分别由板级 `BOARD_USB_MANUFAC
 
 页面通过 `lv_adapter_display.h` 的 `LVAdapterDisplay` 使用选中后端，不直接引用 `LvAdapterEpdiy`。这是编译期门面，不是运行时插件系统。新增后端时，补齐公共调用所需的方法并明确不支持的操作，不以返回成功掩盖未完成刷新。
 
-系统提示使用 `sysmgmt/system_notice.h`，会话、绑定、待机和升级分别使用所属功能的呈现端口。电源协调仍通过显示门面处理物理刷新与硬件收尾；页面暂停与恢复由生命周期按既有阶段转发。阅读偏好和触摸分区配置归入 `business/reader`，持久化键与动作编号保持兼容。
+电源、待机、校时和升级只经由 `sysmgmt/runtime_hooks.h` 中的 `RuntimeLifecycleHooks` 使用界面、板级网络和配网流程，不包含它们的头文件。现网实现位于 `ui/legacy_runtime_hooks.cc`，在 `app_main()` 传给 `PowerLifecycleInit()`，页面暂停与恢复的阶段及所在线程写在各回调旁。启动流程 `sysmgmt/application.cc` 属于现网固件，不在此限。`tools/checks/check_runtime_closure.py` 用编译产物证明这些代码不依赖旧界面也能链接。阅读偏好和触摸分区配置归入 `business/reader`，持久化键与动作编号保持兼容。
 
 `ScreenPollPendingWork()` 位于公共运行层，按顺序调用装配时绑定的导航钩子、异步交付、页面更新和触摸反馈；后端不通过该入口查询应用登记。具体触摸采样和物理按键由对应输入实现负责。`UiInputPoll()` 是两种显示后端共用的按键业务入口：GPIO与扩展器实现均提交已识别的逻辑手势；翻页、音量和业务限制只在公共分发器维护。待机期间电源键锁存由低功耗任务独占。队列溢出或采样异常会取消当前手势及连翻，恢复前不使用旧电平合成单击或关机。
 

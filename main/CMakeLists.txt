@@ -340,6 +340,7 @@ set(FIRMWARE_SRCS
         "app_main.cc"
         "infra/diagnostics/firmware_memory.cc"
         "ui/application_ui.cc"
+        "ui/legacy_runtime_hooks.cc"
         ${UI_COMMON_SRCS}
         ${FEATURE_SERVICE_SRCS}
         "infra/network/background_polling.cc"
@@ -352,6 +353,7 @@ set(FIRMWARE_SRCS
 
         "ui/common/drawing/rendering/network_status.cc"
         "sysmgmt/application.cc"
+        "sysmgmt/runtime_hooks.cc"
         "sysmgmt/system_state.cc"
         "sysmgmt/system_control.cc"
         "sysmgmt/update/firmware_update.cc"

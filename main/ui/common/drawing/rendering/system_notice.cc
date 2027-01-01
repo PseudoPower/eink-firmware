@@ -5,8 +5,8 @@
 #include "boards/common/board/board.h"
 #include "sysmgmt/system_state.h"
 #include "ui/common/drawing/display.h"
-#include "sysmgmt/power/standby_presentation.h"
-#include "sysmgmt/system_notice.h"
+#include "ui/common/runtime/standby_presentation.h"
+#include "ui/common/drawing/rendering/system_notice.h"
 
 void UiShowSystemAlert(const char* status, const char* message, const char* emotion) {
     auto display = Board::GetInstance().GetDisplay();

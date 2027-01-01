@@ -14,7 +14,7 @@
 #include "http_download_file.h"
 #include "assets/lang_screen.h"
 #include "assets/lang_config.h"
-#include "boards/common/board/board.h"
+#include "infra/network/http/esp_network.h"
 #include "infra/network/http/api_http.h"
 
 static void (*s_activity_begin)() = nullptr;
@@ -101,13 +101,7 @@ bool DownloadHttpToFile(const char* url, const char* tmp_path, const char* expec
         }
     } activity_hold;
 
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        err_out = LangString_BOOK_NO_NETWORK;
-        return false;
-    }
-
-    auto http = network->CreateHttp(0);
+    auto http = EspNetwork::GetInstance().CreateHttp(0);
     if (http == nullptr) {
         err_out = LangString_BOOK_CONN_FAIL;
         return false;

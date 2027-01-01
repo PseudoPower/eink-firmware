@@ -55,7 +55,7 @@ Show standby overlay, pause applications, block ordinary new SD access
 
 ### 1. Show standby and request pauses
 
-`StandbyPresentation::Show()` keeps the underlying page, shows the classic page or selected wallpaper, closes quick controls, and uses `BeginStandbyEnterPaint()` to defer physical submission until the standby frame can be parked. It does not turn off the frontlight early.
+The policy calls the UI through `RuntimeLifecycleHooks`; the names below are their implementations in the current UI. `StandbyPresentation::Show()` keeps the underlying page, shows the classic page or selected wallpaper, closes quick controls, and uses `BeginStandbyEnterPaint()` to defer physical submission until the standby frame can be parked. It does not turn off the frontlight early.
 
 | Software owner | Action on standby entry |
 |---|---|

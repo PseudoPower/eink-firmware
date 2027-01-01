@@ -6,8 +6,8 @@
 #include <freertos/queue.h>
 #include <lvgl.h>
 #include "ui/common/runtime/input/binding_dispatch.h"
-#include "sysmgmt/update/update_presentation.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "ui/common/runtime/update_presentation.h"
+#include "ui/common/runtime/standby_presentation.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/widgets/screen_frontlight.h"

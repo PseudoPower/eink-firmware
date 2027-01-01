@@ -57,7 +57,7 @@
 #include "ui/common/drawing/rendering/epd_prepare.h"
 #include "ui/common/drawing/rendering/wallpaper_frame.h"
 #include "ui/common/runtime/input/boot_key_handler.h"
-#include "sysmgmt/update/update_presentation.h"
+#include "ui/common/runtime/update_presentation.h"
 #include "ui/common/widgets/screen_common.h"
 #include "infra/image/image_geometry.h"
 #include "infra/image/image_decode.h"
@@ -66,8 +66,8 @@
 #include "ui/common/drawing/ui_theme.h"
 #include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/runtime/display_ui.h"
-#include "sysmgmt/power/standby_presentation.h"
-#include "sysmgmt/power/standby_wallpaper.h"
+#include "ui/common/runtime/standby_presentation.h"
+#include "ui/common/runtime/standby_wallpaper.h"
 
 /**
  * @file lv_adapter_epdiy.cc

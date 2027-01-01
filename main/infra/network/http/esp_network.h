@@ -5,6 +5,9 @@
 
 class EspNetwork : public NetworkInterface {
 public:
+    /** @brief 设备共用的实例，不持有状态。 */
+    static EspNetwork& GetInstance();
+
     EspNetwork();
     ~EspNetwork();
 

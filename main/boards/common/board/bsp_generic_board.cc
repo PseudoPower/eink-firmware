@@ -200,7 +200,7 @@ public:
 
         SystemMonitor_Start();
         if (hooks.init_power_policy != nullptr) {
-            hooks.init_power_policy(this);
+            hooks.init_power_policy();
         }
         if (hooks.set_display_ready != nullptr) {
             hooks.set_display_ready();

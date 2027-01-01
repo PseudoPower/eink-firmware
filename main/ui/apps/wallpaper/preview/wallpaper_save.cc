@@ -7,7 +7,7 @@
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
 #include "business/wallpaper/wallpaper_service.h"
-#include "sysmgmt/power/standby_wallpaper.h"
+#include "ui/common/runtime/standby_wallpaper.h"
 #include "ui/apps/wallpaper/preview/wallpaper_adjust.h"
 #include "ui/apps/wallpaper/preview/wallpaper_preview.h"
 #include "ui/apps/wallpaper/wallpaper_list.h"

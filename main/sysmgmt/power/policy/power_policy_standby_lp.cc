@@ -12,8 +12,7 @@
 #include "boards/common/storage/sd_access.h"
 #include "power_policy_priv.h"
 #include "sysmgmt/power/power_lifecycle.h"
-#include "sysmgmt/power/standby_presentation.h"
-#include "ui/common/runtime/lvgl/ui_dispatch.h"
+#include "sysmgmt/runtime_hooks.h"
 
 constexpr const char* TAG = "PowerPolicy";
 
@@ -39,7 +38,7 @@ static bool DispatchStandbyBinding(BindingKey key, bool long_press) {
 }
 
 static bool PollStandbyPhysicalKeys() {
-    if (StandbyPresentation::HasWakeRequest()) {
+    if (RuntimeHooks().standby_wake_requested()) {
         PowerPolicyRequestDismissStandbyOverlay();
         return true;
     }
@@ -105,12 +104,12 @@ static bool WaitStandbyPaintReady() {
     uint32_t elapsed_ms = 0;
     const int64_t deadline = esp_timer_get_time() + 30000000;
     ESP_LOGI(TAG, "LP phase wait_paint");
-    while (StandbyPresentation::IsActive()) {
+    while (RuntimeHooks().standby_is_shown()) {
         if (AbortStandbyWait("paint", deadline)) {
             ESP_LOGI(TAG, "LP phase wait_paint: cancelled");
             return true;
         }
-        if (elapsed_ms >= kMinMs && StandbyPresentation::IsPaintReady()) {
+        if (elapsed_ms >= kMinMs && RuntimeHooks().standby_is_painted()) {
             ESP_LOGI(TAG, "LP phase wait_paint: ready after %u ms", static_cast<unsigned>(elapsed_ms));
             return false;
         }
@@ -268,8 +267,8 @@ static bool StandbyLpShouldContinue() {
         xSemaphoreGive(power_policy_mu);
         return false;
     }
-    const bool ok = power_policy_mode == PowerPolicyMode::StandbyUi && power_policy_board != nullptr &&
-                    StandbyPresentation::IsActive() && !power_policy_standby_wake_exit;
+    const bool ok = power_policy_mode == PowerPolicyMode::StandbyUi && power_policy_initialized &&
+                    RuntimeHooks().standby_is_shown() && !power_policy_standby_wake_exit;
     if (!ok) {
         PowerPolicyWakeTouchLocked();
         power_policy_standby_ui_requested = false;
@@ -309,11 +308,11 @@ static void StandbyLpTask(void* /*arg*/) {
         ESP_LOGI(TAG, "standby LP session start");
 
         int waited_ms = 0;
-        while (!StandbyPresentation::IsActive() && waited_ms < 8000) {
+        while (!RuntimeHooks().standby_is_shown() && waited_ms < 8000) {
             vTaskDelay(pdMS_TO_TICKS(50));
             waited_ms += 50;
         }
-        if (!StandbyPresentation::IsActive()) {
+        if (!RuntimeHooks().standby_is_shown()) {
             ESP_LOGW(TAG, "standby UI not active, LP session abort");
             xSemaphoreTake(power_policy_mu, portMAX_DELAY);
             power_policy_standby_ui_requested = false;
@@ -342,7 +341,7 @@ static void StandbyLpTask(void* /*arg*/) {
         if (!key_in_settle) {
             ESP_LOGI(TAG, "LP phase epd_park");
             const int64_t park_deadline = esp_timer_get_time() + 10000000;
-            while (!StandbyPresentation::EnterEpdSleep()) {
+            while (!RuntimeHooks().standby_freeze()) {
                 if (AbortStandbyWait("display_park", park_deadline)) {
                     key_in_settle = true;
                     break;
@@ -379,7 +378,8 @@ static void StandbyLpTask(void* /*arg*/) {
             InputTakeShutdownRequest();
             // Do not depend on MainEventLoop, which may still be waiting for a
             // network request. Retry the LVGL queue with the wake request intact.
-            while (StandbyPresentation::IsActive() && !ScreenLvAsyncUrgent([](void*) { StandbyPresentation::FinishWake(); })) {
+            while (RuntimeHooks().standby_is_shown() &&
+                   !RuntimeHooks().post_to_ui([](void*) { RuntimeHooks().standby_finish_wake(); }, nullptr, true)) {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
         }
@@ -388,10 +388,10 @@ static void StandbyLpTask(void* /*arg*/) {
 }
 
 void PowerPolicyEnsureTouchSleepLocked() {
-    if (power_policy_board == nullptr || power_policy_touch_asleep) {
+    if (!power_policy_initialized || power_policy_touch_asleep) {
         return;
     }
-    if (power_policy_board->TouchEnterSleep() == ESP_OK) {
+    if (RuntimeHooks().touch_sleep()) {
         power_policy_touch_asleep = true;
         ESP_LOGI(TAG, "touch sleep for standby LP");
     }
@@ -416,10 +416,10 @@ bool PowerPolicyStandbyUiLongEnoughLocked() {
 }
 
 void PowerPolicyWakeTouchLocked() {
-    if (power_policy_board == nullptr || !power_policy_touch_asleep) {
+    if (!power_policy_initialized || !power_policy_touch_asleep) {
         return;
     }
-    if (power_policy_board->TouchWakeByReset() == ESP_OK) {
+    if (RuntimeHooks().touch_wake()) {
         power_policy_touch_asleep = false;
     }
 }
@@ -435,8 +435,8 @@ void PowerPolicyRequestDismissStandbyOverlay() {
     PowerPolicyPrepareStandbyWakeExitLocked();
     power_policy_last_user_activity_us = esp_timer_get_time();
     xSemaphoreGive(power_policy_mu);
-    if (!StandbyPresentation::HasWakeRequest()) {
-        StandbyPresentation::RequestWake();
+    if (!RuntimeHooks().standby_wake_requested()) {
+        RuntimeHooks().standby_request_wake();
     }
 }
 

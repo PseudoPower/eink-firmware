@@ -18,6 +18,7 @@
 #include "infra/network/http/http_download_file.h"
 #include "sysmgmt/application.h"
 #include "sysmgmt/power/power_lifecycle.h"
+#include "ui/legacy_runtime_hooks.h"
 
 #define TAG "Main"
 
@@ -25,7 +26,7 @@ extern "C" void app_main(void) {
     // SDK 调频配置会随屏幕刷新频繁打印，默认仅保留该模块的告警和错误。
     esp_log_level_set("pm", ESP_LOG_WARN);
     SdAccessConfigureCacheRelease(ClearListThumbnailCache);
-    PowerLifecycleInit();
+    PowerLifecycleInit(LegacyRuntimeHooks());
     HttpDownloadConfigureActivity([] { BackgroundPolling::GetInstance().Pause(); },
                                   [] { BackgroundPolling::GetInstance().Resume(); });
     power_hw_boot_prepare();

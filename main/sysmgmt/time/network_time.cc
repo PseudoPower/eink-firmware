@@ -4,11 +4,11 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include "wifi_station.h"
-#include "boards/common/board/board.h"
 #include "business/network/network_settings.h"
 #include "infra/network/time/ntp_server.h"
 #include "infra/time/time_service.h"
 #include "sysmgmt/power/policy/power_policy.h"
+#include "sysmgmt/runtime_hooks.h"
 #include "sysmgmt/tasks/task_executor.h"
 #include "sysmgmt/time/network_time.h"
 
@@ -20,22 +20,21 @@ static std::atomic<unsigned> s_failures{0};
 static std::atomic<uint64_t> s_revision{0};
 
 static TimeSyncResult RunSync(bool force, uint64_t revision, bool connect) {
-    auto& board = Board::GetInstance();
-    if (board.IsWifiConfigMode()) {
+    if (RuntimeHooks().network_is_configuring()) {
         return TimeSyncResult::ConfigMode;
     }
     if (revision != TimeServiceClockRevision() || (!force && !TimeServiceAutoTimeEnabled())) {
         return TimeSyncResult::Cancelled;
     }
     PowerNeedHold network(PowerNeed::ForegroundNetwork);
-    if (!board.IsNetworkReady()) {
+    if (!RuntimeHooks().network_is_ready()) {
         if (!connect) {
             return TimeSyncResult::NetworkTimeout;
         }
         if (!WifiStation::GetInstance().IsUserEnabled()) {
             return TimeSyncResult::WifiOff;
         }
-        if (!board.EnsureNetworkReady()) {
+        if (!RuntimeHooks().network_ensure_ready()) {
             ESP_LOGW(TAG, "operation=sync stage=connect result=timeout");
             return TimeSyncResult::NetworkTimeout;
         }
@@ -53,7 +52,7 @@ static TimeSyncResult RunSync(bool force, uint64_t revision, bool connect) {
     s_revision.store(revision);
     s_failures.store(0);
     s_next_sync_us.store(esp_timer_get_time() + kPeriodicSyncUs);
-    Board::GetInstance().OnNetworkTimeSynced();
+    RuntimeHooks().on_network_time_synced();
     ESP_LOGI(TAG, "operation=sync result=ok");
     return TimeSyncResult::Ok;
 }
@@ -99,7 +98,7 @@ void TimeServiceCommitNetworkTime() {
     if (TimeServiceAutoTimeEnabled()) {
         s_failures.store(0);
         s_next_sync_us.store(esp_timer_get_time() + kPeriodicSyncUs);
-        Board::GetInstance().OnNetworkTimeSynced();
+        RuntimeHooks().on_network_time_synced();
     }
 }
 
@@ -107,8 +106,7 @@ bool TimeServiceSyncNetwork() {
     if (!TimeServiceAutoTimeEnabled()) {
         return true;
     }
-    auto& board = Board::GetInstance();
-    if (!board.IsNetworkReady() || board.IsWifiConfigMode()) {
+    if (!RuntimeHooks().network_is_ready() || RuntimeHooks().network_is_configuring()) {
         return false;
     }
     const uint64_t revision = TimeServiceClockRevision();

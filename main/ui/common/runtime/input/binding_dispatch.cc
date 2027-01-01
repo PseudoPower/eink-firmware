@@ -5,7 +5,7 @@
 #include "boards/common/board/board.h"
 #include "boards/common/display/frontlight.h"
 #include "sysmgmt/power/policy/power_policy.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "ui/common/runtime/standby_presentation.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/runtime/input/binding_dispatch.h"
 #include "ui/common/runtime/input/boot_key_handler.h"

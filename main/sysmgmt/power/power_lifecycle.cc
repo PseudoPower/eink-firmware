@@ -6,27 +6,20 @@
 #include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <wifi_station.h>
-#include "boards/common/board/board.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/power_hw.h"
 #include "boards/common/storage/sd_access.h"
 #include "boards/common/storage/sd_log_writer.h"
 #include "bsp_power.h"
-#include "business/network/wifi_setup.h"
 #include "config.h"
 #include "drivers/power/bsp_power_common.h"
 #include "infra/network/wifi_radio.h"
 #include "infra/tasks/task_create.h"
 #include "power_lifecycle.h"
 #include "sysmgmt/power/policy/power_policy.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "sysmgmt/runtime_hooks.h"
 #include "sysmgmt/system_state.h"
-#include "ui/common/drawing/adapter/epd_refresh.h"
-#include "ui/common/drawing/adapter/lv_adapter_display.h"
-#include "ui/common/drawing/display.h"
-#include "ui/common/drawing/font/ttf_convert.h"
-#include "ui/common/runtime/lvgl/ui_dispatch.h"
 
 static constexpr const char* TAG = "PowerLifecycle";
 // 关机包含 LVGL 重绘、存储访问和显示收尾，按完整同步调用链预留栈。
@@ -39,21 +32,15 @@ static std::atomic<uint32_t> s_resume_sequence{0};
 static std::atomic<uint32_t> s_resume_errors{0};
 
 static bool SleepCancelled() {
-    return SystemState::GetInstance().IsStartupBusy() || StandbyPresentation::HasWakeRequest();
-}
-
-static void NotifyNetworkChanged() {
-    if (auto* display = Board::GetInstance().GetDisplay()) {
-        display->UpdateStatusBar(true);
-    }
+    return SystemState::GetInstance().IsStartupBusy() || RuntimeHooks().standby_wake_requested();
 }
 
 static void PowerOffTask(void*) {
     BatteryGauge::GetInstance().SetInitializationPaused(true);
-    TtfConvertCancel();
+    RuntimeHooks().cancel_pending_work();
     const int64_t prepare_deadline = esp_timer_get_time() + 30000000;
     const auto pending = [] {
-        return TtfConvertBusy() || BatteryGauge::GetInstance().IsInitializing();
+        return RuntimeHooks().has_pending_work() || BatteryGauge::GetInstance().IsInitializing();
     };
     while (pending() && esp_timer_get_time() < prepare_deadline) {
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -64,10 +51,9 @@ static void PowerOffTask(void*) {
         if (sd != ESP_OK) {
             ESP_LOGW(TAG, "operation=power_off stage=sd_restore code=%d; default wallpaper", static_cast<int>(sd));
         }
-        auto* display = LVAdapterDisplay::Instance();
         const int64_t deadline = esp_timer_get_time() + 10000000;
         bool painted = false;
-        while (display && !(painted = display->ShowPoweredOffScreen()) && esp_timer_get_time() < deadline) {
+        while (!(painted = RuntimeHooks().on_paint_shutdown()) && esp_timer_get_time() < deadline) {
             vTaskDelay(pdMS_TO_TICKS(200));
         }
         if (!painted) {
@@ -88,11 +74,13 @@ static void PowerOffTask(void*) {
             ESP_LOGW(TAG, "operation=power_off stage=rollback_sd code=%d", static_cast<int>(sd));
         }
         PowerPolicy::GetInstance().OnPowerOffFailed();
-        while (!ScreenLvAsyncUrgent([](void*) {
-            UiRollbackPowerOff();
-            s_power_off_started.store(false);
-            BatteryGauge::GetInstance().SetInitializationPaused(PowerLifecycleIsStandby());
-        })) {
+        while (!RuntimeHooks().post_to_ui(
+            [](void*) {
+                RuntimeHooks().on_power_off_failed();
+                s_power_off_started.store(false);
+                BatteryGauge::GetInstance().SetInitializationPaused(PowerLifecycleIsStandby());
+            },
+            nullptr, true)) {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
         vTaskDeleteWithCaps(nullptr);
@@ -122,9 +110,7 @@ static std::atomic<bool> s_system_standby{false};
 
 static void BatteryShutdownTask(void* arg) {
     const bool low_voltage = arg != nullptr;
-    auto* display = LVAdapterDisplay::Instance();
-    const bool shown = display != nullptr && display->ShowLowBatteryShutdownNotice(low_voltage);
-    if (!shown) {
+    if (!RuntimeHooks().on_paint_battery_shutdown(low_voltage)) {
         ESP_LOGW(TAG, "Battery protect: notice unavailable; continue protective shutdown");
     }
     const bsp_charger_ops_t* charger = bsp_charger_get_ops();
@@ -138,28 +124,29 @@ static void BatteryShutdownTask(void* arg) {
     vTaskDeleteWithCaps(nullptr);
 }
 
-void PowerLifecycleInit() {
+void PowerLifecycleInit(const RuntimeLifecycleHooks& hooks) {
+    RuntimeHooksInstall(hooks);
     const PowerHardwareCallbacks callbacks{nullptr, nullptr, nullptr, SleepCancelled};
     power_hw_configure(&callbacks);
     bsp_power_register_battery_shutdown_cb(PowerLifecycleBeginBatteryShutdown);
 }
 
 esp_err_t PowerLifecyclePauseNetwork() {
-    if (!WifiSetupIsClosed()) {
-        WifiSetupCloseCurrent(false);
+    if (RuntimeHooks().provisioning_is_open()) {
+        RuntimeHooks().provisioning_close();
         return ESP_ERR_INVALID_STATE;
     }
     const auto result = WifiRadio::GetInstance().PauseForSleep(PowerLifecycleIsStandby());
-    NotifyNetworkChanged();
+    RuntimeHooks().on_network_changed();
     return result;
 }
 
 esp_err_t PowerLifecycleResumeNetwork() {
-    if (!WifiSetupIsClosed()) {
+    if (RuntimeHooks().provisioning_is_open()) {
         return ESP_ERR_INVALID_STATE;
     }
     const auto result = WifiRadio::GetInstance().ResumeFromSleep();
-    NotifyNetworkChanged();
+    RuntimeHooks().on_network_changed();
     return result;
 }
 
@@ -198,17 +185,16 @@ esp_err_t PowerLifecycleBeginBatteryShutdown(bool low_voltage) {
 }
 
 void PowerLifecyclePrepareStandbyOverlay() {
-    UiPrepareStandbyOverlay();
+    RuntimeHooks().on_prepare_standby();
 }
 
 void PowerLifecyclePauseStandbyActivities() {
-    UiPauseWallpaperDecode(true);
-    UiPauseStandbyApplications();
+    RuntimeHooks().on_pause_activities();
     // Stop the log producer before closing admission. Existing file handles and
     // the explicitly permitted standby decoder finish before SD is removed.
     SdLogWriter_OnSdUnmounting();
     SdAccessQuiesce();
-    UiPauseStandbyViews();
+    RuntimeHooks().on_storage_closed();
     PowerPolicy::GetInstance().RequestReevaluate();
 }
 
@@ -218,25 +204,21 @@ void PowerLifecycleResumeStandbyStorage() {
 }
 
 void PowerLifecycleResumeStandbyActivities() {
-    UiResumeStandbyCalibration();
+    RuntimeHooks().on_standby_dismissed();
     PowerPolicy::GetInstance().OnStandbyOverlayDismissed();
-    UiResumeStandbyApplications();
+    RuntimeHooks().on_resume_activities();
 
     BatteryGauge::GetInstance().ResumeFromStandby();
-    if (auto* disp = LVAdapterDisplay::Instance()) {
-        disp->UpdateStatusBar(true);
-    }
-
-    UiResumeStandbyViews();
+    RuntimeHooks().on_resume_views();
 }
 
 void PowerLifecycleFinishStandbyResume() {
-    UiFinishStandbyResume();
+    RuntimeHooks().on_resume_finished();
 }
 
 void PowerLifecycleSetStandbyResuming(bool pending) {
     if (pending) {
-        const auto stats = EpdGetStats();
+        const auto stats = RuntimeHooks().frame_stats();
         s_resume_sequence.store(stats.submitted);
         s_resume_errors.store(stats.errors);
     }
@@ -247,7 +229,7 @@ bool PowerLifecycleIsStandbyResuming() {
     if (!s_resuming.load()) {
         return false;
     }
-    const auto stats = EpdGetStats();
+    const auto stats = RuntimeHooks().frame_stats();
     if (static_cast<int32_t>(stats.completed - s_resume_sequence.load()) > 0) {
         s_resuming.store(false);
         return false;

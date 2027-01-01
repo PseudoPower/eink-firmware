@@ -17,7 +17,6 @@
 #include "sysmgmt/product_defaults.h"
 #include "boards/common/input/input.h"
 
-class Board;
 
 static_assert(BOARD_IDLE_TO_STANDBY_SECONDS > 0, "无操作待机时长须大于零");
 
@@ -85,10 +84,9 @@ public:
     static PowerPolicy& GetInstance();
 
     /**
-     * @brief 板构造末尾注册 Board，并启动评估定时器
-     * @param board 当前板实例
+     * @brief 板构造末尾调用，启动评估定时器
      */
-    void Init(Board* board);
+    void Init();
 
     /**
      * @brief 声明一项活动需求（可重入计数）

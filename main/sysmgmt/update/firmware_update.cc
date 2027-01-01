@@ -12,7 +12,6 @@
 #include "firmware_update.h"
 #include "assets/lang_config.h"
 #include "assets/lang_screen.h"
-#include "boards/common/board/board.h"
 #include "boards/common/input/input.h"
 #include "boards/common/storage/SdCardManager.hpp"
 #include "infra/network/background_polling.h"
@@ -21,13 +20,10 @@
 #include "infra/ota/firmware_image.h"
 #include "infra/storage/sd_paths.h"
 #include "sysmgmt/power/policy/power_policy.h"
-#include "sysmgmt/power/standby_presentation.h"
+#include "sysmgmt/runtime_hooks.h"
 #include "sysmgmt/system_control.h"
-#include "sysmgmt/system_notice.h"
 #include "sysmgmt/system_state.h"
 #include "sysmgmt/tasks/task_executor.h"
-#include "sysmgmt/update/update_presentation.h"
-#include "ui/common/drawing/display.h"
 
 static constexpr const char* TAG = "FirmwareUpdate";
 
@@ -56,7 +52,7 @@ FirmwareCheckResult FirmwareUpdate::QueryVersion(const std::function<bool()>& st
     FirmwareCheckResult result;
     result.current = esp_app_get_description()->version;
     auto cancelled = [&] {
-        return busy_.load(std::memory_order_acquire) || StandbyPresentation::IsActive() ||
+        return busy_.load(std::memory_order_acquire) || RuntimeHooks().standby_is_shown() ||
                SystemState::GetInstance().Phase() == SystemPhase::Restarting ||
                BackgroundPolling::GetInstance().IsPaused() || (still_needed && !still_needed());
     };
@@ -97,7 +93,7 @@ bool FirmwareUpdate::RequestVersionCheck(std::function<bool()> still_needed,
 
 bool FirmwareUpdate::CheckVersion() try {
     bool idle = false;
-    if (prepare_update_ == nullptr || !Board::GetInstance().IsNetworkReady() ||
+    if (prepare_update_ == nullptr || !RuntimeHooks().network_is_ready() ||
         !checking_.compare_exchange_strong(idle, true)) {
         return false;
     }
@@ -105,22 +101,22 @@ bool FirmwareUpdate::CheckVersion() try {
     const bool background = SystemState::GetInstance().IsReady();
     if (!background) {
         SystemState::GetInstance().PublishDevice(kDeviceStateActivating);
-        Board::GetInstance().GetDisplay()->SetStatus(LangString_CHECKING_NEW_VERSION);
+        RuntimeHooks().on_update_checking();
     }
     const auto offer = QueryVersion({});
     if (offer.status == FirmwareCheckStatus::Deferred) {
         return false;
     }
     if (offer.status == FirmwareCheckStatus::Failed) {
-        UiShowSystemAlert(LangString_ERROR, LangString_SERVER_ERROR, "cloud_slash");
+        RuntimeHooks().show_alert(LangString_ERROR, LangString_SERVER_ERROR, "cloud_slash");
     } else if (offer.status == FirmwareCheckStatus::Available && !FirmwareIgnoreIsIgnored(offer.version)) {
         const auto choice =
-            OtaConfirmDialog::ShowBlocking(offer.current.c_str(), offer.version.c_str(), OtaConfirmDialog::Mode::Boot);
-        if (choice == OtaConfirmDialog::Choice::Failed) {
+            RuntimeHooks().confirm_update(offer.current.c_str(), offer.version.c_str(), RuntimeUpdateSource::Online);
+        if (choice == RuntimeUpdateChoice::Failed) {
             ESP_LOGW(TAG, "operation=confirm_firmware result=unavailable");
             return false;
         }
-        if (choice == OtaConfirmDialog::Choice::Upgrade) {
+        if (choice == RuntimeUpdateChoice::Upgrade) {
             if (background) {
                 if (!RequestFromUrl(offer.url, offer.current, offer.version)) {
                     ESP_LOGE(TAG, "operation=request_upgrade result=not_accepted");
@@ -131,7 +127,7 @@ bool FirmwareUpdate::CheckVersion() try {
                     UpgradeFromUrl(offer.url, offer.current, offer.version);
                 }
             }
-        } else if (choice == OtaConfirmDialog::Choice::IgnorePersist) {
+        } else if (choice == RuntimeUpdateChoice::IgnorePersist) {
             FirmwareIgnoreSet(offer.version);
         }
     }
@@ -201,8 +197,8 @@ bool FirmwareUpdate::TrySdCard() try {
     const std::string current_version = (app_desc != nullptr && app_desc->version[0] != '\0') ? app_desc->version : "—";
 
     // Sd 模式：立刻升级 / 取消；文案仅「SD卡发现新固件 + 当前版本」
-    const auto choice = OtaConfirmDialog::ShowBlocking(current_version.c_str(), "", OtaConfirmDialog::Mode::Sd);
-    if (choice != OtaConfirmDialog::Choice::Upgrade) {
+    const auto choice = RuntimeHooks().confirm_update(current_version.c_str(), "", RuntimeUpdateSource::SdCard);
+    if (choice != RuntimeUpdateChoice::Upgrade) {
         ESP_LOGI(TAG, "SD firmware upgrade cancelled; keep %s for next boot", SD_PATH_OTA_FIRMWARE);
         return false;
     }
@@ -213,16 +209,16 @@ bool FirmwareUpdate::TrySdCard() try {
     }
 
     InputSamplingPause touch_pause;
-    if (!OtaUpgradeScreen::Show(current_version.c_str(), "")) {
+    if (!RuntimeHooks().update_begin(current_version.c_str(), "")) {
         ESP_LOGW(TAG, "SD OTA upgrade UI show incomplete; continuing with keys locked");
     }
-    OtaUpgradeScreen::SetProgress(0);
-    UiShowSystemAlert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
+    RuntimeHooks().update_progress(0);
+    RuntimeHooks().show_alert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
     vTaskDelay(pdMS_TO_TICKS(800));
 
     FirmwareImage image;
     const bool ok = image.StartUpgradeFromFile(
-        SD_PATH_OTA_FIRMWARE, [](int progress, size_t /*speed*/) { OtaUpgradeScreen::SetProgress(progress); });
+        SD_PATH_OTA_FIRMWARE, [](int progress, size_t /*speed*/) { RuntimeHooks().update_progress(progress); });
 
     auto remove_sd_fw = []() {
         if (unlink(SD_PATH_OTA_FIRMWARE) != 0) {
@@ -234,23 +230,23 @@ bool FirmwareUpdate::TrySdCard() try {
 
     if (!ok) {
         ESP_LOGE(TAG, "SD firmware upgrade failed");
-        OtaUpgradeScreen::SetHint(LangString_UPGRADE_FAILED);
+        RuntimeHooks().update_hint(LangString_UPGRADE_FAILED);
         vTaskDelay(pdMS_TO_TICKS(3000));
-        OtaUpgradeScreen::Dismiss();
+        RuntimeHooks().update_end();
         return false;
     }
 
     FirmwareIgnoreClear();
     ESP_LOGI(TAG, "SD firmware upgrade successful, rebooting...");
-    OtaUpgradeScreen::SetProgress(100);
-    OtaUpgradeScreen::SetHint(LangString_OTA_SUCCESS_REBOOT);
+    RuntimeHooks().update_progress(100);
+    RuntimeHooks().update_hint(LangString_OTA_SUCCESS_REBOOT);
     vTaskDelay(pdMS_TO_TICKS(1200));
     remove_sd_fw();
     restore_conversation_ = false;
     SystemRequestReboot();
     return true;
 } catch (const std::bad_alloc&) {
-    OtaUpgradeScreen::Dismiss();
+    RuntimeHooks().update_end();
     ESP_LOGE(TAG, "operation=sd_upgrade result=no_memory");
     return false;
 }
@@ -272,44 +268,44 @@ bool FirmwareUpdate::UpgradeFromUrl(const std::string& url, const std::string& c
     }
 
     InputSamplingPause touch_pause;
-    if (!OtaUpgradeScreen::Show(cur.c_str(), next.c_str())) {
+    if (!RuntimeHooks().update_begin(cur.c_str(), next.c_str())) {
         ESP_LOGW(TAG, "OTA upgrade UI show incomplete; continuing with keys locked");
     }
-    OtaUpgradeScreen::SetProgress(0);
+    RuntimeHooks().update_progress(0);
 
-    UiShowSystemAlert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
+    RuntimeHooks().show_alert(LangString_OTA_UPGRADE, LangString_UPGRADING, "download");
     vTaskDelay(pdMS_TO_TICKS(800));
 
-    if (!Board::GetInstance().EnsureNetworkReady()) {
+    if (!RuntimeHooks().network_ensure_ready()) {
         ESP_LOGE(TAG, "Firmware upgrade aborted: network not ready");
-        OtaUpgradeScreen::Dismiss();
-        UiShowSystemAlert(LangString_ERROR, LangString_UPGRADE_FAILED, "circle_xmark");
+        RuntimeHooks().update_end();
+        RuntimeHooks().show_alert(LangString_ERROR, LangString_UPGRADE_FAILED, "circle_xmark");
         vTaskDelay(pdMS_TO_TICKS(3000));
         return false;
     }
 
     FirmwareImage image;
     bool upgrade_success =
-        image.StartUpgradeFromUrl(url, [](int progress, size_t /*speed*/) { OtaUpgradeScreen::SetProgress(progress); });
+        image.StartUpgradeFromUrl(url, [](int progress, size_t /*speed*/) { RuntimeHooks().update_progress(progress); });
 
     if (!upgrade_success) {
         ESP_LOGE(TAG, "Firmware upgrade failed, continuing operation...");
-        OtaUpgradeScreen::Dismiss();
-        UiShowSystemAlert(LangString_ERROR, LangString_UPGRADE_FAILED, "circle_xmark");
+        RuntimeHooks().update_end();
+        RuntimeHooks().show_alert(LangString_ERROR, LangString_UPGRADE_FAILED, "circle_xmark");
         vTaskDelay(pdMS_TO_TICKS(3000));
         return false;
     }
 
     FirmwareIgnoreClear();
     ESP_LOGI(TAG, "Firmware upgrade successful, rebooting...");
-    OtaUpgradeScreen::SetProgress(100);
-    OtaUpgradeScreen::SetHint(LangString_OTA_SUCCESS_REBOOT);
+    RuntimeHooks().update_progress(100);
+    RuntimeHooks().update_hint(LangString_OTA_SUCCESS_REBOOT);
     vTaskDelay(pdMS_TO_TICKS(1200));
     restore_conversation_ = false;
     SystemRequestReboot();
     return true;
 } catch (const std::bad_alloc&) {
-    OtaUpgradeScreen::Dismiss();
+    RuntimeHooks().update_end();
     ESP_LOGE(TAG, "operation=url_upgrade result=no_memory");
     return false;
 }

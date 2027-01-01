@@ -6,7 +6,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <lvgl.h>
-#include "sysmgmt/update/update_presentation.h"
+#include "ui/common/runtime/update_presentation.h"
 #include "assets/lang_config.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/font/ui_fonts.h"
