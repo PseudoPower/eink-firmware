@@ -4,7 +4,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
-#include <sys/stat.h>
 #include "board.h"
 #include "boards/common/display/frontlight.h"
 #include "boards/common/storage/SdCardManager.hpp"
@@ -64,27 +63,15 @@ bool RuntimeRunPosted() {
 
 /* ---- 存储卡 ---- */
 
-static const char* FirstDirectory(std::initializer_list<const char*> places) {
-    for (const char* place : places) {
-        struct stat st;
-        if (stat(place, &st) == 0 && S_ISDIR(st.st_mode)) {
-            return place;
-        }
-    }
-    return SD_MOUNT_POINT;
-}
-
 void RuntimeLookForCard() {
     if (!SdCardManager::GetInstance().IsMounted()) {
         host_card(nullptr);
         return;
     }
     const host_card_t card = {
-        .books = FirstDirectory({SD_PATH_BOOKS, SD_MOUNT_POINT "/books"}),
-        .music = FirstDirectory({SD_MOUNT_POINT "/music", SD_MOUNT_POINT "/mp3"}),
+        .files = SD_MOUNT_POINT,
         .apps = SD_MOUNT_POINT "/apps",
     };
-    ESP_LOGI(TAG, "books in %s, music in %s", card.books, card.music);
     host_card(&card);
 }
 

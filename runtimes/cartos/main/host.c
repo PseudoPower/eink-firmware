@@ -2,8 +2,8 @@
 
 #include "cart_disk_v1.h"
 #include "cart_esp32.h"
+#include "cart_files_v1.h"
 #include "cart_font.h"
-#include "cart_library_v1.h"
 #include "cart_pixel_font.h"
 #include "cart_profile.h"
 #include "cart_sim_pcm.h"
@@ -11,8 +11,8 @@
 #include "inkbook_reader_manifest.h"
 #include "mod_audio.h"
 #include "mod_catalog.h"
+#include "mod_files.h"
 #include "mod_ibreader.h"
-#include "mod_library.h"
 #include "mod_power.h"
 #include "mod_settings.h"
 #include "mod_timer.h"
@@ -73,7 +73,7 @@ static struct {
     mod_ibreader_t      *reader;
     mod_audio_t         *audio;
     cart_sim_pcm_t       pcm;
-    mod_library_t       *library;
+    mod_files_t         *names;
     mod_settings_t      *settings;
     mod_timer_t         *timer;
     mod_power_t          power;
@@ -111,7 +111,7 @@ static bool authorize(void *ctx, const char *app_id, const char *service, uint16
 {
     (void)ctx;
     (void)version;
-    if (strcmp(service, CART_LIBRARY_SERVICE) == 0) return strcmp(app_id, PLAYER) == 0;
+    if (strcmp(service, CART_FILES_SERVICE) == 0) return strcmp(app_id, PLAYER) == 0 || strcmp(app_id, READER) == 0;
     return strcmp(service, CART_DISK_SERVICE) != 0;
 }
 
@@ -224,8 +224,8 @@ static void create_modules(void)
         .offered = 1u << CART_SETTING_SLEEP
     };
     must(mod_settings_create(&settings, &d.settings), "settings");
-    const mod_library_cfg_t library = {.sys = &large, .dirs = cart_esp32_dirs_interface(&d.music)};
-    must(mod_library_create(&library, &d.library), "library");
+    const mod_files_cfg_t names = {.sys = &large, .dirs = cart_esp32_dirs_interface(&d.music)};
+    must(mod_files_create(&names, &d.names), "files");
     must(mod_timer_create(&sys, &d.timer), "timer");
     mod_power_init(&d.power, &(mod_power_cfg_t){.sys = &sys, .read = d.cfg.read_supply});
     d.supply.percent = CART_POWER_NO_BATTERY;
@@ -269,7 +269,7 @@ static void create_host(void)
     must(cart_register_service(d.host, &d.catalog, NULL), "catalog");
     const cart_service_t impls[] = {
         cart_ui_lvgl_service(d.ui), mod_timer_service(d.timer), mod_power_service(&d.power),
-        mod_settings_service(d.settings), mod_ibreader_service(d.reader), mod_library_service(d.library),
+        mod_settings_service(d.settings), mod_ibreader_service(d.reader), mod_files_service(d.names),
         mod_audio_service(d.audio)
     };
     const size_t count = sizeof(impls) / sizeof(impls[0]);
@@ -353,8 +353,7 @@ static const char *in_front(void)
 
 void host_card(const host_card_t *card)
 {
-    d.books.root = card ? card->books : NULL;
-    d.music.root = card ? card->music : NULL;
+    d.books.root = d.music.root = card ? card->files : NULL;
     d.carts.root = card ? card->apps : NULL;
     if (!card || d.source.ext) return;
     look_for_carts();

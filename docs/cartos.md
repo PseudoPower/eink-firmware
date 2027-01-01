@@ -75,10 +75,9 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 
 ## 存储卡
 
-| 内容 | 位置，取第一个存在的目录 |
+| 内容 | 位置 |
 | --- | --- |
-| 书 | `metalio/e-ink/books`、`books`、卡的根目录 |
-| 歌 | `music`、`mp3`、卡的根目录 |
+| 书、歌 | 卡上任何目录，在阅读和音乐中逐级选择。有 `books` 目录时，阅读从那里开始 |
 | 应用 | `apps/*.cart` |
 
 ## 刷新与联调

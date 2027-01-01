@@ -26,7 +26,7 @@ void host_start(const host_cfg_t* cfg);
 
 /** 存储卡上的目录，NULL 表示没有卡。应用只在第一次给出时扫描。 */
 typedef struct {
-    const char *books, *music, *apps;
+    const char *files, *apps; /* 应用能看到的文件，以及应用本身 */
 } host_card_t;
 void host_card(const host_card_t* card);
 
