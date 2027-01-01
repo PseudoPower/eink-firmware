@@ -1,1 +1,8 @@
 rsource "../../../main/Kconfig.projbuild"
+
+config EINK_CARTOS_REMOTE
+    bool "CartOS: test input and screen capture over USB serial"
+    default n
+    help
+        For development only. Accepts simulated taps and keys, returns the
+        picture and logs the time from input to ink. See main/remote.h.

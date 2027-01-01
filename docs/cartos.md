@@ -81,6 +81,12 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 | 歌 | `music`、`mp3`、卡的根目录 |
 | 应用 | `apps/*.cart` |
 
+## 刷新与联调
+
+界面只用黑白两色，变化走 14 相的黑白波形，在 470 上从点按到落墨约 0.3 秒。只有书页和图片保留灰阶，使用 30 相波形。每十次刷新做一次去残影。
+
+在 `menuconfig` 中打开 `EINK_CARTOS_REMOTE` 后，可以从 USB 串口模拟点按与按键、取回画面，并在日志中看到每次输入到落墨的时间，命令见 `runtimes/cartos/main/remote.h`。发布版本须关闭。
+
 ## 尚未提供
 
 网络、模拟 U 盘、前光调节、声音。前光沿用旧固件保存的亮度与色温。音乐应用可以操作，但没有声音。

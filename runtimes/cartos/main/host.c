@@ -200,7 +200,7 @@ static void create_modules(void)
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
     const cart_ui_lvgl_cfg_t ui = {
         .sys = large, .panel = cart_eink_panel(&d.eink, (uint32_t)CART_UI_CAP_GRAY), .font = d.font,
-        .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source)
+        .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source), .two_tone = true
     };
     must(cart_ui_lvgl_create(&ui, &d.ui), "interface");
 

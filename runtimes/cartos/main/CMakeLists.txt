@@ -73,8 +73,11 @@ endif()
 list(TRANSFORM _shared PREPEND "${_fw}/")
 list(TRANSFORM _includes PREPEND "${_fw}/")
 
+if(CONFIG_EINK_CARTOS_REMOTE)
+    set(_remote remote.cc)
+endif()
 idf_component_register(
-    SRCS app_main.cc ${_board} boot_slot.cc embedded.S hooks.cc host.c left_out/left_out.cc ${_shared}
+    SRCS ${_remote} app_main.cc ${_board} boot_slot.cc embedded.S hooks.cc host.c left_out/left_out.cc ${_shared}
     INCLUDE_DIRS . left_out "${CMAKE_CURRENT_BINARY_DIR}/generated" "${_fw}" ${_includes}
     REQUIRES ${_requires})
 target_compile_definitions(${COMPONENT_LIB} PRIVATE

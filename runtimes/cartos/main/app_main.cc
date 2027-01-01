@@ -20,6 +20,7 @@
 #include "host.h"
 #include "infra/network/time/ntp_server.h"
 #include "infra/storage/settings.h"
+#include "remote.h"
 #include "runtime.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/power/power_lifecycle.h"
@@ -39,6 +40,7 @@ static void OnInput(const bsp_input_event_t* event, void*) {
         policy.NotifyTouchPressed(event->u.touch.pressed);
     }
     policy.NotifyUserActivity();
+    RemoteNoteInput();
     host_input(event);
 }
 
@@ -52,6 +54,7 @@ static void ReadButtons() {
         if (event.action != InputClick || PowerLifecycleIsStandby()) {
             continue;
         }
+        RemoteNoteInput();
         if (event.key == InputKeyBoot) {
             host_home();
         } else if (event.key == InputKeyVolumeUp || event.key == InputKeyVolumeDown) {
@@ -69,6 +72,7 @@ static void ReadButtons() {
 }
 
 static bool BeginRefresh(void* held) {
+    RemoteNoteRefresh(true);
     bool& acquired = *static_cast<bool*>(held);
     const esp_err_t err = PowerPolicy::GetInstance().AcquireCpuWork(PowerCpuState::Special, acquired);
     if (err == ESP_OK) {
@@ -87,6 +91,7 @@ static void EndRefresh(void* held) {
         PowerPolicy::GetInstance().ReleaseCpuWork(PowerCpuState::Special);
     }
     acquired = false;
+    RemoteNoteRefresh(false);
 }
 
 static void ReadSupply(void*, cart_power_state_t* out) {
@@ -180,6 +185,7 @@ extern "C" void app_main(void) {
     };
     host_start(&cfg);
     RuntimeLookForCard();
+    RemoteStart(OnInput);
 
     bool confirmed = false;
     int64_t report_at = 0;
