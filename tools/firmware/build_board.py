@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Build a pure Wi-Fi E-Ink reader firmware in an isolated build/configuration directory."""
+"""Build an E-Ink firmware in an isolated build/configuration directory.
+
+The reader is the project in the root. Profiles that end in -cartos build runtimes/cartos instead."""
 
 import argparse
 import os
@@ -17,8 +19,10 @@ ALIASES = {
     "470-reader": "metalio_eink4_plus",
     "470-reader-single": "metalio_eink4_plus",
     "470-reader-linkui": "metalio_eink4_plus",
+    "470-cartos": "metalio_eink4_plus",
     "397": "metalio_eink4",
     "397-reader": "metalio_eink4",
+    "397-cartos": "metalio_eink4",
     "397-lite": "metalio_eink4_lite",
     "metalio-e-ink4-plus": "metalio_eink4_plus",
     "metalio-e-ink-4": "metalio_eink4",
@@ -57,7 +61,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "board",
-        help="470-reader-single, 470-reader-linkui, 470-reader, 470, 397-reader, 397, 397-lite, "
+        help="470-reader-single, 470-reader-linkui, 470-reader, 470, 470-cartos, 397-reader, 397, 397-cartos, 397-lite, "
              "or a BSP board directory name under components/eink_bsp/boards/; append -global for Global",
     )
     parser.add_argument("action", choices=["build", "reconfigure", "menuconfig"], nargs="?", default="build")
@@ -69,6 +73,8 @@ def main():
     international = args.board.endswith("-global")
     linkui = args.board == "470-reader-linkui"
     single = args.board == "470-reader-single"
+    cartos = args.board.endswith("-cartos") and args.board in ALIASES
+    project = ROOT / "runtimes/cartos" if cartos else ROOT
     base_name = args.board[:-7] if international else args.board
     bsp_board = ALIASES.get(base_name, base_name)
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", bsp_board):
@@ -157,6 +163,9 @@ def main():
         )
     else:
         selected_text += "# CONFIG_METALIO_LINKUI is not set\n# CONFIG_METALIO_SINGLE_SLOT is not set\n"
+    if cartos:
+        # Relative to the project. Both firmwares share the table, and so the two app slots.
+        selected_text += 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../partitions/16m.csv"\n'
     if not selected_defaults.exists() or selected_defaults.read_text(encoding="utf-8") != selected_text:
         selected_defaults.write_text(selected_text, encoding="utf-8")
     defaults.append(selected_defaults)
@@ -185,7 +194,7 @@ def main():
         if not result:
             print("LinkUI offline build complete. Run tools/firmware/verify_linkui.py before any device work.")
     else:
-        result = subprocess.call(command, cwd=ROOT)
+        result = subprocess.call(command, cwd=project)
     if result == 0 and args.action == "build":
         # menuconfig and previously cached sdkconfig can override defaults.
         active = set(config.read_text().splitlines())
@@ -194,7 +203,7 @@ def main():
                 ("CONFIG_METALIO_LINKUI=y" in active) != linkui or
                 ("CONFIG_METALIO_SINGLE_SLOT=y" in active) != single or
                 "CONFIG_METALIO_READER=y" not in active or
-                "CONFIG_WR_WITH_IKB=y" not in active or
+                (not cartos and "CONFIG_WR_WITH_IKB=y" not in active) or
                 "CONFIG_BT_ENABLED=y" in active or
                 expected_product not in active):
             parser.error("Unexpected firmware configuration. Check sdkconfig or use a fresh --build-dir.")

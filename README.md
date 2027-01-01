@@ -15,7 +15,7 @@
 
 - [Multi-board architecture, UI layout and integration](docs/hardware-adaptation.md)
 
-Build profiles include `470`, `397`, `397-lite` and their `-global` variants. Activate ESP-IDF 6.1, then run `python tools/firmware/build_board.py <profile>`. Each profile uses a separate build directory. Hardware-specific constraints and resources are described in the integration guide.
+Build profiles include `470`, `397`, `397-lite` and their `-global` variants. Activate ESP-IDF 6.1, then run `python tools/firmware/build_board.py <profile>`. Each profile uses a separate build directory. `470-cartos` and `397-cartos` build a second firmware based on CartOS, see [CartOS on the reader (中文)](docs/cartos.md). Hardware-specific constraints and resources are described in the integration guide.
 
 - [App Store](docs/app-store_en.md)
 - [ELF app developer guide](tools/elf_app/README.md)

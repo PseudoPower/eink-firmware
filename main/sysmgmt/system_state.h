@@ -46,6 +46,7 @@ public:
 private:
     friend class Application;
     friend class FirmwareUpdate;
+    friend class CartosRuntime;  // runtimes/cartos，与 Application 二者取一
     friend bool SystemRequestReboot();
     SystemState() = default;
     bool PublishDevice(DeviceState state);

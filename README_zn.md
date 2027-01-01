@@ -15,7 +15,7 @@
 
 - [多板型架构、UI布局与硬件接入](docs/hardware-adaptation_zn.md)
 
-构建配置包含 `470`、`397`、`397-lite` 及各自的 `-global` 版本。激活 ESP-IDF 6.1 后执行 `python tools/firmware/build_board.py <配置>`，各配置使用独立构建目录。硬件限制和资源选择见接入文档。
+构建配置包含 `470`、`397`、`397-lite` 及各自的 `-global` 版本。激活 ESP-IDF 6.1 后执行 `python tools/firmware/build_board.py <配置>`，各配置使用独立构建目录。`470-cartos` 与 `397-cartos` 构建基于 CartOS 的第二个固件，见[电子书上的 CartOS](docs/cartos.md)。硬件限制和资源选择见接入文档。
 
 - [应用商店](docs/app-store.md)
 - [ELF 应用开发规范与操作手册](tools/elf_app/README_zn.md)

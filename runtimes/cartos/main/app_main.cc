@@ -1,0 +1,204 @@
+/**
+ * @file app_main.cc
+ * @brief 无名电子书上的 CartOS：主任务运行 CartOS、画面与按键，其余各有任务。
+ */
+#include <algorithm>
+#include <esp_app_desc.h>
+#include <esp_event.h>
+#include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <nvs_flash.h>
+#include "board.h"
+#include "boards/common/input/input.h"
+#include "boards/common/power/battery_gauge/battery_gauge.h"
+#include "boards/common/power/power_hw.h"
+#include "boot_slot.h"
+#include "bsp_profile.h"
+#include "host.h"
+#include "infra/network/time/ntp_server.h"
+#include "infra/storage/settings.h"
+#include "runtime.h"
+#include "sysmgmt/power/policy/power_policy.h"
+#include "sysmgmt/power/power_lifecycle.h"
+#include "sysmgmt/system_control.h"
+
+static constexpr const char* TAG = "Main";
+static constexpr int64_t kReportUs = 60 * 1000000LL;
+
+// 触摸任务中调用。待机时只有实体按键有效，由电源策略处理。
+static void OnInput(const bsp_input_event_t* event, void*) {
+    if (PowerLifecycleIsStandby()) {
+        return;
+    }
+    auto& policy = PowerPolicy::GetInstance();
+    if (event->type == BSP_INPUT_EVENT_TOUCH) {
+        policy.NotifyTouchPressed(event->u.touch.pressed);
+    }
+    policy.NotifyUserActivity();
+    host_input(event);
+}
+
+static void ReadButtons() {
+    InputEvent event;
+    if (InputTakeOverflow()) {
+        while (InputTakeEvent(&event)) {
+        }
+    }
+    while (InputTakeEvent(&event)) {
+        if (event.action != InputClick || PowerLifecycleIsStandby()) {
+            continue;
+        }
+        if (event.key == InputKeyBoot) {
+            host_home();
+        } else if (event.key == InputKeyVolumeUp || event.key == InputKeyVolumeDown) {
+            host_side_key(event.key == InputKeyVolumeUp ? 1 : -1);
+        }
+    }
+    if (PowerLifecycleIsStandby()) {
+        return;
+    }
+    if (InputTakeShutdownRequest()) {
+        PowerPolicy::GetInstance().RequestPowerOff();
+    } else if (InputTakePowerClick()) {
+        RuntimeEnterStandby();
+    }
+}
+
+static bool BeginRefresh(void* held) {
+    bool& acquired = *static_cast<bool*>(held);
+    const esp_err_t err = PowerPolicy::GetInstance().AcquireCpuWork(PowerCpuState::Special, acquired);
+    if (err == ESP_OK) {
+        return true;
+    }
+    if (acquired) {
+        PowerPolicy::GetInstance().ReleaseCpuWork(PowerCpuState::Special);
+    }
+    acquired = false;
+    return false;
+}
+
+static void EndRefresh(void* held) {
+    bool& acquired = *static_cast<bool*>(held);
+    if (acquired) {
+        PowerPolicy::GetInstance().ReleaseCpuWork(PowerCpuState::Special);
+    }
+    acquired = false;
+}
+
+static void ReadSupply(void*, cart_power_state_t* out) {
+    int level = 0;
+    bool charging = false, discharging = false;
+    if (!BatteryGauge::GetInstance().GetCachedBatteryLevel(level, charging, discharging)) {
+        return;
+    }
+    out->percent = static_cast<uint32_t>(std::clamp(level, 0, 100));
+    out->flags = CART_POWER_TELLS;
+    if (charging) {
+        out->flags |= CART_POWER_EXTERNAL | CART_POWER_CHARGING;
+    } else if (!discharging) {
+        out->flags |= CART_POWER_EXTERNAL;
+    }
+}
+
+static std::string SettingKey(uint32_t id) { return "s" + std::to_string(id); }
+
+static bool LoadSetting(void*, uint32_t id, uint32_t* out) {
+    Settings settings("cartos", false);
+    const int32_t value = settings.GetInt(SettingKey(id), -1);
+    *out = static_cast<uint32_t>(value);
+    return value >= 0;
+}
+
+static void SaveSetting(void*, uint32_t id, uint32_t value) {
+    Settings settings("cartos", true);
+    if (!settings.SetInt(SettingKey(id), static_cast<int32_t>(value)) || !settings.Commit()) {
+        ESP_LOGE(TAG, "setting %u not kept", unsigned(id));
+    }
+}
+
+static void InitNvs() {
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+}
+
+// 计算出校准电压后，趁没有刷新时换上，并整屏重画一次。
+static void ApplyPanelVcom(const bsp_display_t* display) {
+    static int pending = 0;
+    if (const int mv = BoardTakePanelVcom(); mv != 0) {
+        pending = mv;
+    }
+    if (pending == 0 || !host_panel_ready()) {
+        return;
+    }
+    const auto err = display->ops->set_vcom_mv ? display->ops->set_vcom_mv(display->ctx, static_cast<int16_t>(pending))
+                                               : BSP_ERR_NOT_SUPPORTED;
+    ESP_LOGI(TAG, "panel VCOM -%d mV: %d", pending, int(err));
+    pending = 0;
+    host_redraw();
+}
+
+extern "C" void app_main(void) {
+    BootSlotWatchKey();
+    esp_log_level_set("pm", ESP_LOG_WARN);
+    RuntimeBindMainTask();
+    PowerLifecycleInit(CartosRuntimeHooks());
+    power_hw_boot_prepare();
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    InitNvs();
+    BootSlotBegin();
+    SystemControlInitialize([] {});
+    NtpServer::GetInstance().Initialize();  // 恢复 RTC 之前须有时区
+
+    const esp_app_desc_t* app = esp_app_get_description();
+    ESP_LOGI(TAG, "%s %s built %s %s, slot %s", app->project_name, app->version, app->date, app->time,
+             esp_ota_get_running_partition()->label);
+    ESP_ERROR_CHECK(bsp_board_init() == BSP_OK ? ESP_OK : ESP_FAIL);
+    const bsp_display_t* display = BoardStart(OnInput);
+    ESP_ERROR_CHECK(display ? ESP_OK : ESP_FAIL);
+
+    static bool refreshing = false;
+    const host_cfg_t cfg = {
+        .board = bsp_board_get_profile(),
+        .display = display,
+        .refreshing = {BeginRefresh, EndRefresh, &refreshing},
+        .read_supply = ReadSupply,
+        .load = LoadSetting,
+        .save = SaveSetting,
+        .sleep = RuntimeEnterStandby,
+    };
+    host_start(&cfg);
+    RuntimeLookForCard();
+
+    bool confirmed = false;
+    int64_t report_at = 0;
+    for (;;) {
+        RuntimeRunPosted();
+        ReadButtons();
+        uint32_t wait = host_step();
+        const int64_t now = esp_timer_get_time();
+        if (!PowerLifecycleIsStandby()) {
+            ApplyPanelVcom(display);
+            if (now >= report_at) {
+                report_at = now + kReportUs;
+                host_report();
+            }
+        }
+        if (!confirmed && host_running() && host_frames().shown != 0 && host_settled()) {
+            confirmed = true;
+            BootSlotConfirm();
+            CartosRuntime::MarkReady();
+            host_report();
+            ESP_LOGI(TAG, "desktop shown after %lld ms", now / 1000);
+        }
+        // 实体按键由采样任务放进队列，不会唤醒主任务。
+        wait = std::min<uint32_t>(wait, PowerLifecycleIsStandby() ? 200 : 30);
+        ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(wait)));
+    }
+}

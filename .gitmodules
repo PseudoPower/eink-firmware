@@ -10,3 +10,9 @@
 [submodule "external/weread-app"]
 	path = external/weread-app
 	url = ../weread-app.git
+[submodule "external/cartos"]
+	path = external/cartos
+	url = ../cartos.git
+[submodule "external/cartvm"]
+	path = external/cartvm
+	url = ../cartvm.git
