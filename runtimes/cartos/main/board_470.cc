@@ -1,5 +1,6 @@
 // Metalio E-Ink4-Plus 的启动顺序，与 main/boards/metalio-e-ink4-plus 的板级构造一致，
 // 去掉了界面与网络。修改一处时须核对另一处。
+#include <algorithm>
 #include <atomic>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -25,6 +26,7 @@
 
 static constexpr const char* TAG = "Board470";
 static std::atomic<int> s_vcom_mv{0};
+static int s_fallback_vcom_mv;  // 读不到校准值时使用，由启动任务在读取前写入
 
 static bool PrepareTouchController() {
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -62,20 +64,34 @@ static void ApplySavedFrontlight() {
     light.RestoreBrightness();
 }
 
+// 旧固件读不到校准值时按保存的黑色深度取电压，这里保持一致，画面才不会变浓或变淡。
+static int SavedBlackDepthMv() {
+    static constexpr int kDepthMv[] = {1200, 1600, 2000};
+    Settings settings("screen", false);
+    const int depth = settings.GetInt("black_depth", 0);
+    return std::min(kDepthMv[depth >= 0 && depth <= 2 ? depth : 0], EPD_VCOM_MAX_MV);
+}
+
 // 校准值存放在蓝牙芯片中，读取要等它启动，因此先用板级默认电压出图。
 static void ReadPanelVcom(void*) {
     const auto result = PanelCalibrationStorageRead();
     if (result.error) {
-        ESP_LOGW(TAG, "panel calibration stage=%s code=%s; default VCOM", result.stage, result.error);
+        ESP_LOGW(TAG, "panel calibration stage=%s code=%s; VCOM -%d mV", result.stage, result.error,
+                 s_fallback_vcom_mv);
+        s_vcom_mv.store(s_fallback_vcom_mv);
     } else {
-        s_vcom_mv.store(result.vcom_mv);
+        s_vcom_mv.store(-result.vcom_mv);  // 存储的是负值，驱动要绝对值
     }
     vTaskDelete(nullptr);
 }
 
 const bsp_display_t* BoardStart(bsp_input_event_cb_t on_input) {
     const epd_board_adapter_cfg_t epd_cfg = {
+#if CONFIG_METALIO_SINGLE_SLOT
+        .audio_sel_as_output = false,
+#else
         .audio_sel_as_output = true,
+#endif
         .vcom_locked = false,
         .initial_vcom_mv = EPD_VCOM_MV,
         .min_vcom_mv = EPD_VCOM_MIN_MV,
@@ -122,6 +138,7 @@ const bsp_display_t* BoardStart(bsp_input_event_cb_t on_input) {
     auto& uart = SimpleUart::getInstance();
     if (uart.begin(BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN, 115200, UART_NUM_1)) {
         uart.registerObserver(PanelCalibrationStorageOnUartData);
+        s_fallback_vcom_mv = SavedBlackDepthMv();
         if (FirmwareCreateTask(ReadPanelVcom, "panel_vcom", 6144, nullptr, 2, nullptr, tskNO_AFFINITY, 0) != pdPASS) {
             ESP_LOGW(TAG, "panel calibration not read: no memory");
         }

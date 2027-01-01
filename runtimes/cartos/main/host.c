@@ -176,6 +176,14 @@ static void charge_font(void)
     must(cart_mem_commit(cart_host_memory(d.host), d.font_ticket, bytes), "font memory");
 }
 
+/* 休眠时间在用到时才读取，没有别的要生效。 */
+static void apply_setting(void *ctx, uint32_t id, uint32_t value)
+{
+    (void)ctx;
+    (void)id;
+    (void)value;
+}
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
@@ -201,7 +209,8 @@ static void create_modules(void)
     must(mod_audio_create(&audio, &d.audio), "audio");
 
     const mod_settings_cfg_t settings = {
-        .sys = &sys, .load = d.cfg.load, .save = d.cfg.save, .offered = 1u << CART_SETTING_SLEEP
+        .sys = &sys, .load = d.cfg.load, .save = d.cfg.save, .apply = apply_setting,
+        .offered = 1u << CART_SETTING_SLEEP
     };
     must(mod_settings_create(&settings, &d.settings), "settings");
     const mod_library_cfg_t library = {.sys = &large, .dirs = cart_esp32_dirs_interface(&d.music)};
@@ -489,7 +498,7 @@ uint32_t host_step(void)
         d.stop = r.stop_reason;
         if (d.stop != CART_STOP_NONE) {
             ESP_LOGE(TAG, "stopped, reason %d", (int)d.stop);
-            host_notice("CartOS", "桌面无法运行。请重新开机，或按住 BOOT 键五秒切回原来的系统。");
+            host_notice("CartOS", "桌面无法运行，请重新开机。");
         }
     }
     draw(&wait);

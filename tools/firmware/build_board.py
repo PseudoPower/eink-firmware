@@ -72,7 +72,7 @@ def main():
         parser.error("Activate ESP-IDF 6.1 before running this command")
     international = args.board.endswith("-global")
     linkui = args.board == "470-reader-linkui"
-    single = args.board == "470-reader-single"
+    single = args.board in ("470-reader-single", "470-cartos")
     cartos = args.board.endswith("-cartos") and args.board in ALIASES
     project = ROOT / "runtimes/cartos" if cartos else ROOT
     base_name = args.board[:-7] if international else args.board
@@ -159,12 +159,12 @@ def main():
         selected_text += (
             "# CONFIG_METALIO_LINKUI is not set\n"
             "CONFIG_METALIO_SINGLE_SLOT=y\n"
-            'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/470-single.csv"\n'
+            f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{"../../" if cartos else ""}partitions/470-single.csv"\n'
         )
     else:
         selected_text += "# CONFIG_METALIO_LINKUI is not set\n# CONFIG_METALIO_SINGLE_SLOT is not set\n"
-    if cartos:
-        # Relative to the project. Both firmwares share the table, and so the two app slots.
+    if cartos and not single:
+        # Relative to the project.
         selected_text += 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../partitions/16m.csv"\n'
     if not selected_defaults.exists() or selected_defaults.read_text(encoding="utf-8") != selected_text:
         selected_defaults.write_text(selected_text, encoding="utf-8")

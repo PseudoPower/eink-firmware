@@ -18,11 +18,11 @@ static constexpr uint8_t kMaxAttempts = 3;
 static constexpr uint32_t kHoldMs = 5000;
 static constexpr uint32_t kPollMs = 100;
 
-// 470 的引导程序没有开启自动回滚，因此切换与失败计数都由应用完成。
+// 引导程序不一定开启自动回滚，因此切换与失败计数都由应用完成。
 static esp_err_t SelectOtherSlot() {
     const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
-    if (other == nullptr) {
-        return ESP_ERR_NOT_FOUND;
+    if (other == nullptr || other == esp_ota_get_running_partition()) {
+        return ESP_ERR_NOT_FOUND;  // 单槽分区表，只能从电脑恢复
     }
     FlashAccessGuard guard;
     if (guard.status() != ESP_OK) {

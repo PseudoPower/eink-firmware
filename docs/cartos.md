@@ -1,6 +1,6 @@
 # 电子书上的 CartOS
 
-`runtimes/cartos` 是与现有阅读固件并列的第二个固件。两者同仓、同分区表，各占一个 5 MiB 应用槽，不共用构建目录。默认构建仍是原来的固件。
+`runtimes/cartos` 是与现有阅读固件并列的第二个固件。两者同仓，不共用构建目录。分区表按机型不同，见下表。默认构建仍是原来的固件。
 
 ```sh
 git submodule update --init external/cartos external/cartvm external/ibreader external/inkbook
@@ -10,7 +10,12 @@ python tools/firmware/build_board.py 397-cartos   # ESP32-S3
 
 桌面以 `.cart` 形式编译，两种芯片都需要 `riscv32-esp-elf-gcc`。找不到时用 `CARTOS_RISCV_CC` 指定。联调另一份 CartOS 源码时，把环境变量 `CARTOS_DIR` 指向它。
 
-> 尚未在真机上运行。只适用于 `partitions/16m.csv` 的双槽设备。单槽设备（[LinkUI](470-reader-linkui.md)、`470-reader-single`）没有第二个槽，烧录会覆盖原应用，也无法切回。
+| 配置 | 分区表 | 应用槽 | 旧固件 |
+| --- | --- | --- | --- |
+| `470-cartos` | `partitions/470-single.csv` | 一个，4480 KiB | 被覆盖，只能从电脑用备份恢复；10 MiB 的 `user_font` 保留 |
+| `397-cartos` | `partitions/16m.csv` | 两个，各 5 MiB | 保留在另一个槽，可以切回 |
+
+470 采用单槽是为了保留 ROM 字体：两个应用与这个字体分区放不进 16 MiB。470 已能在真机上启动并画出桌面，397 尚未在真机上运行。
 
 ## 组成
 
@@ -29,10 +34,20 @@ python tools/firmware/build_board.py 397-cartos   # ESP32-S3
 
 ## 写入设备
 
-**不要使用构建结尾提示的整机烧录命令**，它会改写引导程序、分区表，并覆盖 `ota_0` 中的应用。先备份整片 Flash，确认分区表与 `partitions/16m.csv` 一致，以及旧固件在哪个槽，再把 CartOS 写进另一个槽。旧固件在 `ota_0` 时：
+**不要使用构建结尾提示的整机烧录命令**，它会改写引导程序和分区表。先备份整片 Flash 并核对，再确认设备的分区表与上表一致，不一致时停下。
+
+470 单槽设备只写应用槽，字体、资源与 NVS 都不动：
 
 ```sh
-python $IDF_PATH/components/app_update/otatool.py --port <串口> write_ota_partition --slot 1 --input build/470-cartos/CartOS-Reader.bin
+python -m esptool --chip esp32s31 --port <串口> write-flash 0x20000 build/470-cartos/CartOS-Reader.bin
+```
+
+恢复旧固件时，把备份中 `0x20000` 起的 4480 KiB 写回同一位置；整片写回则连同设置与字体一起回到备份时的状态。
+
+397 双槽设备把 CartOS 写进旧固件以外的那个槽。旧固件在 `ota_0` 时：
+
+```sh
+python $IDF_PATH/components/app_update/otatool.py --port <串口> write_ota_partition --slot 1 --input build/397-cartos/CartOS-Reader.bin
 python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_partition --slot 1
 ```
 
@@ -40,7 +55,7 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 
 ## 切回原来的固件
 
-切换入口都不依赖桌面、字体和存储卡：
+仅限双槽设备，单槽设备上下面两条都不起作用。切换入口都不依赖桌面、字体和存储卡：
 
 - **按住 BOOT 键五秒**，随时有效，界面卡住时也有效。开机时不要按住它，那会进入下载模式。待机时先按电源键唤醒。
 - **连续三次启动都没有画出桌面**时自动切换。桌面首次画出后计数清零。
