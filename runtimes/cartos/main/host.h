@@ -19,6 +19,7 @@ typedef struct {
     void (*read_supply)(void* ctx, cart_power_state_t* out);
     bool (*load)(void* ctx, uint32_t id, uint32_t* out); /* 设置项，见 cart_settings_v1.h */
     void (*save)(void* ctx, uint32_t id, uint32_t value);
+    void (*apply)(void* ctx, uint32_t id, uint32_t value); /* 每次改变时，以及启动时各一次 */
     bool (*load_full)(void* ctx, const char* app_id, bool* on); /* 用户为应用选的全屏，没选过时返回 false */
     void (*save_full)(void* ctx, const char* app_id, bool on);
     bool (*lend_card)(void); /* 把存储卡交给电脑，此时没有打开的文件；失败时仍在本机 */

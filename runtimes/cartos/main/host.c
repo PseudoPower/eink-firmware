@@ -199,14 +199,6 @@ static void charge_font(void)
     must(cart_mem_commit(cart_host_memory(d.host), d.font_ticket, bytes), "font memory");
 }
 
-/* 休眠时间在用到时才读取，没有别的要生效。 */
-static void apply_setting(void *ctx, uint32_t id, uint32_t value)
-{
-    (void)ctx;
-    (void)id;
-    (void)value;
-}
-
 /* ---- 停下读文件的任务，关闭文件 ---- */
 
 static void close_files(void)
@@ -300,7 +292,7 @@ static void create_modules(void)
 
     const cart_sys_hal_t reading = large_heap(&d.reader_hal, d.task);
     const mod_ibreader_cfg_t reader = {
-        .sys = &reading, .files = cart_esp32_files_interface(&d.books), .font = d.font,
+        .sys = &reading, .files = cart_esp32_files_interface(&d.books), .font = d.font, .two_tone = true,
         .notify = {cart_esp32_worker_notify, &d.layout}, .doc_bytes = KIB(1024)
     };
     must(mod_ibreader_create(&reader, &d.reader), "reader");
@@ -314,8 +306,10 @@ static void create_modules(void)
     must(mod_audio_create(&audio, &d.audio), "audio");
 
     const mod_settings_cfg_t settings = {
-        .sys = &sys, .load = d.cfg.load, .save = d.cfg.save, .apply = apply_setting,
-        .offered = 1u << CART_SETTING_SLEEP
+        .sys = &sys, .load = d.cfg.load, .save = d.cfg.save, .apply = d.cfg.apply,
+        .offered = 1u << CART_SETTING_SLEEP |
+                   (bsp_has_cap(BSP_CAP_FRONTLIGHT) ? 1u << CART_SETTING_LIGHT : 0u) |
+                   (bsp_has_cap(BSP_CAP_FRONTLIGHT_WARM) ? 1u << CART_SETTING_WARMTH : 0u)
     };
     must(mod_settings_create(&settings, &d.settings), "settings");
     const mod_files_cfg_t names = {.sys = &large, .dirs = cart_esp32_dirs_interface(&d.music)};

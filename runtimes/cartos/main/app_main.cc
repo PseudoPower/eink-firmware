@@ -12,12 +12,14 @@
 #include <freertos/task.h>
 #include <nvs_flash.h>
 #include "board.h"
+#include "boards/common/display/frontlight.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/power_hw.h"
 #include "boot_slot.h"
 #include "bsp_profile.h"
 #include "card_lending.h"
+#include "cart_settings_v1.h"
 #include "host.h"
 #include "infra/network/time/ntp_server.h"
 #include "infra/storage/settings.h"
@@ -124,14 +126,39 @@ static void ReadSupply(void*, cart_power_state_t* out) {
 
 static std::string SettingKey(uint32_t id) { return "s" + std::to_string(id); }
 
+static bool IsLight(uint32_t id) { return id == CART_SETTING_LIGHT || id == CART_SETTING_WARMTH; }
+
+// 前光由 Frontlight 自己保存，待机唤醒时也由它恢复。
 static bool LoadSetting(void*, uint32_t id, uint32_t* out) {
+    if (IsLight(id)) {
+        const auto& light = Frontlight::GetInstance();
+        *out = id == CART_SETTING_WARMTH ? light.warmth()
+                                         : light.cct() == FrontlightCct::kOff ? 0 : light.target_brightness();
+        return true;
+    }
     Settings settings("cartos", false);
     const int32_t value = settings.GetInt(SettingKey(id), -1);
     *out = static_cast<uint32_t>(value);
     return value >= 0;
 }
 
+static void ApplySetting(void*, uint32_t id, uint32_t value) {
+    if (!IsLight(id)) {
+        return;  // 休眠时间在用到时才读取
+    }
+    auto& light = Frontlight::GetInstance();
+    if (id == CART_SETTING_WARMTH) {
+        light.SetWarmth(static_cast<uint8_t>(value));
+    } else {
+        light.SetBrightness(static_cast<uint8_t>(value));
+    }
+}
+
 static void SaveSetting(void*, uint32_t id, uint32_t value) {
+    if (IsLight(id)) {
+        Frontlight::GetInstance().SavePreferences();
+        return;
+    }
     Settings settings("cartos", true);
     if (!settings.SetInt(SettingKey(id), static_cast<int32_t>(value)) || !settings.Commit()) {
         ESP_LOGE(TAG, "setting %u not kept", unsigned(id));
@@ -218,6 +245,7 @@ extern "C" void app_main(void) {
         .read_supply = ReadSupply,
         .load = LoadSetting,
         .save = SaveSetting,
+        .apply = ApplySetting,
         .load_full = LoadFull,
         .save_full = SaveFull,
         .lend_card = CardLend,
