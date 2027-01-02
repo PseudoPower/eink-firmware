@@ -331,7 +331,8 @@ static void create_host(void)
         .sys = sys, .mode = CART_HOST_MODE_LAUNCHER, .home_app_id = HOME, .fallback_app_id = HOME,
         .supported_abi_ver = CART_GUEST_ABI_VERSION, .memory = cart_profile_paper.memory,
         .max_app_ram_bytes = KIB(256), .max_app_image_bytes = KIB(256), .authorize_svc = authorize,
-        .event_exec_timeout_ms = 200u, .event_wall_timeout_ms = 1000u,
+        /* 只防应用卡死。实测回桌面最长 570 ms，打开音乐 260 ms，超时会结束应用，桌面自己超时则整机停住。 */
+        .event_exec_timeout_ms = 5000u, .event_wall_timeout_ms = 10000u,
         .pause_budget_insns = 20000u, .pause_wall_timeout_ms = 500u, .log_fn = log_line
     };
     cfg.runners[CART_ARCH_NATIVE] = cart_native_runner_interface(&d.runner);
