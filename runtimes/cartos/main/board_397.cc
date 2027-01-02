@@ -123,6 +123,8 @@ const bsp_display_t* BoardStart(bsp_input_event_cb_t on_input) {
 
 int BoardTakePanelVcom() { return 0; }
 
+void BoardRouteUsb(bool) {}
+
 bool BoardTouchSleep() {
     const bsp_input_t* input = bsp_input_get();
     return s_touch_ready && input->ops->sleep(input->ctx) == BSP_OK;

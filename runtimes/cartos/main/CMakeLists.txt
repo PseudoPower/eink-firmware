@@ -1,6 +1,6 @@
 # 板级、电源与存储直接编译 main/ 中的源码，不复制。只有界面、网络与在线升级不在其中。
 set(_requires
-    cartos esp32 esp32_eink eink_bsp
+    cartos esp32 esp32_eink esp32_usb_disk eink_bsp
     app_update driver efuse esp_adc esp_driver_gpio esp_driver_i2c esp_driver_ledc esp_driver_rmt
     esp_driver_sdmmc esp_driver_uart esp_driver_usb_serial_jtag esp_event esp_hw_support esp_lcd esp_mm
     esp_netif esp_partition esp_pm esp_psram esp_timer espcoredump fatfs freertos log nvs_flash sdmmc spi_flash)
@@ -77,7 +77,7 @@ if(CONFIG_EINK_CARTOS_REMOTE)
     set(_remote remote.cc)
 endif()
 idf_component_register(
-    SRCS ${_remote} app_main.cc ${_board} boot_slot.cc embedded.S hooks.cc host.c left_out/left_out.cc ${_shared}
+    SRCS ${_remote} app_main.cc ${_board} boot_slot.cc card_lending.cc embedded.S hooks.cc host.c left_out/left_out.cc ${_shared}
     INCLUDE_DIRS . left_out "${CMAKE_CURRENT_BINARY_DIR}/generated" "${_fw}" ${_includes}
     REQUIRES ${_requires})
 target_compile_definitions(${COMPONENT_LIB} PRIVATE

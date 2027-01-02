@@ -8,9 +8,11 @@
 #include "cart_profile.h"
 #include "cart_sim_pcm.h"
 #include "cart_ui_lvgl.h"
+#include "disk_manifest.h"
 #include "inkbook_reader_manifest.h"
 #include "mod_audio.h"
 #include "mod_catalog.h"
+#include "mod_disk.h"
 #include "mod_files.h"
 #include "mod_ibreader.h"
 #include "mod_power.h"
@@ -21,9 +23,11 @@
 #include "rv32vm_runner.h"
 #include "settings_manifest.h"
 #include "static_loader.h"
+#include "usb_disk.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 
 #include <stdlib.h>
@@ -34,28 +38,32 @@
 #define HOME         "launcher"
 #define READER       "inkbook_reader"
 #define PLAYER       "music"
-#define SERVICES     8u
+#define LENDER       "disk"
+#define SERVICES     9u
 #define FONT_CACHE   KIB(256)
 #define LAYOUT_STACK KIB(24)
 #define AUDIO_STACK  KIB(24)
 #define CLEAR_EVERY  10u
 #define CARTS        32u /* 存储卡上的应用数上限 */
 #define PARK_MS      2000
+#define GOODBYE_MS   8000 /* 重启前等提示画完 */
 
 static const char TAG[] = "cartos";
 
 /* embedded.S */
 extern const uint8_t font_start[], font_end[], launcher_start[], launcher_end[];
 
+extern const cart_app_entry_t app_disk;
 extern const cart_app_entry_t app_inkbook_reader;
 extern const cart_app_entry_t app_music;
 extern const cart_app_entry_t app_settings;
 static const cart_static_app_t apps[] = {
     {READER, inkbook_reader_name, &inkbook_reader_manifest, &app_inkbook_reader, true, inkbook_reader_icon},
     {PLAYER, music_name, &music_manifest, &app_music, true, music_icon},
+    {LENDER, disk_name, &disk_manifest, &app_disk, true, disk_icon},
     {"settings", settings_name, &settings_manifest, &app_settings, true, settings_icon}
 };
-static const cart_registry_t registry = {apps, 3u};
+static const cart_registry_t registry = {apps, 4u};
 
 static struct {
     host_cfg_t           cfg;
@@ -64,6 +72,8 @@ static struct {
     cart_esp32_hal_t     hal, large, font_hal, reader_hal, audio_hal, input_hal;
     cart_esp32_worker_t  refresh, layout, sound;
     cart_esp32_files_t   books, music, carts;
+    mod_disk_t           disk;
+    int64_t              restart_at; /* 存储卡已收回，最晚在此时重启；0 表示没有 */
     cart_eink_t          eink;
     cart_eink_input_t    input;
     cart_font_t         *font;
@@ -111,7 +121,7 @@ static bool authorize(void *ctx, const char *app_id, const char *service, uint16
     (void)ctx;
     (void)version;
     if (strcmp(service, CART_FILES_SERVICE) == 0) return strcmp(app_id, PLAYER) == 0 || strcmp(app_id, READER) == 0;
-    return strcmp(service, CART_DISK_SERVICE) != 0;
+    return strcmp(service, CART_DISK_SERVICE) != 0 || strcmp(app_id, LENDER) == 0;
 }
 
 static void wake_main(void *ctx)
@@ -194,6 +204,70 @@ static void apply_setting(void *ctx, uint32_t id, uint32_t value)
     (void)value;
 }
 
+/* ---- 停下读文件的任务，关闭文件 ---- */
+
+static void close_files(void)
+{
+    const int64_t until = now_ms() + PARK_MS;
+    while (!mod_audio_park(d.audio) && now_ms() < until) vTaskDelay(pdMS_TO_TICKS(10));
+    (void)mod_audio_tick(d.audio);
+    d.sound_paused = cart_esp32_worker_pause(&d.sound, pdMS_TO_TICKS(PARK_MS));
+    d.layout_paused = cart_esp32_worker_pause(&d.layout, pdMS_TO_TICKS(PARK_MS));
+    /* 仍在读文件的一方留着句柄，另一侧会等它，等不到就取消。 */
+    if (d.sound_paused) cart_esp32_files_suspend(&d.music);
+    if (d.layout_paused) cart_esp32_files_suspend(&d.books);
+    if (!d.sound_paused || !d.layout_paused) {
+        ESP_LOGW(TAG, "close: audio %d, layout %d", (int)d.sound_paused, (int)d.layout_paused);
+    }
+    cart_esp32_files_suspend(&d.carts);
+}
+
+static void resume_workers(void)
+{
+    if (d.sound_paused) cart_esp32_worker_resume(&d.sound);
+    if (d.layout_paused) cart_esp32_worker_resume(&d.layout);
+    d.sound_paused = d.layout_paused = false;
+}
+
+/* ---- 借给电脑的存储卡 ---- */
+
+static cart_disk_state_t disk_state(void *ctx)
+{
+    (void)ctx;
+    switch (usb_disk_state()) {
+    case USB_DISK_WAITING: return CART_DISK_WAITING;
+    case USB_DISK_IN_USE:  return CART_DISK_LENT;
+    case USB_DISK_EJECTED: return CART_DISK_EJECTED;
+    case USB_DISK_FAILED:  return CART_DISK_FAILED;
+    default:               return d.music.root ? CART_DISK_OURS : CART_DISK_NO_CARD;
+    }
+}
+
+static cart_err_t disk_lend(void *ctx)
+{
+    (void)ctx;
+    close_files();
+    if (d.sound_paused && d.layout_paused && d.cfg.lend_card()) {
+        d.books.root = d.music.root = d.carts.root = NULL; /* 从此不再打开文件 */
+        resume_workers();
+        return CART_OK;
+    }
+    resume_workers();
+    d.cfg.look_for_card();
+    return CART_ERR_IO;
+}
+
+/* 提示画完后由 host_step 重启。 */
+static void disk_take_back(void *ctx)
+{
+    (void)ctx;
+    d.cfg.take_back_card();
+    d.restart_at = now_ms() + GOODBYE_MS;
+    host_notice("U 盘", "正在重新读取存储卡。");
+}
+
+bool host_card_lent(void) { return d.restart_at != 0 || mod_disk_is_lent(&d.disk); }
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
@@ -227,6 +301,7 @@ static void create_modules(void)
     const mod_files_cfg_t names = {.sys = &large, .dirs = cart_esp32_dirs_interface(&d.music)};
     must(mod_files_create(&names, &d.names), "files");
     must(mod_timer_create(&sys, &d.timer), "timer");
+    mod_disk_init(&d.disk, &(mod_disk_port_t){.state = disk_state, .lend = disk_lend, .take_back = disk_take_back});
     mod_power_init(&d.power, &(mod_power_cfg_t){.sys = &sys, .read = d.cfg.read_supply});
     d.supply.percent = CART_POWER_NO_BATTERY;
 }
@@ -269,7 +344,7 @@ static void create_host(void)
     const cart_service_t impls[] = {
         cart_ui_lvgl_service(d.ui), mod_timer_service(d.timer), mod_power_service(&d.power),
         mod_settings_service(d.settings), mod_ibreader_service(d.reader), mod_files_service(d.names),
-        mod_audio_service(d.audio)
+        mod_audio_service(d.audio), mod_disk_service(&d.disk)
     };
     const size_t count = sizeof(impls) / sizeof(impls[0]);
     _Static_assert(sizeof(impls) / sizeof(impls[0]) <= SERVICES, "SERVICES");
@@ -340,21 +415,25 @@ void host_card(const host_card_t *card)
 
 void host_input(const bsp_input_event_t *event) { cart_eink_input_put(event, &d.input); }
 
-void host_home(void)
-{
-    mod_power_used(&d.power);
-    const char *front = cart_host_app_id(d.host);
-    if (d.stop == CART_STOP_NONE && (!front || strcmp(front, HOME) != 0)) {
-        (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
-    }
-}
-
 static void key(uint32_t k)
 {
     /* 翻页键先给列表或书页，都不需要时再交给应用。 */
     if ((k == CART_KEY_PREV || k == CART_KEY_NEXT) && cart_ui_lvgl_turn(d.ui, k == CART_KEY_NEXT ? 1 : -1)) return;
     const cart_event_t ev = {.type = CART_EV_KEY, .target_app_gen = cart_host_app_gen(d.host), .arg0 = k};
     if (ev.target_app_gen != 0u) (void)cart_post_event(d.host, &ev);
+}
+
+void host_home(void)
+{
+    mod_power_used(&d.power);
+    if (mod_disk_is_lent(&d.disk)) {
+        key(CART_KEY_BACK); /* 由应用先问一次 */
+        return;
+    }
+    const char *front = cart_host_app_id(d.host);
+    if (d.stop == CART_STOP_NONE && (!front || strcmp(front, HOME) != 0)) {
+        (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
+    }
 }
 
 void host_side_key(int way)
@@ -413,18 +492,8 @@ bool host_panel_ready(void) { return cart_eink_ready(&d.eink); }
 void host_suspend(void)
 {
     if (d.suspended) return;
-    const int64_t until = now_ms() + PARK_MS;
-    while (!mod_audio_park(d.audio) && now_ms() < until) vTaskDelay(pdMS_TO_TICKS(10));
-    (void)mod_audio_tick(d.audio);
-    d.sound_paused = cart_esp32_worker_pause(&d.sound, pdMS_TO_TICKS(PARK_MS));
-    d.layout_paused = cart_esp32_worker_pause(&d.layout, pdMS_TO_TICKS(PARK_MS));
-    /* 仍在读文件的一方留着句柄，电源侧会等它，等不到就取消待机。 */
-    if (d.sound_paused) cart_esp32_files_suspend(&d.music);
-    if (d.layout_paused) cart_esp32_files_suspend(&d.books);
-    if (!d.sound_paused || !d.layout_paused) {
-        ESP_LOGW(TAG, "suspend: audio %d, layout %d", (int)d.sound_paused, (int)d.layout_paused);
-    }
-    cart_esp32_files_suspend(&d.carts);
+    if (mod_disk_is_lent(&d.disk)) d.cfg.take_back_card(); /* 关机：让写入中的扇区写完 */
+    close_files();
     d.suspended = true;
 }
 
@@ -432,9 +501,7 @@ void host_resume(void)
 {
     if (!d.suspended) return;
     d.suspended = false;
-    if (d.sound_paused) cart_esp32_worker_resume(&d.sound);
-    if (d.layout_paused) cart_esp32_worker_resume(&d.layout);
-    d.sound_paused = d.layout_paused = false;
+    resume_workers();
     mod_power_used(&d.power);
 }
 
@@ -448,7 +515,8 @@ host_frames_t host_frames(void)
 static uint32_t tick_power(void)
 {
     const mod_power_rules_t rules = {
-        .sleep_s = mod_settings_get(d.settings, CART_SETTING_SLEEP), .busy = mod_audio_is_playing(d.audio)
+        .sleep_s = mod_settings_get(d.settings, CART_SETTING_SLEEP),
+        .busy = mod_audio_is_playing(d.audio) || host_card_lent()
     };
     mod_power_due_t due;
     const uint32_t wait = mod_power_tick(&d.power, d.host, &rules, &due);
@@ -486,6 +554,10 @@ static void draw(uint32_t *wait)
 uint32_t host_step(void)
 {
     uint32_t wait = UINT32_MAX;
+    if (d.restart_at != 0) {
+        if ((host_settled() && host_panel_ready()) || now_ms() >= d.restart_at) esp_restart();
+        wait = 50u;
+    }
     read_input();
     if (d.suspended) {
         /* 只画完待机提示，之后面板交给电源侧。 */
@@ -504,7 +576,8 @@ uint32_t host_step(void)
     }
     if (mod_files_tick(d.names)) more = true;
     draw(&wait);
-    const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power()};
+    const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power(),
+                            mod_disk_tick(&d.disk, d.host)};
     for (size_t i = 0u; i < sizeof(due) / sizeof(due[0]); ++i) {
         if (due[i] < wait) wait = due[i];
     }

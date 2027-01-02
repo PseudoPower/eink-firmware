@@ -20,9 +20,11 @@
 #include "config.h"
 #include "drivers/bus/shared_i2c_bus.h"
 #include "drivers/display/epdiy/panel/epd_board_adapter.h"
+#include "hal/usb_serial_jtag_ll.h"
 #include "infra/storage/settings.h"
 #include "infra/tasks/task_create.h"
 #include "sysmgmt/power/policy/power_policy.h"
+#include "usb_disk.h"
 
 static constexpr const char* TAG = "Board470";
 static std::atomic<int> s_vcom_mv{0};
@@ -150,5 +152,18 @@ const bsp_display_t* BoardStart(bsp_input_event_cb_t on_input) {
 }
 
 int BoardTakePanelVcom() { return s_vcom_mv.exchange(0); }
+
+// 串口与 U 盘各有引脚，共用一个插口，由模拟开关选择。换线前先让串口断开，电脑才会重新识别。
+void BoardRouteUsb(bool to_disk) {
+    usb_serial_jtag_ll_phy_enable_pad(false);
+    epd_board_adapter_ana_sw_set(!to_disk);
+    if (to_disk) {
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(USB_DISK_QUIET_MS));
+    usb_serial_jtag_ll_phy_set_defaults();
+    usb_serial_jtag_ll_phy_enable_pad(true);
+}
+
 bool BoardTouchSleep() { return false; }
 bool BoardTouchWake() { return false; }

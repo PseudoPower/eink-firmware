@@ -12,3 +12,6 @@ int BoardTakePanelVcom();
 /** @brief 触摸芯片休眠与唤醒，板型不支持时返回 false。 */
 bool BoardTouchSleep();
 bool BoardTouchWake();
+
+/** @brief USB 插口接到 U 盘还是串口；芯片自己切换的板子上无操作。 */
+void BoardRouteUsb(bool to_disk);

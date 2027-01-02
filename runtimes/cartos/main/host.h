@@ -20,6 +20,9 @@ typedef struct {
     void (*save)(void* ctx, uint32_t id, uint32_t value);
     bool (*load_full)(void* ctx, const char* app_id, bool* on); /* 用户为应用选的全屏，没选过时返回 false */
     void (*save_full)(void* ctx, const char* app_id, bool on);
+    bool (*lend_card)(void); /* 把存储卡交给电脑，此时没有打开的文件；失败时仍在本机 */
+    void (*take_back_card)(void); /* 之后会重启 */
+    void (*look_for_card)(void);  /* 重新调用 host_card */
     void (*sleep)(void); /* 无操作时间已到设置值，或电量耗尽 */
 } host_cfg_t;
 
@@ -31,6 +34,7 @@ typedef struct {
     const char *files, *apps; /* 应用能看到的文件，以及应用本身 */
 } host_card_t;
 void host_card(const host_card_t* card);
+bool host_card_lent(void); /* 存储卡在电脑那边，或正在收回 */
 
 /** 运行一轮，返回最多可以等待的毫秒数。 */
 uint32_t host_step(void);

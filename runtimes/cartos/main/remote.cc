@@ -87,6 +87,8 @@ static void Run(const char* line) {
         vTaskDelay(pdMS_TO_TICKS(60));
         InputPostEvent(id, InputPressUp);
         InputPostEvent(id, InputClick);
+    } else if (sscanf(line, "z %d", &x) == 1) {
+        vTaskDelay(pdMS_TO_TICKS(x));  // 串口被 U 盘占用前先排好后面的操作
     } else if (line[0] == 's') {
         SendPicture();
     }

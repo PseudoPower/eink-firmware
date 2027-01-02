@@ -17,6 +17,7 @@
 #include "boards/common/power/power_hw.h"
 #include "boot_slot.h"
 #include "bsp_profile.h"
+#include "card_lending.h"
 #include "host.h"
 #include "infra/network/time/ntp_server.h"
 #include "infra/storage/settings.h"
@@ -206,6 +207,9 @@ extern "C" void app_main(void) {
         .save = SaveSetting,
         .load_full = LoadFull,
         .save_full = SaveFull,
+        .lend_card = CardLend,
+        .take_back_card = CardTakeBack,
+        .look_for_card = RuntimeLookForCard,
         .sleep = RuntimeEnterStandby,
     };
     host_start(&cfg);

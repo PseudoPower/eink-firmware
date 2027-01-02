@@ -78,7 +78,8 @@ void RuntimeLookForCard() {
 /* ---- 待机 ---- */
 
 void RuntimeEnterStandby() {
-    if (PowerLifecycleIsStandby() || PowerLifecycleIsPoweringOff()) {
+    // 电脑正在使用存储卡时不能断开。
+    if (PowerLifecycleIsStandby() || PowerLifecycleIsPoweringOff() || host_card_lent()) {
         return;
     }
     s_wake_requested.store(false);

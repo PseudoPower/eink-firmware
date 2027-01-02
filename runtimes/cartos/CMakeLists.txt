@@ -27,7 +27,8 @@ set(EXTRA_COMPONENT_DIRS
     "${FW_ROOT}/external/inkbook"
     "${FW_ROOT}/external/ibreader"
     "${CARTOS_DIR}/ports/esp32"
-    "${CARTOS_DIR}/ports/esp32_eink")
+    "${CARTOS_DIR}/ports/esp32_eink"
+    "${CARTOS_DIR}/ports/esp32_usb_disk")
 set(COMPONENTS main)
 add_compile_options(-Wno-missing-field-initializers)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
