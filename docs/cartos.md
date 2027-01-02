@@ -79,6 +79,7 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 | --- | --- |
 | 书、歌 | 卡上任何目录，在阅读和音乐中逐级选择。有 `books` 目录时，阅读从那里开始。阅读打开 `.epub` 和 `.ikb` |
 | 转换后的 EPUB | `.cartos/books`。第一次打开时逐章转换，全部完成后合并成一个 `.ikb`。删掉后下次打开会重新转换 |
+| 每本书读到哪里 | `.cartos/places`。翻页后停留 3 秒、关书和休眠前写入，按书的内容识别，改名不影响。删掉后从头打开 |
 | 应用 | `apps/*.cart` |
 
 ## 刷新与联调
