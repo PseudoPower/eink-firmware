@@ -36,6 +36,9 @@ typedef void (*InputActivityCallback)(InputKey key, InputAction action); // 采�
 /** @brief 启动时绑定活动回调，先于事件排队执行，不用于ISR。 */
 void InputSetActivityCallback(InputActivityCallback callback);
 
+/** @brief 启动时绑定，每个手势排队之后在采样任务中调用，供界面线程不必等到下次轮询；不用于ISR。 */
+void InputSetQueuedCallback(void (*callback)(void));
+
 /** @brief 由电源生命周期发布待机状态，供输入层区分唤醒手势。 */
 void InputSetStandby(bool standby);
 

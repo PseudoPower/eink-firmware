@@ -8,6 +8,7 @@
 #include "input.h"
 
 static std::atomic<InputActivityCallback> s_activity_callback{nullptr};
+static std::atomic<void (*)()> s_queued_callback{nullptr};
 static std::atomic<bool> s_standby{false};
 
 static bsp_key_t InputKeyToBspKey(InputKey key) {
@@ -54,6 +55,10 @@ void InputSetActivityCallback(InputActivityCallback callback) {
     s_activity_callback.store(callback, std::memory_order_release);
 }
 
+void InputSetQueuedCallback(void (*callback)(void)) {
+    s_queued_callback.store(callback, std::memory_order_release);
+}
+
 void InputSetStandby(bool standby) {
     if (standby) {
         bsp_input_common_clear_standby_presses();
@@ -93,6 +98,9 @@ bool InputPostEvent(InputKey key, InputAction action) {
     }
     const InputEvent event{key, action};
     if (xQueueSend(InputQueue(), &event, 0) == pdTRUE) {
+        if (auto callback = s_queued_callback.load(std::memory_order_acquire)) {
+            callback();
+        }
         return true;
     }
     if (!s_overflow.exchange(true)) {

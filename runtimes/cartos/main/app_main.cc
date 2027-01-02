@@ -337,6 +337,9 @@ extern "C" void app_main(void) {
     RuntimeLookForCard();
     RemoteStart(OnInput);
 
+    static const TaskHandle_t main_task = xTaskGetCurrentTaskHandle();
+    InputSetQueuedCallback([] { xTaskNotifyGive(main_task); });
+
     bool confirmed = false;
     int64_t report_at = 0;
     for (;;) {
@@ -358,7 +361,7 @@ extern "C" void app_main(void) {
             host_report();
             ESP_LOGI(TAG, "desktop shown after %lld ms", now / 1000);
         }
-        // 实体按键由采样任务放进队列，不会唤醒主任务。
+        // 电源键的请求不会唤醒主任务，需要轮询。
         wait = std::min<uint32_t>(wait, PowerLifecycleIsStandby() ? 200 : 30);
         ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(wait)));
     }
