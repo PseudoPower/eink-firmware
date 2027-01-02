@@ -39,10 +39,10 @@ set(_shared
     sysmgmt/power/policy/power_policy_standby_lp.cc
     sysmgmt/power/power_lifecycle.cc
     sysmgmt/runtime_hooks.cc
+    sysmgmt/storage/rom_font.cc
     sysmgmt/system_control.cc
     sysmgmt/system_state.cc
-    sysmgmt/tasks/task_executor.cc
-    ui/common/drawing/font/rom_font.cc)
+    sysmgmt/tasks/task_executor.cc)
 set(_includes
     boards/common/board boards/common/bus boards/common/display boards/common/haptics boards/common/input
     boards/common/input/buttons boards/common/io boards/common/monitor boards/common/power
@@ -86,21 +86,10 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     BOARD_IDLE_TO_STANDBY_SECONDS=604800)
 set_source_files_properties(host.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-Wshadow")
 
-# 与 main/CMakeLists.txt 相同：所有文件与 NVS 操作都要能在待机前排空。
-foreach(_fn f_open f_close f_opendir f_closedir f_stat f_mkdir f_unlink f_rename f_utime f_getfree f_mount
-    _open_r _close_r _stat_r _unlink_r _rename_r _link_r mkdir rmdir access utime truncate opendir closedir esp_vfs_fat_info)
-    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${_fn}")
-endforeach()
-# 名单取自旧工程，避免两处各写一份。
-file(READ "${_fw}/CMakeLists.txt" _legacy)
-if(NOT _legacy MATCHES "foreach\\(_nvs_fn ([^)]*)\\)")
-    message(FATAL_ERROR "The list of NVS functions has moved in main/CMakeLists.txt")
-endif()
-string(REGEX MATCHALL "[a-z0-9_]+" _nvs_functions "${CMAKE_MATCH_1}")
-foreach(_fn IN LISTS _nvs_functions)
-    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${_fn}")
-endforeach()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fw}/CMakeLists.txt")
+# 与 main/CMakeLists.txt 共用包装清单：所有文件与 NVS 操作都要能在待机前排空。
+include("${FW_ROOT}/cmake/storage_wraps.cmake")
+eink_apply_fatfs_wraps(${COMPONENT_LIB})
+eink_apply_nvs_wraps(${COMPONENT_LIB})
 if(CONFIG_LIBC_PICOLIBC)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=__bufio_put" "-Wl,--undefined=__wrap___bufio_put")
 endif()

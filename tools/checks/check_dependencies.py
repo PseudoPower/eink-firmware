@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check main's layer boundaries, eink_bsp zero-reverse-dependency isolation,
-main/ board/display macro ratchet, and host pure C11/C++20 BSP header syntax."""
+main/ board/display macro ratchet, CartOS runtime boundaries, and host pure C11/C++20 BSP header syntax."""
 
 import argparse
 import json
@@ -37,6 +37,9 @@ BSP_FORBIDDEN_CMAKE_DEP = re.compile(
     r'\b(?:lvgl|lvgl__lvgl|esp_lvgl_port|esp_lvgl_adapter|nvs_flash|'
     r'esp_wifi|esp_http_client|esp_http_server|esp-wifi-connect|esp-ml307|'
     r'inkbook|ibreader|libweread|weread-app)\b'
+)
+CARTOS_FORBIDDEN_CMAKE_PATH = re.compile(
+    r'(?<![A-Za-z0-9_.-])(?:main(?:/|\\))?(?:ui|business)(?![A-Za-z0-9_.-])'
 )
 
 
@@ -317,6 +320,128 @@ def check_license_assets(root):
     return errors, len(required_docs)
 
 
+def _is_cartos_forbidden_main_layer(path, name, quoted, main_dir):
+    """Return True if an include in runtimes/cartos/main/ references main/ui/ or main/business/."""
+    parts = Path(name).parts
+    if parts and parts[0] in {"ui", "business"}:
+        return True
+    if len(parts) >= 2 and parts[:2] in {("main", "ui"), ("main", "business")}:
+        return True
+    if quoted:
+        resolved_local = (path.parent / name).resolve()
+        if resolved_local.is_relative_to(main_dir / "ui") or resolved_local.is_relative_to(main_dir / "business"):
+            return True
+    return False
+
+
+def _classify_cartos_bsp_private(path, name, quoted, root, bsp_dir, bsp_include_dir):
+    """Return components/eink_bsp-relative path if an include reaches private BSP headers."""
+    parts = Path(name).parts
+    if quoted:
+        resolved_local = (path.parent / name).resolve()
+        if resolved_local.is_relative_to(bsp_dir) and not resolved_local.is_relative_to(bsp_include_dir):
+            return resolved_local.relative_to(bsp_dir).as_posix()
+    bsp_cand = (bsp_dir / name).resolve()
+    if bsp_cand.is_relative_to(bsp_dir) and not bsp_cand.is_relative_to(bsp_include_dir) and (
+        bsp_cand.is_file() or (len(parts) >= 2 and parts[0] == "boards" and (bsp_dir / "boards" / parts[1]).is_dir())
+    ):
+        return bsp_cand.relative_to(bsp_dir).as_posix()
+    root_cand = (root / name).resolve()
+    if root_cand.is_relative_to(bsp_dir) and not root_cand.is_relative_to(bsp_include_dir):
+        return root_cand.relative_to(bsp_dir).as_posix()
+    if parts and parts[0] == "drivers":
+        return name
+    if len(parts) >= 3 and parts[:2] == ("components", "eink_bsp") and parts[2] in {"drivers", "boards", "soc"}:
+        return Path(*parts[2:]).as_posix()
+    return None
+
+
+def check_cartos_runtime(root, policy):
+    """Enforce runtimes/cartos/ boundaries: zero UI/business/board-macro leaks and ratcheted private BSP includes."""
+    root = root.resolve()
+    cartos_dir = (root / "runtimes/cartos").resolve()
+    cartos_main_dir = cartos_dir / "main"
+    main_dir = (root / "main").resolve()
+    bsp_dir = (root / "components/eink_bsp").resolve()
+    bsp_include_dir = bsp_dir / "include"
+    errors = []
+
+    if not cartos_main_dir.is_dir():
+        return [f"{cartos_main_dir.relative_to(root).as_posix()}: missing runtimes/cartos/main directory"], 0, 0, 0, 0
+
+    bsp_private = policy.get("cartos_runtime_bsp_private")
+    if (not isinstance(bsp_private, dict) or not bsp_private.get("reason")
+            or not isinstance(bsp_private.get("includes"), dict)):
+        return ["dependency_boundaries.json must define cartos_runtime_bsp_private with reason and includes"], 0, 0, 0, 0
+
+    allowed_private = set()
+    for source, targets in bsp_private["includes"].items():
+        if not isinstance(targets, list) or not targets or any(not isinstance(t, str) or not t for t in targets):
+            errors.append(f"cartos_runtime_bsp_private: invalid target list for runtimes/cartos/main/{source}")
+            continue
+        for target in targets:
+            allowed_private.add((source, target))
+    used_private = set()
+
+    src_files = sorted(p for p in cartos_main_dir.rglob("*") if p.is_file() and p.suffix in SOURCE_SUFFIXES)
+    for path in src_files:
+        rel = path.relative_to(cartos_main_dir).as_posix()
+        rel_root = path.relative_to(root).as_posix()
+        text = strip_c_comments(path.read_text(encoding="utf-8-sig"))
+        for match in BOARD_DISPLAY_MACRO.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel_root}:{line}: runtimes/cartos forbidden board/display macro: {match[0]}")
+        for match in INCLUDE.finditer(text):
+            operand = match[1].strip()
+            line = text.count("\n", 0, match.start()) + 1
+            location = f"{rel_root}:{line}"
+            literal = re.fullmatch(r'([<"])([^>"\n]+)[>"]', operand)
+            if not literal:
+                if operand in SDK_MACROS:
+                    continue
+                errors.append(f"{location}: runtimes/cartos unsupported include expression: {operand}")
+                continue
+            quoted, name = literal[1] == '"', literal[2].replace("\\", "/")
+            if _is_cartos_forbidden_main_layer(path, name, quoted, main_dir):
+                errors.append(f"{location}: runtimes/cartos forbidden main/ui or main/business include: {name}")
+                continue
+            bsp_target = _classify_cartos_bsp_private(path, name, quoted, root, bsp_dir, bsp_include_dir)
+            if bsp_target is not None:
+                key = (rel, bsp_target)
+                if key not in allowed_private:
+                    errors.append(
+                        f"{location}: runtimes/cartos forbidden private eink_bsp include: {bsp_target}; "
+                        "use public components/eink_bsp/include/bsp_*.h headers"
+                    )
+                else:
+                    used_private.add(key)
+
+    for source, target in sorted(allowed_private - used_private):
+        errors.append(
+            f"unused cartos_runtime_bsp_private exception: runtimes/cartos/main/{source} -> {target}; "
+            "remove the stale entry"
+        )
+
+    skip_cmake_dirs = {"managed_components", "build", ".git"}
+    cmake_files = sorted(
+        p for p in cartos_dir.rglob("*")
+        if p.is_file()
+        and (p.name == "CMakeLists.txt" or p.suffix == ".cmake")
+        and not any(part in skip_cmake_dirs for part in p.relative_to(cartos_dir).parts)
+    )
+    for path in cmake_files:
+        rel_root = path.relative_to(root).as_posix()
+        text = strip_hash_comments(path.read_text(encoding="utf-8-sig"))
+        for match in BOARD_DISPLAY_MACRO.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel_root}:{line}: runtimes/cartos forbidden board/display macro: {match[0]}")
+        for match in CARTOS_FORBIDDEN_CMAKE_PATH.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel_root}:{line}: runtimes/cartos forbidden main/ui or main/business path: {match[0]}")
+
+    return errors, len(src_files), len(cmake_files), len(used_private), len(allowed_private)
+
+
 def check(root, databases=()):
     root = root.resolve()
     main = root / "main"
@@ -409,10 +534,14 @@ def check(root, databases=()):
     ratchet_errors, ratchet_actual, ratchet_limit, ratchet_files = check_board_macro_ratchet(main, files, policy)
     header_errors, header_count = check_eink_bsp_headers_host(root)
     license_errors, license_doc_count = check_license_assets(root)
+    cartos_errors, cartos_src_count, cartos_cmake_count, cartos_bsp_priv_used, cartos_bsp_priv_limit = (
+        check_cartos_runtime(root, policy)
+    )
     errors.extend(bsp_errors)
     errors.extend(ratchet_errors)
     errors.extend(header_errors)
     errors.extend(license_errors)
+    errors.extend(cartos_errors)
 
     stats = {
         "files": len(files),
@@ -427,6 +556,10 @@ def check(root, databases=()):
         "ratchet_files": ratchet_files,
         "header_count": header_count,
         "license_doc_count": license_doc_count,
+        "cartos_src_count": cartos_src_count,
+        "cartos_cmake_count": cartos_cmake_count,
+        "cartos_bsp_priv_used": cartos_bsp_priv_used,
+        "cartos_bsp_priv_limit": cartos_bsp_priv_limit,
     }
     return errors, stats
 
@@ -453,6 +586,9 @@ def main():
     print(f"eink_bsp host headers: PASS ({stats['header_count']} headers checked in pure C11 + C++20)")
     print(f"License/asset compliance: PASS (0 ft6336u binaries, 0 MiSans files, "
           f"{stats['license_doc_count']} license docs verified)")
+    print(f"CartOS runtime boundaries: PASS ({stats['cartos_src_count']} C/C++/header files, "
+          f"{stats['cartos_cmake_count']} CMake files, "
+          f"{stats['cartos_bsp_priv_used']}/{stats['cartos_bsp_priv_limit']} private eink_bsp includes)")
     print(f"Unresolved external/toolchain includes: {len(stats['unresolved'])} (outside boundary coverage)")
     if args.show_unresolved:
         print("\n".join(stats["unresolved"]))

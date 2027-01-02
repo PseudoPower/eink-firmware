@@ -366,6 +366,7 @@ set(FIRMWARE_SRCS
         "business/diagnostics/aging_test.cc"
         "business/device_profile.cc"
         "infra/storage/settings.cc"
+        "sysmgmt/storage/rom_font.cc"
         "sysmgmt/storage/user_config.cc"
         "infra/storage/key_bindings.cc"
         "infra/storage/sd_layout.cc"
@@ -389,7 +390,6 @@ set(FIRMWARE_SRCS
 
         "ui/common/drawing/font/font_loader.c"
         "ui/common/drawing/font/fontpack_lvgl.cc"
-        "ui/common/drawing/font/rom_font.cc"
         "ui/common/drawing/font/ui_fonts.cc"
         "ui/common/drawing/font/epdfont.cc"
         "ui/common/drawing/font/ttf_convert.cc"
@@ -530,11 +530,8 @@ if(CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE LESS 2048)
     message(FATAL_ERROR "Set CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE to at least 2048 for allocation-failure recovery.")
 endif()
 
-# All application and library FatFS admissions participate in standby draining.
-foreach(_sd_fn f_open f_close f_opendir f_closedir f_stat f_mkdir f_unlink f_rename f_utime f_getfree f_mount
-    _open_r _close_r _stat_r _unlink_r _rename_r _link_r mkdir rmdir access utime truncate opendir closedir esp_vfs_fat_info)
-    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${_sd_fn}")
-endforeach()
+include("${PROJECT_DIR}/cmake/storage_wraps.cmake")
+eink_apply_fatfs_wraps(${COMPONENT_LIB})
 
 if(CONFIG_DISPLAY_BACKEND_EPDIY OR CONFIG_DISPLAY_BACKEND_SSD1677)
     target_sources(${COMPONENT_LIB} PRIVATE
@@ -547,24 +544,7 @@ if(CONFIG_DISPLAY_BACKEND_EPDIY OR CONFIG_DISPLAY_BACKEND_SSD1677)
             target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${fn}")
         endforeach()
     endif()
-    # Admit NVS before its SDK lock: Flash -> I2C -> NVS, including read-only access.
-    foreach(_nvs_fn nvs_open nvs_open_from_partition nvs_close nvs_commit
-        nvs_set_i8 nvs_set_u8 nvs_set_i16 nvs_set_u16 nvs_set_i32 nvs_set_u32 nvs_set_i64 nvs_set_u64
-        nvs_set_float nvs_set_double nvs_set_str nvs_set_blob
-        nvs_get_i8 nvs_get_u8 nvs_get_i16 nvs_get_u16 nvs_get_i32 nvs_get_u32 nvs_get_i64 nvs_get_u64
-        nvs_get_float nvs_get_double nvs_get_str nvs_get_blob nvs_find_key
-        nvs_erase_key nvs_erase_all nvs_purge_all nvs_get_stats nvs_get_used_entry_count
-        nvs_entry_find nvs_entry_find_in_handle nvs_entry_next nvs_entry_info nvs_release_iterator
-        nvs_flash_init nvs_flash_init_partition nvs_flash_init_partition_ptr
-        nvs_flash_deinit nvs_flash_deinit_partition nvs_flash_erase nvs_flash_erase_partition
-        nvs_flash_erase_partition_ptr nvs_flash_secure_init nvs_flash_secure_init_partition
-        nvs_flash_generate_keys nvs_flash_read_security_cfg
-        nvs_flash_generate_keys_v2 nvs_flash_read_security_cfg_v2)
-        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${_nvs_fn}")
-    endforeach()
-    if(CONFIG_NVS_BDL_STACK)
-        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=nvs_flash_init_partition_bdl")
-    endif()
+    eink_apply_nvs_wraps(${COMPONENT_LIB})
 endif()
 
 # UI objects never require DMA; keep even tiny labels/events out of DMA SRAM.

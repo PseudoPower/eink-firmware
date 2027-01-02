@@ -178,9 +178,9 @@ def main() -> None:
             + sorted((IBREADER / "libs/reader/src").glob("*.c"))
             + sorted((IBREADER / "libs/core/src").glob("*.c"))
             + sorted((IBREADER / "libs/ui/src").glob("*.c"))
-            + [IBREADER / "apps/reader/font_builtin.c"]
             + sorted((LIBWEREAD / "src").rglob("*.c"))
             + [
+                WEREAD_APP / "src/wra_core.c",
                 WEREAD_APP / "src/rd_source_weread.c",
                 WEREAD_APP / "src/weread_provider.c",
             ]

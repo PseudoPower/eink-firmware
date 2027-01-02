@@ -67,5 +67,20 @@
   "board_macro_ratchet": {
     "reason": "main/ 中 CONFIG_BOARD_TYPE_* 与 CONFIG_DISPLAY_BACKEND_* 已全部清零；严禁新增回退。",
     "files": {}
+  },
+  "cartos_runtime_bsp_private": {
+    "reason": "runtimes/cartos/main/ 中的板级装配暂直接引用部分 eink_bsp 私有驱动头；仅允许既有条目，严禁新增，已清除条目须立即删除。",
+    "includes": {
+      "board_397.cc": [
+        "drivers/bus/peripheral_i2c_bus.h",
+        "drivers/io_expander/tca95xx/tca95xx_driver.h",
+        "drivers/rtc/pcf8563/pcf8563.h",
+        "drivers/touch/cst816s/touch_input.h"
+      ],
+      "board_470.cc": [
+        "drivers/bus/shared_i2c_bus.h",
+        "drivers/display/epdiy/panel/epd_board_adapter.h"
+      ]
+    }
   }
 }

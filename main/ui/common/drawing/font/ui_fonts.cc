@@ -13,12 +13,12 @@
 #include <esp_timer.h>
 #include "ui_fonts.h"
 #include "fontpack_lvgl.h"
-#include "rom_font.h"
 #include "ttf_runtime.h"
 #include "assets/lang_config.h"
 #include "boards/common/storage/sd_access.h"
 #include "infra/storage/settings.h"
 #include "infra/storage/sd_paths.h"
+#include "sysmgmt/storage/rom_font.h"
 #include "sysmgmt/tasks/task_executor.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/common/drawing/display.h"

@@ -22,10 +22,10 @@
 #include "boards/common/storage/sd_access.h"
 #include "business/reader/book_reader_prefs.h"
 #include "infra/storage/sd_paths.h"
+#include "sysmgmt/storage/rom_font.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/common/drawing/font/font_bitmap_expand.h"
 #include "ui/common/drawing/font/fontpack_lvgl.h"
-#include "ui/common/drawing/font/rom_font.h"
 #include "ui/common/drawing/font/ttf_runtime.h"
 #include "ui/common/drawing/font/ui_fonts.h"
 

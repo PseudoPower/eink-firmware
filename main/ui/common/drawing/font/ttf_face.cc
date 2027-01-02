@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include "boards/common/storage/sd_access.h"
 #include "infra/diagnostics/firmware_memory.h"
-#include "rom_font.h"
+#include "sysmgmt/storage/rom_font.h"
 #include "ttf_face.h"
 
 static constexpr size_t kReadBlock = 4096;  // 单个字体读窗口的字节数

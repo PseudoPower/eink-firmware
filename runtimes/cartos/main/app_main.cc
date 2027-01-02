@@ -24,8 +24,8 @@
 #include "runtime.h"
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/power/power_lifecycle.h"
+#include "sysmgmt/storage/rom_font.h"
 #include "sysmgmt/system_control.h"
-#include "ui/common/drawing/font/rom_font.h"
 
 static constexpr const char* TAG = "Main";
 static constexpr int64_t kReportUs = 60 * 1000000LL;

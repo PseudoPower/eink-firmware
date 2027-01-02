@@ -28,7 +28,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 
 #define KIB(n)       ((uint32_t)(n) * 1024u)
@@ -41,7 +40,6 @@
 #define AUDIO_STACK  KIB(24)
 #define CLEAR_EVERY  10u
 #define CARTS        32u /* 存储卡上的应用数上限 */
-#define CART_NAME    96u
 #define PARK_MS      2000
 
 static const char TAG[] = "cartos";
@@ -258,8 +256,7 @@ static void create_host(void)
         .sys = sys, .mode = CART_HOST_MODE_LAUNCHER, .home_app_id = HOME, .fallback_app_id = HOME,
         .supported_abi_ver = CART_GUEST_ABI_VERSION, .memory = cart_profile_paper.memory,
         .max_app_ram_bytes = KIB(256), .max_app_image_bytes = KIB(256), .authorize_svc = authorize,
-        /* 在慢卡上列一个大目录算一次事件。 */
-        .event_exec_timeout_ms = 5000u, .event_wall_timeout_ms = 10000u,
+        .event_exec_timeout_ms = 200u, .event_wall_timeout_ms = 1000u,
         .pause_budget_insns = 20000u, .pause_wall_timeout_ms = 500u, .log_fn = log_line
     };
     cfg.runners[CART_ARCH_NATIVE] = cart_native_runner_interface(&d.runner);
@@ -298,59 +295,32 @@ void host_start(const host_cfg_t *cfg)
 
 /* ---- 存储卡 ---- */
 
-typedef struct {
-    char   (*names)[CART_NAME];
-    uint32_t count;
-} cart_list_t;
-
-static bool list_cart(void *to, const char *name, bool is_dir)
-{
-    cart_list_t *l = (cart_list_t *)to;
-    const size_t len = strlen(name);
-    /* macOS 会留下 ._ 开头的文件。 */
-    if (is_dir || name[0] == '.' || len <= 5u || strcasecmp(name + len - 5u, ".cart") != 0) return true;
-    if (len >= CART_NAME) {
-        ESP_LOGW(TAG, "%s: name too long", name);
-        return true;
-    }
-    if (l->count == CARTS) return false;
-    memcpy(l->names[l->count++], name, len + 1u);
-    return true;
-}
-
-static int by_name(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
-
 static void look_for_carts(void)
 {
     const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    cart_list_t l = {(char (*)[CART_NAME])heap_caps_calloc(CARTS, CART_NAME, caps), 0u};
-    if (!l.names) return;
+    d.source.ext = (cart_ext_app_t *)heap_caps_calloc(CARTS, sizeof(cart_ext_app_t), caps);
+    if (!d.source.ext) return;
+    d.source.icons = (uint8_t *)heap_caps_malloc(CARTS * CART_ICON_BYTES, caps); /* 没有也能用 */
+    d.source.icon_side = CART_ICON_SIDE;
+    d.source.cap = (uint16_t)CARTS;
     const cart_dir_api_t dirs = cart_esp32_dirs_interface(&d.carts);
-    (void)dirs.scan(dirs.ctx, "", 0u, list_cart, &l); /* 多数卡上没有这个目录 */
-    qsort(l.names, l.count, CART_NAME, by_name);
-    if (l.count != 0u) {
-        d.source.ext = (cart_ext_app_t *)heap_caps_calloc(l.count, sizeof(cart_ext_app_t), caps);
-        d.source.icons = (uint8_t *)heap_caps_malloc(l.count * CART_ICON_BYTES, caps); /* 没有也能用 */
-        d.source.icon_side = CART_ICON_SIDE;
-        d.source.cap = d.source.ext ? (uint16_t)l.count : 0u;
+    (void)cart_source_add_dir(&d.source, &d.card_loader, &dirs, "", true); /* 多数卡上没有这个目录 */
+    if (d.source.count == 0u) {
+        heap_caps_free(d.source.ext);
+        heap_caps_free(d.source.icons);
+        d.source.ext = NULL;
+        d.source.icons = NULL;
+        d.source.cap = 0u;
+    } else if (d.source.count < d.source.cap) {
+        cart_ext_app_t *ext = (cart_ext_app_t *)heap_caps_realloc(d.source.ext, d.source.count * sizeof(*ext), caps);
+        if (ext) d.source.ext = ext;
+        if (d.source.icons) {
+            uint8_t *icons = (uint8_t *)heap_caps_realloc(d.source.icons, d.source.count * CART_ICON_BYTES, caps);
+            if (icons) d.source.icons = icons;
+        }
+        d.source.cap = d.source.count;
     }
-    for (uint32_t i = 0u; i < l.count; ++i) {
-        const cart_err_t err = cart_source_add_file(&d.source, &d.card_loader, l.names[i], true);
-        if (err != CART_OK) ESP_LOGW(TAG, "%s: not used, error %d", l.names[i], (int)err);
-    }
-    free(l.names);
     ESP_LOGI(TAG, "%u applications on the card", d.source.count);
-}
-
-static const char *in_front(void)
-{
-    for (uint32_t i = 0u; i < CART_STATIC_LOADER_SLOTS; ++i) {
-        if (d.loader.slots[i].load_id != 0u && d.loader.slots[i].body) return d.loader.slots[i].app->id;
-    }
-    for (uint32_t i = 0u; i < CART_LOADER_SLOTS; ++i) {
-        if (d.card_loader.slots[i].load_id != 0u && d.card_loader.slots[i].body) return d.card_loader.slots[i].app_id;
-    }
-    return HOME;
 }
 
 void host_card(const host_card_t *card)
@@ -360,7 +330,10 @@ void host_card(const host_card_t *card)
     if (!card || d.source.ext) return;
     look_for_carts();
     /* 桌面只在启动时数应用。 */
-    if (d.source.count != 0u && strcmp(in_front(), HOME) == 0) (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
+    const char *front = cart_host_app_id(d.host);
+    if (d.source.count != 0u && front && strcmp(front, HOME) == 0) {
+        (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
+    }
 }
 
 /* ---- 输入 ---- */
@@ -370,7 +343,10 @@ void host_input(const bsp_input_event_t *event) { cart_eink_input_put(event, &d.
 void host_home(void)
 {
     mod_power_used(&d.power);
-    if (d.stop == CART_STOP_NONE && strcmp(in_front(), HOME) != 0) (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
+    const char *front = cart_host_app_id(d.host);
+    if (d.stop == CART_STOP_NONE && (!front || strcmp(front, HOME) != 0)) {
+        (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
+    }
 }
 
 static void key(uint32_t k)
@@ -385,7 +361,7 @@ void host_side_key(int way)
 {
     mod_power_used(&d.power);
     if (d.stop != CART_STOP_NONE) return;
-    if (strcmp(in_front(), READER) == 0) {
+    if (cart_ui_lvgl_page_keys(d.ui)) {
         key(way > 0 ? CART_KEY_PREV : CART_KEY_NEXT); /* 上面的键是上一页 */
         return;
     }
@@ -410,8 +386,8 @@ static void read_input(void)
             continue;
         }
         uint32_t k = cart_eink_key(e.key);
-        /* 盖板左键在阅读时是上一页，其他时候是返回。 */
-        if (e.key == BSP_KEY_COVER_PREV && strcmp(in_front(), READER) != 0) k = CART_KEY_BACK;
+        /* 盖板左键在请求翻页键的界面是上一页，其他时候是返回。 */
+        if (e.key == BSP_KEY_COVER_PREV && !cart_ui_lvgl_page_keys(d.ui)) k = CART_KEY_BACK;
         if (k != 0u) key(k);
     }
 }
@@ -526,6 +502,7 @@ uint32_t host_step(void)
             host_notice("CartOS", "桌面无法运行，请重新开机。");
         }
     }
+    if (mod_files_tick(d.names)) more = true;
     draw(&wait);
     const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power()};
     for (size_t i = 0u; i < sizeof(due) / sizeof(due[0]); ++i) {
