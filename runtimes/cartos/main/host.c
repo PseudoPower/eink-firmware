@@ -283,6 +283,13 @@ static cart_pcm_api_t start_sound(void)
     return cart_sim_pcm_interface(&d.pcm);
 }
 
+/* 时钟没有设置过时为 0。2025 年起才算。 */
+static uint64_t unix_s(void)
+{
+    const time_t t = time(NULL);
+    return t >= 1735689600 ? (uint64_t)t : 0u;
+}
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
@@ -294,11 +301,12 @@ static void create_modules(void)
     must(cart_ui_lvgl_create(&ui, &d.ui), "interface");
 
     const cart_sys_hal_t reading = large_heap(&d.reader_hal, d.task);
-    const mod_ibreader_cfg_t reader = {
+    mod_ibreader_cfg_t reader = {
         .sys = &reading, .files = cart_esp32_files_interface(&d.books), .font = d.font, .two_tone = true,
         .store = cart_esp32_store_interface(&d.books), .dirs = cart_esp32_dirs_interface(&d.books),
-        .notify = {cart_esp32_worker_notify, &d.layout}, .doc_bytes = KIB(1024)
+        .notify = {cart_esp32_worker_notify, &d.layout}, .unix_s = unix_s, .doc_bytes = KIB(1024)
     };
+    if (d.cfg.device_id) memcpy(reader.device_id, d.cfg.device_id, sizeof(reader.device_id));
     must(mod_ibreader_create(&reader, &d.reader), "reader");
 
     const cart_sys_hal_t playing = large_heap(&d.audio_hal, NULL);

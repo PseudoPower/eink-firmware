@@ -7,6 +7,7 @@
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_ota_ops.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -188,6 +189,30 @@ static void SaveFull(void*, const char* app_id, bool on) {
     }
 }
 
+// 阅读进度里的设备标识，为以后多台设备同步预留。第一次启动时随机生成。
+static const uint8_t* DeviceId() {
+    static uint8_t id[16];
+    Settings settings("cartos", true);
+    std::string text = settings.GetString("device_id");
+    if (text.size() != 2 * sizeof(id)) {
+        if (settings.ReadFailed()) return nullptr;
+        esp_fill_random(id, sizeof(id));
+        text.clear();
+        char hex[3];
+        for (const uint8_t byte : id) {
+            snprintf(hex, sizeof(hex), "%02x", byte);
+            text += hex;
+        }
+        if (!settings.SetString("device_id", text) || !settings.Commit()) {
+            ESP_LOGE(TAG, "device id not kept");
+            return nullptr;
+        }
+        return id;
+    }
+    for (size_t i = 0; i < sizeof(id); ++i) id[i] = static_cast<uint8_t>(strtoul(text.substr(2 * i, 2).c_str(), nullptr, 16));
+    return id;
+}
+
 static void InitNvs() {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -246,6 +271,7 @@ extern "C" void app_main(void) {
         .load = LoadSetting,
         .save = SaveSetting,
         .apply = ApplySetting,
+        .device_id = DeviceId(),
         .load_full = LoadFull,
         .save_full = SaveFull,
         .lend_card = CardLend,
