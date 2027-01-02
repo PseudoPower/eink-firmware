@@ -9,7 +9,9 @@ Supports:
 
 import argparse
 from pathlib import Path
+import re
 import struct
+import sys
 import zlib
 
 HEADER_SIZE = 4096
@@ -68,6 +70,8 @@ def preset_codepoints(name: str) -> set[int]:
     gb2312 = codec_charset("gb2312", range(0xA1, 0xF8), range(0xA1, 0xFF))
     if name == "gb2312":
         return gb2312 | syms
+    if name == "symbols":  # no Chinese characters; for an interface, together with --chars-from
+        return syms
     if name == "gb2312-level1":  # the 3755 characters in everyday use
         return codec_charset("gb2312", range(0xB0, 0xD8), range(0xA1, 0xFF)) | syms
     if name == "gb2312-big5":
@@ -404,15 +408,33 @@ def pack_rom_font(ttf_bytes: bytes, filename: str) -> bytes:
     return bytes(hdr) + ttf_bytes
 
 
+def text_in(source: str) -> set[int]:
+    """What the string literals of a C, C++ or JSON file show, comments left out."""
+    tokens = re.findall(r'//[^\n]*|/\*.*?\*/|\'(?:[^\'\\\n]|\\.)*\'|"(?:[^"\\\n]|\\.)*"', source, re.DOTALL)
+    return {ord(c) for t in tokens if t[0] == '"' for c in t if ord(c) > 0x7F}
+
+
+def report_missing(font: bytes, paths: list[Path]) -> bool:
+    """Name every file with text that the font cannot show."""
+    tables = (struct.unpack_from(">4sIII", font, 12 + 16 * i) for i in range(struct.unpack_from(">H", font, 4)[0]))
+    has = set(parse_cmap(font, next(offset for tag, _, offset, _ in tables if tag == b"cmap")))
+    missing = {path: text_in(path.read_text(encoding="utf-8")) - has for path in paths}
+    for path, cps in missing.items():
+        if cps:
+            print(f"{path}: not in the font: " + " ".join(f"{chr(c)} (U+{c:04X})" for c in sorted(cps)), file=sys.stderr)
+    return any(missing.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Input .ttf font file")
     parser.add_argument("-o", "--output", type=Path, help="Output subsetted .ttf path")
-    parser.add_argument("--preset", choices=("gb2312", "gb2312-level1", "gb2312-big5", "basic-cjk", "none"), default="gb2312-big5",
+    parser.add_argument("--preset", choices=("symbols", "gb2312", "gb2312-level1", "gb2312-big5", "basic-cjk", "none"), default="gb2312-big5",
                         help="Character subset preset (default: gb2312-big5; use 'none' to only pack --rom-out)")
     parser.add_argument("--extra-chars", default="", help="Additional characters to include in the subset")
     parser.add_argument("--chars-from", type=Path, nargs="+", default=[], metavar="FILE",
-                        help="Also include every character that occurs in these UTF-8 files, such as sources")
+                        help="Also include every character that occurs in these UTF-8 files, such as sources. "
+                             "Fails if the font lacks one that a string in them has")
     parser.add_argument("--keep-hinting", action="store_true", help="Keep TrueType hinting instructions")
     parser.add_argument("--rom-out", type=Path, help="Also write an MRFONT1 image ready to flash at 0x600000")
     args = parser.parse_args()
@@ -426,6 +448,8 @@ def main():
         for path in args.chars_from:
             cps |= {ord(c) for c in path.read_text(encoding="utf-8") if ord(c) > 0x7F}
         result, n_cps, n_gids = subset_ttf(src, cps, strip_hinting=not args.keep_hinting)
+        if report_missing(result, args.chars_from):
+            sys.exit(1)
         print(f"Subset {args.input.name} ({args.preset}, strip_hinting={not args.keep_hinting}): "
               f"{n_cps} codepoints, {n_gids} glyphs -> {len(result):,} bytes ({len(result)/1048576:.2f} MiB)")
 

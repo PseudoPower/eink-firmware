@@ -125,18 +125,23 @@ if(CONFIG_FATFS_CODEPAGE_936)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ff_uni2oem" "-Wl,--wrap=ff_oem2uni" "-Wl,--undefined=__wrap_ff_uni2oem")
 endif()
 
-# 界面字体：霞鹜臻楷（OFL）的简体子集。470 的应用槽要放下无线网络，只留常用字和界面、应用自己用到的字，
-# 其余的字由 user_font 分区中的字体显示；没有写入字体时显示为方框。
+# 界面字体：霞鹜臻楷（OFL）的子集。470 的应用槽要放下无线网络，只留符号和代码里出现的字，书名、正文、
+# 网络名、拼音候选等其余的字由 user_font 分区中的字体显示；那里没有字体时，界面用 12 像素点阵字，正文缺字。
+# 界面文字可能出现在下列任何目录，新增文件或改动文字都会重新生成字体；源字体没有的字使编译失败。
 set(_font "${CMAKE_CURRENT_BINARY_DIR}/ui_font.ttf")
 set(_font_source "${FW_ROOT}/tools/ttf-fonts/霞鹜臻楷.ttf")
 set(_font_tool "${FW_ROOT}/tools/firmware/subset_ttf.py")
 set(_font_set --preset gb2312)
 set(_font_texts)
 if(_network)
-    file(GLOB _font_texts CONFIGURE_DEPENDS "${CARTOS_DIR}/apps/*/*.[chj]*" "${CARTOS_DIR}/modules/*/*.[ch]"
-        "${CARTOS_DIR}/sdk/*/*.[ch]" "${CARTOS_DIR}/hosts/common/*.c" "${CMAKE_CURRENT_LIST_DIR}/*.c*")
-    list(FILTER _font_texts EXCLUDE REGEX "/modules/(mod_audio|ui_lvgl/conf)/")
-    set(_font_set --preset gb2312-level1 --chars-from ${_font_texts})
+    foreach(_dir IN ITEMS "${CARTOS_DIR}/apps" "${CARTOS_DIR}/core" "${CARTOS_DIR}/hosts/common" "${CARTOS_DIR}/modules"
+            "${CARTOS_DIR}/ports" "${CARTOS_DIR}/profiles" "${CARTOS_DIR}/runtime" "${CARTOS_DIR}/sdk"
+            "${FW_ROOT}/external/libweread/libweread/src" "${CMAKE_CURRENT_LIST_DIR}")
+        file(GLOB_RECURSE _found CONFIGURE_DEPENDS "${_dir}/*.c" "${_dir}/*.cc" "${_dir}/*.h" "${_dir}/*.json")
+        list(APPEND _font_texts ${_found})
+    endforeach()
+    list(FILTER _font_texts EXCLUDE REGEX "/modules/ui_lvgl/(conf|font)/")
+    set(_font_set --preset symbols --chars-from ${_font_texts})
 endif()
 add_custom_command(OUTPUT "${_font}"
     COMMAND ${PYTHON} "${_font_tool}" "${_font_source}" -o "${_font}" ${_font_set}
