@@ -90,10 +90,10 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 | 档位 | 强度 | 时长 |
 | --- | --- | --- |
 | 弱 | 1，占空比 70% | 35 ms |
-| 中 | 2，占空比 90% | 50 ms |
-| 强 | 3，一直通电 | 70 ms |
+| 中 | 1，占空比 70% | 50 ms |
+| 强 | 1，占空比 70% | 70 ms |
 
-要调整，改 CartOS 仓库 `hosts/common/paper_keys.c` 中的 `paper_buzz`；强度对应的占空比在 `main/boards/common/haptics/vibration.cc`。397 的马达只有开和关，各档只差时长。震动由马达任务执行，不占用主任务；进入待机、关机和重启前先停下。
+与旧固件的触摸反馈相同，只差时长。马达还有强度 2（占空比 90%）和 3（一直通电），旧固件的按键反馈没有用过。要调整，改 CartOS 仓库 `hosts/common/paper_keys.c` 中的 `paper_buzz`；强度对应的占空比在 `main/boards/common/haptics/vibration.cc`。397 的马达只有开和关，强度不起作用。震动由马达任务执行，不占用主任务；进入待机、关机和重启前先停下。
 
 ## 存储卡
 
