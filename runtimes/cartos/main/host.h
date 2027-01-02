@@ -15,6 +15,7 @@ typedef struct {
     const uint8_t* font;          /* 一直映射着的字体文件，须可信；NULL 用自带字体 */
     size_t font_size;
     cart_guard_t refreshing;      /* 刷新期间持有，在刷新任务中调用 */
+    cart_guard_t playing;         /* 喇叭打开期间持有，在任意任务中调用 */
     void (*read_supply)(void* ctx, cart_power_state_t* out);
     bool (*load)(void* ctx, uint32_t id, uint32_t* out); /* 设置项，见 cart_settings_v1.h */
     void (*save)(void* ctx, uint32_t id, uint32_t value);

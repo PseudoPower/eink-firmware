@@ -14,6 +14,11 @@
 #define BSP_PIN_ANA_SW                  GPIO_NUM_36
 #define BSP_PIN_BOOT_BTN                GPIO_NUM_61
 
+/* I2S to the Bluetooth audio chip, which drives the clocks */
+#define BSP_PIN_I2S_BCLK                GPIO_NUM_42
+#define BSP_PIN_I2S_WS                  GPIO_NUM_43
+#define BSP_PIN_I2S_DOUT                GPIO_NUM_44
+
 /* Parallel EPD bus pins (E0470A14-AF 8-bit) */
 #define BSP_PIN_EPD_D0                  GPIO_NUM_8
 #define BSP_PIN_EPD_D1                  GPIO_NUM_9

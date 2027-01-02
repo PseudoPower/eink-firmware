@@ -2,6 +2,9 @@
 // 去掉了界面与网络。修改一处时须核对另一处。
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -74,8 +77,11 @@ static int SavedBlackDepthMv() {
     return std::min(kDepthMv[depth >= 0 && depth <= 2 ? depth : 0], EPD_VCOM_MAX_MV);
 }
 
+static void SelectSpeaker();
+
 // 校准值存放在蓝牙芯片中，读取要等它启动，因此先用板级默认电压出图。
-static void ReadPanelVcom(void*) {
+static void UseAudioChip(void*) {
+    SelectSpeaker();  // 会重试，成功说明芯片已经启动
     const auto result = PanelCalibrationStorageRead();
     if (result.error) {
         ESP_LOGW(TAG, "panel calibration stage=%s code=%s; VCOM -%d mV", result.stage, result.error,
@@ -85,6 +91,35 @@ static void ReadPanelVcom(void*) {
         s_vcom_mv.store(-result.vcom_mv);  // 存储的是负值，驱动要绝对值
     }
     vTaskDelete(nullptr);
+}
+
+// 音频芯片默认等待蓝牙连接，切到本地喇叭后才播放送去的声音，断电前一直有效。
+static void SelectSpeaker() {
+    auto& uart = SimpleUart::getInstance();
+    static std::mutex mutex;
+    static std::string reply;
+    uart.registerCallback([](const std::vector<uint8_t>& data) {
+        std::lock_guard<std::mutex> lock(mutex);
+        reply.append(data.begin(), data.end());
+    });
+    bool selected = false;
+    for (int attempt = 0; attempt < 3 && !selected; ++attempt) {
+        std::lock_guard<std::recursive_timed_mutex> transaction(uart.commandMutex());
+        uart.sendString("AT+RX=2\r\n");  // 播放方向：主控到芯片
+        vTaskDelay(pdMS_TO_TICKS(700));
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            reply.clear();
+        }
+        uart.sendString("AT+MODE=1\r\n");
+        for (int i = 0; i < 20 && !selected; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            std::lock_guard<std::mutex> lock(mutex);
+            selected = reply.find("SET MODE 1") != std::string::npos;
+        }
+    }
+    uart.registerCallback(nullptr);
+    ESP_LOGI(TAG, "speaker %s", selected ? "selected" : "did not answer");
 }
 
 const bsp_display_t* BoardStart(bsp_input_event_cb_t on_input) {
@@ -141,11 +176,11 @@ const bsp_display_t* BoardStart(bsp_input_event_cb_t on_input) {
     if (uart.begin(BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN, 115200, UART_NUM_1)) {
         uart.registerObserver(PanelCalibrationStorageOnUartData);
         s_fallback_vcom_mv = SavedBlackDepthMv();
-        if (FirmwareCreateTask(ReadPanelVcom, "panel_vcom", 6144, nullptr, 2, nullptr, tskNO_AFFINITY, 0) != pdPASS) {
-            ESP_LOGW(TAG, "panel calibration not read: no memory");
+        if (FirmwareCreateTask(UseAudioChip, "audio_chip", 6144, nullptr, 2, nullptr, tskNO_AFFINITY, 0) != pdPASS) {
+            ESP_LOGW(TAG, "panel calibration not read, no sound: no memory");
         }
     } else {
-        ESP_LOGW(TAG, "panel calibration UART unavailable");
+        ESP_LOGW(TAG, "audio chip UART unavailable");
     }
     light.SetOutputDeferred(false);
     return display;

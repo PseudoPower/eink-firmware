@@ -99,6 +99,7 @@ verify_standalone_tree() {
         "include/bsp_display.h"
         "include/bsp_input.h"
         "include/bsp_power.h"
+        "include/bsp_audio.h"
         "include/bsp_frontlight.h"
         "include/bsp_storage.h"
         "boards/metalio_eink4_plus/board.cmake"

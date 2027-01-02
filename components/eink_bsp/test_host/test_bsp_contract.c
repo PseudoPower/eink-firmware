@@ -1,4 +1,5 @@
 #include "bsp_display.h"
+#include "bsp_audio.h"
 #include "bsp_frontlight.h"
 #include "bsp_input.h"
 #include "bsp_power.h"
@@ -214,6 +215,7 @@ static void test_board_specific_capabilities(const bsp_board_profile_t *p) {
         CHECK(bsp_has_cap(BSP_CAP_CHARGER_IC));
         CHECK(bsp_has_cap(BSP_CAP_HW_POWER_OFF));
         CHECK(bsp_has_cap(BSP_CAP_DISPLAY_PAGE_WIPE));
+        CHECK(bsp_has_cap(BSP_CAP_SPEAKER));
     } else if (strcmp(p->board_id, "metalio-eink4") == 0) {
         CHECK(p->panel.width == 480u && p->panel.height == 800u);
         CHECK(bsp_has_cap(BSP_CAP_TOUCH));
@@ -228,6 +230,7 @@ static void test_board_specific_capabilities(const bsp_board_profile_t *p) {
         CHECK(!bsp_has_cap(BSP_CAP_FRONTLIGHT_WARM));
         CHECK(!bsp_has_cap(BSP_CAP_VCOM_CALIB));
         CHECK(!bsp_has_cap(BSP_CAP_DISPLAY_PAGE_WIPE));
+        CHECK(!bsp_has_cap(BSP_CAP_SPEAKER));
     } else if (strcmp(p->board_id, "metalio-eink4-lite") == 0) {
         CHECK(p->panel.width == 480u && p->panel.height == 800u);
         CHECK(bsp_has_cap(BSP_CAP_TOUCH));

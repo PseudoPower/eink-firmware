@@ -18,6 +18,7 @@
 | [`include/bsp_input.h`](include/bsp_input.h) | `bsp_input_ops_t`: normalized `BSP_KEY_*` edges (including off-screen cover virtual keys `BSP_KEY_COVER_*`), portrait-aligned touch events, sampling pause refcounting, and wake-key latching. |
 | [`include/bsp_power.h`](include/bsp_power.h) | `bsp_power_ops_t`: `boot_prepare()`, wake reason, battery/charger telemetry, power rails, 3-stage light sleep with `cancel_cb`, hardware power-off vs deep sleep, and CPU frequency hooks. |
 | [`include/bsp_frontlight.h`](include/bsp_frontlight.h) | Optional extension: `bsp_frontlight_ops_t` for pure-hardware brightness/warmth output and `force_off()` (returns `NULL` on boards without frontlight). |
+| [`include/bsp_audio.h`](include/bsp_audio.h) | Optional extension: `bsp_audio_ops_t` for a speaker at a fixed rate, filled from the interrupt (returns `NULL` on boards without one). |
 | [`include/bsp_storage.h`](include/bsp_storage.h) | Optional extension: `bsp_storage_ops_t` for SD mount/unmount, light-sleep `park_for_sleep()`/`restore_from_sleep()`, and optional TinyUSB MSC handoff (returns `NULL` on boards without SD). |
 
 Default weak fallbacks live in [`src/bsp_defaults.c`](src/bsp_defaults.c), so boards without optional subsystems (such as frontlight or storage) automatically return `NULL` / `BSP_OK`.

@@ -7,6 +7,7 @@
 #include "cart_pixel_font.h"
 #include "cart_profile.h"
 #include "cart_sim_pcm.h"
+#include "cart_speaker.h"
 #include "cart_ui_lvgl.h"
 #include "disk_manifest.h"
 #include "inkbook_reader_manifest.h"
@@ -46,6 +47,7 @@
 #define CLEAR_EVERY  10u /* 攒够后等下一次操作才清残影 */
 #define CARTS        32u /* 存储卡上的应用数上限 */
 #define PARK_MS      2000
+#define LINGER_MS    3000u /* 停止或暂停后功放再开这么久，换歌时不断电 */
 #define GOODBYE_MS   8000 /* 重启前等提示画完 */
 
 static const char TAG[] = "cartos";
@@ -69,7 +71,7 @@ static struct {
     host_cfg_t           cfg;
     TaskHandle_t         task;
     /* 主机与各模块各有自己的锁；大块内存来自 PSRAM。 */
-    cart_esp32_hal_t     hal, large, font_hal, reader_hal, audio_hal, input_hal;
+    cart_esp32_hal_t     hal, large, font_hal, reader_hal, audio_hal, input_hal, speaker_hal;
     cart_esp32_worker_t  refresh, layout, sound;
     cart_esp32_files_t   books, music, carts;
     mod_disk_t           disk;
@@ -81,6 +83,7 @@ static struct {
     cart_ui_lvgl_t      *ui;
     mod_ibreader_t      *reader;
     mod_audio_t         *audio;
+    cart_speaker_t      *speaker; /* 没有喇叭的设备为 NULL，由 pcm 无声地走时间 */
     cart_sim_pcm_t       pcm;
     mod_files_t         *names;
     mod_settings_t      *settings;
@@ -268,6 +271,23 @@ static void disk_take_back(void *ctx)
 
 bool host_card_lent(void) { return d.restart_at != 0 || mod_disk_is_lent(&d.disk); }
 
+static cart_pcm_api_t start_sound(void)
+{
+    const bsp_audio_t *audio = bsp_audio_get();
+    if (audio) {
+        d.speaker = (cart_speaker_t *)heap_caps_malloc(sizeof(*d.speaker), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        must(d.speaker ? CART_OK : CART_ERR_NOMEM, "speaker");
+        cart_esp32_hal_init(&d.speaker_hal, NULL);
+        const cart_speaker_cfg_t cfg = {
+            .sys = cart_esp32_hal_interface(&d.speaker_hal), .audio = audio, .running = d.cfg.playing, .linger_ms = LINGER_MS
+        };
+        must(cart_speaker_init(d.speaker, &cfg), "speaker");
+        return cart_speaker_pcm(d.speaker);
+    }
+    cart_sim_pcm_init(&d.pcm, pcm_clock, NULL);
+    return cart_sim_pcm_interface(&d.pcm);
+}
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
@@ -286,10 +306,10 @@ static void create_modules(void)
     must(mod_ibreader_create(&reader, &d.reader), "reader");
 
     const cart_sys_hal_t playing = large_heap(&d.audio_hal, NULL);
-    cart_sim_pcm_init(&d.pcm, pcm_clock, NULL); /* 无声，直到喇叭通路接通 */
     const mod_audio_cfg_t audio = {
         .sys = &playing, .files = cart_esp32_files_interface(&d.music), .dirs = cart_esp32_dirs_interface(&d.music),
-        .pcm = cart_sim_pcm_interface(&d.pcm), .notify = {cart_esp32_worker_notify, &d.sound}, .volume = 50u
+        .pcm = start_sound(), .notify = {cart_esp32_worker_notify, &d.sound}, /* 刷屏最长 1.5 秒，期间解码速度减半，要靠预存的声音接上。 */
+        .volume = 50u, .queue_ms = 1000u
     };
     must(mod_audio_create(&audio, &d.audio), "audio");
 
@@ -498,6 +518,7 @@ void host_suspend(void)
     if (d.suspended) return;
     if (mod_disk_is_lent(&d.disk)) d.cfg.take_back_card(); /* 关机：让写入中的扇区写完 */
     close_files();
+    if (d.speaker) (void)cart_speaker_rest(d.speaker, true);
     d.suspended = true;
 }
 
@@ -582,7 +603,8 @@ uint32_t host_step(void)
     if (mod_files_tick(d.names)) more = true;
     draw(&wait);
     const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power(),
-                            mod_disk_tick(&d.disk, d.host)};
+                            mod_disk_tick(&d.disk, d.host),
+                            d.speaker ? cart_speaker_rest(d.speaker, false) : UINT32_MAX};
     for (size_t i = 0u; i < sizeof(due) / sizeof(due[0]); ++i) {
         if (due[i] < wait) wait = due[i];
     }
@@ -598,8 +620,9 @@ void host_report(void)
              (unsigned)heap_caps_get_free_size(in), (unsigned)heap_caps_get_minimum_free_size(in),
              (unsigned)heap_caps_get_largest_free_block(in), (unsigned)heap_caps_get_free_size(ext),
              (unsigned)heap_caps_get_minimum_free_size(ext), (unsigned)heap_caps_get_largest_free_block(ext));
-    ESP_LOGI(TAG, "stack left: main %u refresh %u layout %u audio %u; pictures %u, failed %u; slowest read %u us",
+    ESP_LOGI(TAG, "stack left: main %u refresh %u layout %u audio %u; pictures %u, failed %u; slowest read %u us; sound gaps %u",
              (unsigned)uxTaskGetStackHighWaterMark(d.task), (unsigned)uxTaskGetStackHighWaterMark(d.refresh.task),
              (unsigned)uxTaskGetStackHighWaterMark(d.layout.task), (unsigned)uxTaskGetStackHighWaterMark(d.sound.task),
-             (unsigned)atomic_load(&d.eink.shown), (unsigned)atomic_load(&d.eink.failed), (unsigned)d.books.slowest_us);
+             (unsigned)atomic_load(&d.eink.shown), (unsigned)atomic_load(&d.eink.failed), (unsigned)d.books.slowest_us,
+             d.speaker ? (unsigned)atomic_load(&d.speaker->gaps) : 0u);
 }

@@ -5,6 +5,7 @@ set(BSP_BOARD_DISPLAY_DRIVER "epdiy")
 
 set(BSP_BOARD_SRCS
     "boards/metalio_eink4_plus/board_profile.c"
+    "boards/metalio_eink4_plus/board_audio.c"
     "boards/metalio_eink4_plus/board_power.cc"
     "boards/metalio_eink4_plus/board_display.cc"
     "boards/metalio_eink4_plus/board_input.cc"
@@ -54,6 +55,7 @@ set(BSP_BOARD_REQUIRES
     esp_driver_dma
     esp_driver_gpio
     esp_driver_i2c
+    esp_driver_i2s
     esp_driver_ledc
     esp_driver_rmt
     esp_driver_sdmmc

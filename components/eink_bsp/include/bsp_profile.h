@@ -27,7 +27,8 @@ typedef enum {
     BSP_CAP_CHARGER_IC             = (1u << 12), /* 可编程充电芯片（如 CX25601N） */
     BSP_CAP_VCOM_CALIB             = (1u << 13), /* 支持面板 VCOM 读取与设置 */
     BSP_CAP_HW_POWER_OFF           = (1u << 14), /* 支持硬件彻底断电（否则关机退化为深睡） */
-    BSP_CAP_DISPLAY_PAGE_WIPE      = (1u << 15)  /* 支持推白翻页波形/模式 */
+    BSP_CAP_DISPLAY_PAGE_WIPE      = (1u << 15), /* 支持推白翻页波形/模式 */
+    BSP_CAP_SPEAKER                = (1u << 16)  /* 喇叭，见 bsp_audio.h */
 } bsp_cap_flags_t;
 
 typedef struct {

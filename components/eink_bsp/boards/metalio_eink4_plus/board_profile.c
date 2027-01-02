@@ -19,7 +19,8 @@ static const bsp_board_profile_t s_profile = {
                                  BSP_CAP_CHARGER_IC |
                                  BSP_CAP_VCOM_CALIB |
                                  BSP_CAP_HW_POWER_OFF |
-                                 BSP_CAP_DISPLAY_PAGE_WIPE),
+                                 BSP_CAP_DISPLAY_PAGE_WIPE |
+                                 BSP_CAP_SPEAKER),
     .key_mask       = (1u << BSP_KEY_POWER) |
                       (1u << BSP_KEY_BOOT) |
                       (1u << BSP_KEY_VOL_UP) |

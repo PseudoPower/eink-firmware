@@ -24,6 +24,7 @@ eink-firmware/
 │       │   ├── bsp_input.h           # 物理按键、触摸与盖板虚拟键归一化
 │       │   ├── bsp_power.h           # 供电轨、浅/深睡、电量/充电、关机与唤醒原因
 │       │   ├── bsp_frontlight.h      # 可选扩展：纯硬件冷暖前光输出
+│       │   ├── bsp_audio.h           # 可选扩展：喇叭，固定采样率，中断取数
 │       │   └── bsp_storage.h         # 可选扩展：SDMMC/SDSPI 块设备挂载、停放与 USB MSC
 │       ├── soc/
 │       │   └── esp32s31/             # 芯片级睡眠/PMU 适配（如 s31_sleep_sdk.cmake）
@@ -151,7 +152,8 @@ typedef enum {
     BSP_CAP_CHARGER_IC             = (1u << 12), /* 可编程充电芯片（如 CX25601N） */
     BSP_CAP_VCOM_CALIB             = (1u << 13), /* 支持面板 VCOM 读取与设置 */
     BSP_CAP_HW_POWER_OFF           = (1u << 14), /* 支持硬件彻底断电（否则关机退化为深睡） */
-    BSP_CAP_DISPLAY_PAGE_WIPE      = (1u << 15)  /* 支持推白翻页波形/模式 */
+    BSP_CAP_DISPLAY_PAGE_WIPE      = (1u << 15), /* 支持推白翻页波形/模式 */
+    BSP_CAP_SPEAKER                = (1u << 16)  /* 喇叭，见 bsp_audio.h */
 } bsp_cap_flags_t;
 
 typedef struct {
@@ -685,6 +687,54 @@ bsp_storage_t *bsp_storage_get(void);
 - `bsp_haptics.h`：`pulse_ms(ctx, uint16_t ms)` / `stop(ctx)`；
 - `bsp_rtc.h`：`get_unix_time(ctx, int64_t *out_sec)` / `set_unix_time(ctx, int64_t sec)`；
 - `bsp_imu.h`：`read_accel_mg(ctx, int16_t *x, int16_t *y, int16_t *z)` / `set_wake_on_motion(ctx, bool enable)`。
+
+### 3.3 `bsp_audio.h` — 喇叭
+
+只负责 I2S 与功放开关。采样率转换、音量、何时开关由上层决定；470 的音频芯片要先经串口切到本地喇叭模式，串口与校准值存取共用，也由上层负责。
+
+```c
+#ifndef EINK_BSP_AUDIO_H
+#define EINK_BSP_AUDIO_H
+
+#include "bsp_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * 中断中调用：一个缓冲刚播完，填入随后要播的 frames 帧单声道声音，不足的部分须填 0。
+ * 不得阻塞或分配内存；可以访问 PSRAM（写 Flash 期间中断被推迟）。
+ */
+typedef void (*bsp_audio_fill_cb_t)(void *user, int16_t *mono, size_t frames);
+
+typedef struct bsp_audio_ops {
+    /**
+     * 开始输出并打开功放，此前没有声音。开头播放的是静音。
+     * 等到第一个缓冲播完才返回，约 20 ms；没有时钟时在 200 ms 内返回 BSP_ERR_TIMEOUT，且保持停止。
+     */
+    bsp_err_t (*start)(void *ctx, bsp_audio_fill_cb_t fill, void *user);
+    /** 先关功放再停止，释放全部资源；允许幂等调用。返回后不再调用 fill。 */
+    bsp_err_t (*stop)(void *ctx);
+} bsp_audio_ops_t;
+
+/** 喇叭。start 与 stop 由调用方串行化。 */
+typedef struct {
+    const bsp_audio_ops_t *ops;
+    void                  *ctx;
+    uint32_t               rate;    /* 硬件固定的采样率（Hz） */
+    uint8_t                buffers; /* 轮流播放的缓冲数：填入的声音在 buffers 次回调后播完 */
+} bsp_audio_t;
+
+/** 无喇叭板卡返回 NULL。 */
+bsp_audio_t *bsp_audio_get(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* EINK_BSP_AUDIO_H */
+```
 
 ---
 

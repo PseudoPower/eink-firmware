@@ -1,3 +1,4 @@
+#include "bsp_audio.h"
 #include "bsp_display.h"
 #include "bsp_frontlight.h"
 #include "bsp_input.h"
@@ -37,5 +38,9 @@ EINK_BSP_WEAK bsp_frontlight_t *bsp_frontlight_get(void) {
 }
 
 EINK_BSP_WEAK bsp_storage_t *bsp_storage_get(void) {
+    return NULL;
+}
+
+EINK_BSP_WEAK bsp_audio_t *bsp_audio_get(void) {
     return NULL;
 }

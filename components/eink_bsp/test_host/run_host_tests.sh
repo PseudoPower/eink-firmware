@@ -57,9 +57,10 @@ SAN_FLAGS=(
     -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
 )
 
-echo "==> [1/3] Checking 7 public BSP headers in pure Host C11 and C++20 (-U ESP_PLATFORM)"
+echo "==> [1/3] Checking 8 public BSP headers in pure Host C11 and C++20 (-U ESP_PLATFORM)"
 HEADERS=(
     bsp_types.h
+    bsp_audio.h
     bsp_profile.h
     bsp_display.h
     bsp_input.h

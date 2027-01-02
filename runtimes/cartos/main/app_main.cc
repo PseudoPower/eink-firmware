@@ -95,6 +95,18 @@ static void EndRefresh(void* held) {
     RemoteNoteRefresh(false);
 }
 
+// 解码与 I2S 需要稳定的时钟，播放期间不降频。
+static bool BeginPlaying(void*) {
+    PowerPolicy::GetInstance().Acquire(PowerNeed::LocalPlayback);
+    ESP_LOGI(TAG, "speaker on");
+    return true;
+}
+
+static void EndPlaying(void*) {
+    PowerPolicy::GetInstance().Release(PowerNeed::LocalPlayback);
+    ESP_LOGI(TAG, "speaker off");
+}
+
 static void ReadSupply(void*, cart_power_state_t* out) {
     int level = 0;
     bool charging = false, discharging = false;
@@ -202,6 +214,7 @@ extern "C" void app_main(void) {
         .font = rom_font ? rom_font->data : nullptr,
         .font_size = rom_font ? rom_font->size : 0,
         .refreshing = {BeginRefresh, EndRefresh, &refreshing},
+        .playing = {BeginPlaying, EndPlaying, nullptr},
         .read_supply = ReadSupply,
         .load = LoadSetting,
         .save = SaveSetting,
