@@ -81,6 +81,15 @@ static void Run(const char* line) {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
         Touch(x2, y2, false);
+    } else if (sscanf(line, "h %d %d %d %d", &x, &y, &x2, &y2) == 4) {
+        Touch(x, y, true);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        for (int i = 1; i <= 10; ++i) {
+            Touch(x + (x2 - x) * i / 10, y + (y2 - y) * i / 10, true);
+            vTaskDelay(pdMS_TO_TICKS(40));
+        }
+        vTaskDelay(pdMS_TO_TICKS(300));
+        Touch(x2, y2, false);
     } else if (sscanf(line, "k %c", &key) == 1) {
         const InputKey id = key == 'u' ? InputKeyVolumeUp : key == 'd' ? InputKeyVolumeDown : InputKeyBoot;
         InputPostEvent(id, InputPressDown);

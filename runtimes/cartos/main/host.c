@@ -176,7 +176,8 @@ static void start_panel(void)
 static cart_font_cfg_t font_cfg(void)
 {
     return d.cfg.font
-        ? (cart_font_cfg_t){.data = d.cfg.font, .size = d.cfg.font_size, .cache_bytes = FONT_CACHE}
+        ? (cart_font_cfg_t){.data = d.cfg.font, .size = d.cfg.font_size, .cache_bytes = FONT_CACHE,
+                            .more = font_start, .more_size = (size_t)(font_end - font_start)} /* 缺的字从自带字体取 */
         : (cart_font_cfg_t){.data = font_start, .size = (size_t)(font_end - font_start), .cache_bytes = FONT_CACHE};
 }
 
