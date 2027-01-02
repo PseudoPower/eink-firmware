@@ -43,3 +43,9 @@ uint8_t Vibration_GetIntensity();
  * @note 扩展引脚输出异步交付到独立任务；尚未开始的重复请求只保留最新档位。
  */
 void Vibration_PulseFeedback(uint8_t level);
+
+/**
+ * @brief 按强度一至三震动指定毫秒，并保留该强度
+ * @note 扩展引脚输出异步交付到独立任务；尚未开始的请求只保留最新一次。
+ */
+void Vibration_PulseAt(uint8_t intensity, uint16_t duration_ms);

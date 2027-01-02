@@ -83,6 +83,18 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 
 按键表在 CartOS 仓库的 `hosts/common/paper_keys.c`，各机型有哪些键取自 `eink_bsp` 的 `key_mask`。
 
+### 震动
+
+有作用的键按下时震一下，长按生效时再震一下，连续调音量时不再震；点按屏幕不震，待机时和电源键不震。“设置 → 按键震动”有关、弱、中、强，默认中，换档时按新档震一下。存在 NVS 的 `cartos` 命名空间，键名 `s8`。
+
+| 档位 | 强度 | 时长 |
+| --- | --- | --- |
+| 弱 | 1，占空比 70% | 35 ms |
+| 中 | 2，占空比 90% | 50 ms |
+| 强 | 3，一直通电 | 70 ms |
+
+要调整，改 CartOS 仓库 `hosts/common/paper_keys.c` 中的 `paper_buzz`；强度对应的占空比在 `main/boards/common/haptics/vibration.cc`。397 的马达只有开和关，各档只差时长。震动由马达任务执行，不占用主任务；进入待机、关机和重启前先停下。
+
 ## 存储卡
 
 | 内容 | 位置 |

@@ -14,6 +14,7 @@
 #include <nvs_flash.h>
 #include "board.h"
 #include "boards/common/display/frontlight.h"
+#include "boards/common/haptics/vibration.h"
 #include "boards/common/input/input.h"
 #include "boards/common/power/battery_gauge/battery_gauge.h"
 #include "boards/common/power/power_hw.h"
@@ -159,6 +160,14 @@ static bool LoadSetting(void*, uint32_t id, uint32_t* out) {
     const int32_t value = settings.GetInt(SettingKey(id), -1);
     *out = static_cast<uint32_t>(value);
     return value >= 0;
+}
+
+static void Buzz(void*, uint8_t strength, uint16_t ms) {
+    if (ms == 0) {
+        Vibration_Set(false);
+    } else {
+        Vibration_PulseAt(strength, ms);
+    }
 }
 
 static void ApplySetting(void*, uint32_t id, uint32_t value) {
@@ -317,6 +326,7 @@ extern "C" void app_main(void) {
         .save_full = SaveFull,
         .load_keys = LoadKeys,
         .save_keys = SaveKeys,
+        .buzz = Buzz,
         .card_root = SD_MOUNT_POINT,
         .lend_card = CardLend,
         .take_back_card = CardTakeBack,

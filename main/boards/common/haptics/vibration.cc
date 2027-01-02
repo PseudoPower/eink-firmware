@@ -20,7 +20,7 @@ static VibrationConfig s_config{};
 static esp_timer_handle_t s_pulse_timer = nullptr;
 static esp_timer_handle_t s_pwm_timer = nullptr;
 static TaskHandle_t s_worker = nullptr;
-static std::atomic<uint32_t> s_pending_feedback{0}; // 零表示无请求，1..3 对应反馈档位
+static std::atomic<uint32_t> s_pending_feedback{0}; // 零表示无请求，低 16 位为毫秒，其上为强度，强度零沿用当前值
 static int64_t s_drive_started_us = 0;
 static int64_t s_pulse_until = 0;
 static uint32_t s_pulse_id = 0; // 在同一驱动锁下分配，区分应用脉冲与后续系统反馈
@@ -157,13 +157,16 @@ static void PwmTick(void*) {
 }
 
 static void StartFeedback(void*) {
+    // 取出请求与启动在同一把锁内，Vibration_Set(false) 返回后不会再有旧请求启动。
     std::lock_guard<std::recursive_mutex> lock(s_mutex);
     const uint32_t pending = s_pending_feedback.exchange(0, std::memory_order_acq_rel);
     if (!pending) {
         return;
     }
-    const unsigned level = static_cast<unsigned>(pending - 1u);
-    Vibration_PulseFor(s_config.feedback_pulse_ms[level]);
+    if (pending >> 16 && !s_continuous) {
+        s_intensity = static_cast<uint8_t>(pending >> 16);
+    }
+    Vibration_PulseFor(static_cast<int>(pending & 0xffffu));
 }
 
 static void VibrationWorker(void*) {
@@ -328,16 +331,23 @@ uint8_t Vibration_GetIntensity() {
     return s_intensity;
 }
 
-void Vibration_PulseFeedback(uint8_t level) {
-    if (!s_initialized.load(std::memory_order_acquire)) {
-        return;
-    }
-    level = level <= 2 ? level : 0;
+static void RequestFeedback(uint32_t intensity, uint32_t duration_ms) {
+    s_pending_feedback.store(intensity << 16 | duration_ms, std::memory_order_release);
     if (s_worker) {
-        s_pending_feedback.store(level + 1u, std::memory_order_release);
         xTaskNotify(s_worker, kFeedbackReady, eSetBits);
-        return;
+    } else {
+        StartFeedback(nullptr);
     }
-    std::lock_guard<std::recursive_mutex> lock(s_mutex);
-    Vibration_PulseFor(s_config.feedback_pulse_ms[level]);
+}
+
+void Vibration_PulseFeedback(uint8_t level) {
+    if (s_initialized.load(std::memory_order_acquire)) {
+        RequestFeedback(0, static_cast<uint16_t>(s_config.feedback_pulse_ms[level <= 2 ? level : 0]));
+    }
+}
+
+void Vibration_PulseAt(uint8_t intensity, uint16_t duration_ms) {
+    if (s_initialized.load(std::memory_order_acquire) && intensity && duration_ms) {
+        RequestFeedback(intensity > 3 ? 3 : intensity, duration_ms);
+    }
 }

@@ -25,6 +25,7 @@ typedef struct {
     void (*save_full)(void* ctx, const char* app_id, bool on);
     size_t (*load_keys)(void* ctx, uint8_t* buf, size_t cap); /* 用户改过的按键，没有时返回 0 */
     void (*save_keys)(void* ctx, const uint8_t* buf, size_t size);
+    void (*buzz)(void* ctx, uint8_t strength, uint16_t ms); /* 马达以强度 1 至 3 震动，立即返回；ms 为 0 时停下 */
     const char* card_root;    /* 存储卡挂载后的位置 */
     bool (*lend_card)(void); /* 把存储卡交给电脑，此时没有打开的文件；失败时仍在本机 */
     void (*take_back_card)(void); /* 之后会重启 */

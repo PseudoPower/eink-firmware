@@ -383,6 +383,25 @@ static uint64_t unix_s(void)
 /* 划线与笔记的标识。 */
 static void random_id(uint8_t *out, size_t n) { esp_fill_random(out, n); }
 
+/* ---- 按键震动：何时震由 mod_keys 决定，各档的值在 paper_keys.c ---- */
+
+static void buzz(uint32_t level)
+{
+    if (level != 0u && level < PAPER_BUZZES) d.cfg.buzz(NULL, paper_buzz[level].strength, paper_buzz[level].ms);
+}
+
+static void felt(void *ctx)
+{
+    (void)ctx;
+    buzz(mod_settings_get(d.settings, CART_SETTING_HAPTIC));
+}
+
+static void apply_setting(void *ctx, uint32_t id, uint32_t value)
+{
+    if (id != CART_SETTING_HAPTIC) d.cfg.apply(ctx, id, value);
+    else if (d.settings) buzz(value); /* 换档时震一下供比较，启动时不震 */
+}
+
 /* 见“输入”一节。 */
 static const char *scene(void *ctx);
 static void act(void *ctx, uint32_t action);
@@ -392,7 +411,7 @@ static void create_keys(const cart_sys_hal_t *sys)
     const mod_keys_cfg_t cfg = {
         .sys = sys, .device = &paper_keys, .missing = paper_keys_missing(d.cfg.board->key_mask),
         .changeable = HOST_KEYS, .light = bsp_has_cap(BSP_CAP_FRONTLIGHT), .scenes = cart_source_scenes(&d.source),
-        .scene = scene, .act = act, .load = d.cfg.load_keys, .save = d.cfg.save_keys
+        .scene = scene, .act = act, .felt = felt, .load = d.cfg.load_keys, .save = d.cfg.save_keys
     };
     must(mod_keys_create(&cfg, &d.keys), "keys");
 }
@@ -428,8 +447,9 @@ static void create_modules(void)
     must(mod_audio_create(&audio, &d.audio), "audio");
 
     const mod_settings_cfg_t settings = {
-        .sys = &sys, .load = d.cfg.load, .save = d.cfg.save, .apply = d.cfg.apply,
+        .sys = &sys, .load = d.cfg.load, .save = d.cfg.save, .apply = apply_setting,
         .offered = 1u << CART_SETTING_SLEEP |
+                   (bsp_has_cap(BSP_CAP_HAPTIC) ? 1u << CART_SETTING_HAPTIC : 0u) |
                    (bsp_has_cap(BSP_CAP_FRONTLIGHT) ? 1u << CART_SETTING_LIGHT : 0u) |
                    (bsp_has_cap(BSP_CAP_FRONTLIGHT_WARM) ? 1u << CART_SETTING_WARMTH : 0u)
     };
@@ -695,6 +715,7 @@ void host_suspend(void)
     if (d.speaker) (void)cart_speaker_rest(d.speaker, true);
     d.suspended = true;
     mod_keys_cancel(d.keys);
+    d.cfg.buzz(NULL, 0u, 0u);
 }
 
 void host_resume(void)
@@ -759,7 +780,10 @@ uint32_t host_step(void)
 {
     uint32_t wait = UINT32_MAX;
     if (d.restart_at != 0) {
-        if ((host_settled() && host_panel_ready()) || now_ms() >= d.restart_at) esp_restart();
+        if ((host_settled() && host_panel_ready()) || now_ms() >= d.restart_at) {
+            d.cfg.buzz(NULL, 0u, 0u); /* 引脚的电平会留到重启之后 */
+            esp_restart();
+        }
         wait = 50u;
     }
     read_input();
