@@ -57,6 +57,7 @@
 
 // 控制口输出包含屏幕电源、马达、功放及可选音频选路，其他位保留为输入。
 #define CFG_P0_PMIC_OUT_MASK (CFG_PIN_VCOM_CTRL | CFG_PIN_PWRUP | CFG_PIN_WAKEUP)
+#define TPS_ANSWER_TIMEOUT_US 200000
 #define CFG_P0_BASE_OUT_MASK (CFG_P0_PMIC_OUT_MASK | CFG_PIN_MOTOR | CFG_PIN_PA_EN | CFG_PIN_CAM_SCR)
 
 /* Port1：TP_RST/P14/关机脉冲为输出；P16=RTC_INT 等为输入 */
@@ -312,6 +313,26 @@ static esp_err_t output_update(int port, uint8_t mask, uint8_t value) {
 // 保持单一日志调用点，避免 LTO 将日志展开到每个失败出口。
 static esp_err_t __attribute__((noinline)) panel_power_error(const char* stage, esp_err_t err) {
     ESP_LOGE(TAG, "PMIC stage=%s err=0x%x", stage, (unsigned)err);
+    return err;
+}
+
+// 每核的周期计数不同，esp_rom_delay_us 中途换核会提前结束，这里按 esp_timer 计时。
+static void wait_at_least_us(int64_t us) {
+    const int64_t start = esp_timer_get_time();
+    while (esp_timer_get_time() - start < us) {
+        esp_rom_delay_us(10);
+    }
+}
+
+// 电源轨刚关时芯片仍在放电，要到 WAKEUP 拉低约 250ms 后才应答，因此等到应答为止。
+static esp_err_t tps_wait_awake(void) {
+    const int64_t start = esp_timer_get_time();
+    wait_at_least_us(BSP_EPD_TPS_WAKEUP_DELAY_US);
+    esp_err_t err = tps_probe(s_ioexp_port);
+    while (err != ESP_OK && esp_timer_get_time() - start < TPS_ANSWER_TIMEOUT_US) {
+        vTaskDelay(1);
+        err = tps_probe(s_ioexp_port);
+    }
     return err;
 }
 
@@ -982,7 +1003,7 @@ static esp_err_t detect_panel_pmic(void) {
     if (err != ESP_OK) {
         return panel_power_error("tps_wake", err);
     }
-    esp_rom_delay_us(BSP_EPD_TPS_WAKEUP_DELAY_US);
+    wait_at_least_us(BSP_EPD_TPS_WAKEUP_DELAY_US);
     err = tps_probe(s_ioexp_port);
     if (err == ESP_OK) {
         uint8_t revid = 0;
@@ -1001,7 +1022,7 @@ static esp_err_t detect_panel_pmic(void) {
         if (err != ESP_OK) {
             return panel_power_error("sy_detect_enable", err);
         }
-        esp_rom_delay_us(BSP_EPD_SY_ENABLE_DELAY_MS * 1000);
+        wait_at_least_us(BSP_EPD_SY_ENABLE_DELAY_MS * 1000);
         err = sy7636a_probe(s_ioexp_port);
         if (err != ESP_OK) {
             return panel_power_error("sy_probe", err);
@@ -1027,7 +1048,7 @@ static bool sy7636a_poweron(void) {
         panel_power_error("sy_enable", err);
         return false;
     }
-    esp_rom_delay_us(BSP_EPD_SY_ENABLE_DELAY_MS * 1000);
+    wait_at_least_us(BSP_EPD_SY_ENABLE_DELAY_MS * 1000);
     if (sy7636a_configure(s_ioexp_port, vcom) != ESP_OK) {
         return false;
     }
@@ -1103,11 +1124,8 @@ static void epd_board_poweron_once(epd_ctrl_state_t* state) {
     if (set_ctrl_with_pmic(state, &mask, CFG_P0_PMIC_OUT_MASK, CFG_PIN_WAKEUP) != ESP_OK) {
         return;
     }
-    // 等待板级配置指定的 TPS 唤醒时间，再访问寄存器。
-    esp_rom_delay_us(BSP_EPD_TPS_WAKEUP_DELAY_US);
-
-    esp_err_t probe = ESP_FAIL;
-    probe = tps_probe(s_ioexp_port);
+    // 至少等板级配置指定的 TPS 唤醒时间，应答后再访问寄存器。
+    const esp_err_t probe = tps_wait_awake();
     if (probe != ESP_OK) {
         panel_power_error("tps_probe", probe);
         return;
@@ -1248,7 +1266,7 @@ static void epd_board_poweroff(epd_ctrl_state_t* state) {
     state->ep_mode = false;
     epd_board_set_ctrl(state, &mask);
     // E0470A14-AF 6.1: XOE LOW must precede VPOS/VNEG OFF by >=12us.
-    esp_rom_delay_us(12);
+    wait_at_least_us(12);
     if (s_sy_awake || s_pmic_type == EPD_PMIC_SY7636A) {
         sy7636a_enter_sleep();
         return;
