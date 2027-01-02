@@ -28,6 +28,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 
@@ -290,6 +291,9 @@ static uint64_t unix_s(void)
     return t >= 1735689600 ? (uint64_t)t : 0u;
 }
 
+/* 划线与笔记的标识。 */
+static void random_id(uint8_t *out, size_t n) { esp_fill_random(out, n); }
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
@@ -304,7 +308,7 @@ static void create_modules(void)
     mod_ibreader_cfg_t reader = {
         .sys = &reading, .files = cart_esp32_files_interface(&d.books), .font = d.font, .two_tone = true,
         .store = cart_esp32_store_interface(&d.books), .dirs = cart_esp32_dirs_interface(&d.books),
-        .notify = {cart_esp32_worker_notify, &d.layout}, .unix_s = unix_s, .doc_bytes = KIB(1024)
+        .notify = {cart_esp32_worker_notify, &d.layout}, .unix_s = unix_s, .random = random_id, .doc_bytes = KIB(1024)
     };
     if (d.cfg.device_id) memcpy(reader.device_id, d.cfg.device_id, sizeof(reader.device_id));
     must(mod_ibreader_create(&reader, &d.reader), "reader");

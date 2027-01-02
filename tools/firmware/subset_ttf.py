@@ -33,6 +33,7 @@ def common_symbols() -> set[int]:
     for a, b in (
         (0x0020, 0x007E),  # ASCII
         (0x00A0, 0x024F),  # Latin-1 & Extended
+        (0x0250, 0x02AF),  # IPA, for the phonetics of a dictionary
         (0x0370, 0x03FF),  # Greek
         (0x2000, 0x206F),  # General Punctuation
         (0x2100, 0x21FF),  # Letterlike, Number Forms, Arrows

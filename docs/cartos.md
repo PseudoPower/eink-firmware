@@ -80,6 +80,8 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 | 书、歌 | 卡上任何目录，在阅读和音乐中逐级选择。有 `books` 目录时，阅读从那里开始。阅读打开 `.epub` 和 `.ikb` |
 | 转换后的 EPUB | `.cartos/books`。第一次打开时逐章转换，全部完成后合并成一个 `.ikb`。删掉后下次打开会重新转换 |
 | 每本书读到哪里 | `cartos/user/<书籍标识>.ikp`。停止翻页 5 秒后写入，换章、关书、休眠和借出存储卡之前立即写入。按书的内容识别，改名不影响；书重新转换后按原文片段找回。删掉后从头打开。阅读和音乐的列表不显示根目录的 `cartos` |
+| 划线、笔记、书签 | `cartos/user/<书籍标识>.ikn`。按住文字后拖动来选择 |
+| 生词注释 | 词典放在 `cartos/dict/en-zh.ikd`，用 inkbook 的 `ecdict2ikd` 生成；没有它就没有注释和查词。认识的词记在 `cartos/user` |
 | 应用 | `apps/*.cart` |
 
 ## 刷新与联调
@@ -90,4 +92,4 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 
 ## 尚未提供
 
-网络、模拟 U 盘、前光调节、声音。前光沿用旧固件保存的亮度与色温。音乐应用可以操作，但没有声音。
+网络，因此也没有微信读书。桌面版已有微信读书，见 `external/cartos` 的 README。
