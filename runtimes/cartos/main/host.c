@@ -672,6 +672,9 @@ static void tick_status(void)
     char name[96];
     mod_audio_name(d.audio, name, sizeof(name));
     cart_ui_lvgl_playing(d.ui, name);
+#if HOST_NETWORK
+    cart_ui_lvgl_network(d.ui, mod_wifi_connected(&d.wifi) ? CART_UI_LVGL_ONLINE : CART_UI_LVGL_OFFLINE);
+#endif
     struct tm t;
     const time_t now = time(NULL);
     const bool known = localtime_r(&now, &t) && t.tm_year >= 125; /* 2025 年起 */
