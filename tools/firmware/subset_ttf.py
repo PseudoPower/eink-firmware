@@ -68,6 +68,8 @@ def preset_codepoints(name: str) -> set[int]:
     gb2312 = codec_charset("gb2312", range(0xA1, 0xF8), range(0xA1, 0xFF))
     if name == "gb2312":
         return gb2312 | syms
+    if name == "gb2312-level1":  # the 3755 characters in everyday use
+        return codec_charset("gb2312", range(0xB0, 0xD8), range(0xA1, 0xFF)) | syms
     if name == "gb2312-big5":
         big5 = codec_charset("big5", range(0xA1, 0xFA), list(range(0x40, 0x7F)) + list(range(0xA1, 0xFF)))
         return gb2312 | big5 | syms
@@ -406,9 +408,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Input .ttf font file")
     parser.add_argument("-o", "--output", type=Path, help="Output subsetted .ttf path")
-    parser.add_argument("--preset", choices=("gb2312", "gb2312-big5", "basic-cjk", "none"), default="gb2312-big5",
+    parser.add_argument("--preset", choices=("gb2312", "gb2312-level1", "gb2312-big5", "basic-cjk", "none"), default="gb2312-big5",
                         help="Character subset preset (default: gb2312-big5; use 'none' to only pack --rom-out)")
     parser.add_argument("--extra-chars", default="", help="Additional characters to include in the subset")
+    parser.add_argument("--chars-from", type=Path, nargs="+", default=[], metavar="FILE",
+                        help="Also include every character that occurs in these UTF-8 files, such as sources")
     parser.add_argument("--keep-hinting", action="store_true", help="Keep TrueType hinting instructions")
     parser.add_argument("--rom-out", type=Path, help="Also write an MRFONT1 image ready to flash at 0x600000")
     args = parser.parse_args()
@@ -419,6 +423,8 @@ def main():
         print(f"Pass-through {args.input.name}: {len(result):,} bytes ({len(result)/1048576:.2f} MiB)")
     else:
         cps = preset_codepoints(args.preset) | {ord(c) for c in args.extra_chars}
+        for path in args.chars_from:
+            cps |= {ord(c) for c in path.read_text(encoding="utf-8") if ord(c) > 0x7F}
         result, n_cps, n_gids = subset_ttf(src, cps, strip_hinting=not args.keep_hinting)
         print(f"Subset {args.input.name} ({args.preset}, strip_hinting={not args.keep_hinting}): "
               f"{n_cps} codepoints, {n_gids} glyphs -> {len(result):,} bytes ({len(result)/1048576:.2f} MiB)")

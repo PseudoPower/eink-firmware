@@ -4,6 +4,13 @@ set(_requires
     app_update driver efuse esp_adc esp_driver_gpio esp_driver_i2c esp_driver_ledc esp_driver_rmt
     esp_driver_sdmmc esp_driver_uart esp_driver_usb_serial_jtag esp_event esp_hw_support esp_lcd esp_mm
     esp_netif esp_partition esp_pm esp_psram esp_timer espcoredump fatfs freertos log nvs_flash sdmmc spi_flash)
+# 无线网络与微信读书只在 470 上：397 的应用槽放不下。
+idf_build_get_property(_bsp BSP_BOARD)
+set(_network OFF)
+if(_bsp STREQUAL "metalio_eink4_plus")
+    set(_network ON)
+    list(APPEND _requires esp-wifi-connect esp_wifi libweread lwip)
+endif()
 if(CMAKE_BUILD_EARLY_EXPANSION)
     idf_component_register(REQUIRES ${_requires})
     return()
@@ -76,14 +83,25 @@ list(TRANSFORM _includes PREPEND "${_fw}/")
 if(CONFIG_EINK_CARTOS_REMOTE)
     set(_remote remote.cc)
 endif()
+if(_network)
+    set(_radio network.cc weread_net.cc)
+else()
+    set(_radio left_out/no_network.cc)
+    set(_stubs left_out)
+endif()
 idf_component_register(
-    SRCS ${_remote} app_main.cc ${_board} boot_slot.cc card_lending.cc embedded.S hooks.cc host.c left_out/left_out.cc ${_shared}
-    INCLUDE_DIRS . left_out "${CMAKE_CURRENT_BINARY_DIR}/generated" "${_fw}" ${_includes}
+    SRCS ${_remote} ${_radio} app_main.cc ${_board} boot_slot.cc card_lending.cc embedded.S hooks.cc host.c left_out/left_out.cc ${_shared}
+    INCLUDE_DIRS . ${_stubs} "${CMAKE_CURRENT_BINARY_DIR}/generated" "${_fw}" ${_includes}
     REQUIRES ${_requires})
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     BOARD_TYPE="${_board_type}" BOARD_NAME="${CMAKE_PROJECT_NAME}"
     # 何时休眠由 CartOS 的设置决定，电源策略自己的计时在此关闭（七天）。
-    BOARD_IDLE_TO_STANDBY_SECONDS=604800)
+    BOARD_IDLE_TO_STANDBY_SECONDS=604800
+    HOST_NETWORK=$<BOOL:${_network}>)
+if(_network)
+    idf_component_get_property(_wifi_connect esp-wifi-connect COMPONENT_LIB)
+    target_include_directories(${_wifi_connect} PRIVATE "${_fw}/boards/${_board_type}")
+endif()
 set_source_files_properties(host.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-Wshadow")
 
 # 与 main/CMakeLists.txt 共用包装清单：所有文件与 NVS 操作都要能在待机前排空。
@@ -104,13 +122,22 @@ if(CONFIG_FATFS_CODEPAGE_936)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ff_uni2oem" "-Wl,--wrap=ff_oem2uni" "-Wl,--undefined=__wrap_ff_uni2oem")
 endif()
 
-# 界面字体：霞鹜臻楷（OFL）的简体子集。卡带里的文字多于此范围时，由阅读应用自己的字体显示。
+# 界面字体：霞鹜臻楷（OFL）的简体子集。470 的应用槽要放下无线网络，只留常用字和界面、应用自己用到的字，
+# 其余的字由 user_font 分区中的字体显示；没有写入字体时显示为方框。
 set(_font "${CMAKE_CURRENT_BINARY_DIR}/ui_font.ttf")
 set(_font_source "${FW_ROOT}/tools/ttf-fonts/霞鹜臻楷.ttf")
 set(_font_tool "${FW_ROOT}/tools/firmware/subset_ttf.py")
+set(_font_set --preset gb2312)
+set(_font_texts)
+if(_network)
+    file(GLOB _font_texts CONFIGURE_DEPENDS "${CARTOS_DIR}/apps/*/*.[chj]*" "${CARTOS_DIR}/modules/*/*.[ch]"
+        "${CARTOS_DIR}/sdk/*/*.[ch]" "${CMAKE_CURRENT_LIST_DIR}/*.c*")
+    list(FILTER _font_texts EXCLUDE REGEX "/modules/(mod_audio|ui_lvgl/conf)/")
+    set(_font_set --preset gb2312-level1 --chars-from ${_font_texts})
+endif()
 add_custom_command(OUTPUT "${_font}"
-    COMMAND ${PYTHON} "${_font_tool}" "${_font_source}" --preset gb2312 -o "${_font}"
-    DEPENDS "${_font_source}" "${_font_tool}" VERBATIM)
+    COMMAND ${PYTHON} "${_font_tool}" "${_font_source}" -o "${_font}" ${_font_set}
+    DEPENDS "${_font_source}" "${_font_tool}" ${_font_texts} VERBATIM)
 
 # 桌面是一个 .cart，由 CartOS 仓库的规则编译。
 find_package(Python3 COMPONENTS Interpreter REQUIRED)

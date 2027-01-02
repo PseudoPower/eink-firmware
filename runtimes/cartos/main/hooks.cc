@@ -10,6 +10,9 @@
 #include "host.h"
 #include "infra/storage/sd_paths.h"
 #include "runtime.h"
+#if HOST_NETWORK
+#include "network.h"
+#endif
 #include "sysmgmt/power/policy/power_policy.h"
 #include "sysmgmt/power/power_lifecycle.h"
 #include "sysmgmt/runtime_hooks.h"
@@ -115,6 +118,21 @@ static bool FreezePanel() {
     return true;
 }
 
+// 先让网络任务放手，请求才会很快结束。
+static void PauseActivities() {
+#if HOST_NETWORK
+    NetworkSuspend();
+#endif
+    host_suspend();
+}
+
+static void ResumeActivities() {
+#if HOST_NETWORK
+    NetworkResume();
+#endif
+    host_resume();
+}
+
 /* ---- 关机：由关机任务调用，画面由主任务画 ---- */
 
 static std::atomic<bool> s_farewell{false};
@@ -122,7 +140,7 @@ static std::atomic<bool> s_farewell{false};
 static bool PaintFarewell(const char* text) {
     if (!s_farewell.exchange(true)) {
         const auto show = [](void* arg) {
-            host_suspend();
+            PauseActivities();
             host_notice("已关机", static_cast<const char*>(arg));
         };
         if (!PostToMain(show, const_cast<char*>(text), true)) {
@@ -148,7 +166,7 @@ static RuntimeFrameStats FrameStats() {
 }
 
 const RuntimeLifecycleHooks& CartosRuntimeHooks() {
-    // 本版没有网络、配网与在线升级，相关入口不会被调用，仍须给出无害的结果。
+    // 配网与在线升级不在本固件中，网络由 network.cc 自己管理；相关入口不会被调用，仍须给出无害的结果。
     static const auto nothing = [] {};
     static const auto no = [] { return false; };
     static const RuntimeLifecycleHooks hooks = {
@@ -164,10 +182,10 @@ const RuntimeLifecycleHooks& CartosRuntimeHooks() {
 
         .on_stop_transfers = nothing,
         .on_prepare_standby = nothing,
-        .on_pause_activities = host_suspend,
+        .on_pause_activities = PauseActivities,
         .on_storage_closed = nothing,
         .on_standby_dismissed = RuntimeLookForCard,
-        .on_resume_activities = host_resume,
+        .on_resume_activities = ResumeActivities,
         .on_resume_views = nothing,
         .on_resume_finished = nothing,
 

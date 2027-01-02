@@ -23,6 +23,7 @@
 #include "cart_settings_v1.h"
 #include "host.h"
 #include "infra/network/time/ntp_server.h"
+#include "infra/storage/sd_paths.h"
 #include "infra/storage/settings.h"
 #include "remote.h"
 #include "runtime.h"
@@ -274,6 +275,7 @@ extern "C" void app_main(void) {
         .device_id = DeviceId(),
         .load_full = LoadFull,
         .save_full = SaveFull,
+        .card_root = SD_MOUNT_POINT,
         .lend_card = CardLend,
         .take_back_card = CardTakeBack,
         .look_for_card = RuntimeLookForCard,

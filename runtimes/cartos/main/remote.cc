@@ -1,4 +1,5 @@
 #include "remote.h"
+#include "runtime.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <freertos/task.h>
 #include "boards/common/input/input.h"
 #include "bsp_display.h"
+#include "sysmgmt/runtime_hooks.h"
 
 static constexpr const char* TAG = "Remote";
 static std::atomic<int64_t> s_input_us{0};
@@ -98,6 +100,8 @@ static void Run(const char* line) {
         InputPostEvent(id, InputClick);
     } else if (sscanf(line, "z %d", &x) == 1) {
         vTaskDelay(pdMS_TO_TICKS(x));  // 串口被 U 盘占用前先排好后面的操作
+    } else if (line[0] == 'p') {
+        CartosRuntimeHooks().post_to_ui([](void*) { RuntimeEnterStandby(); }, nullptr, true);
     } else if (line[0] == 's') {
         SendPicture();
     }

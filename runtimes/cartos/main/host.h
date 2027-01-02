@@ -23,6 +23,7 @@ typedef struct {
     const uint8_t* device_id; /* 16 字节，随机且不变，写入阅读进度；NULL 为没有 */
     bool (*load_full)(void* ctx, const char* app_id, bool* on); /* 用户为应用选的全屏，没选过时返回 false */
     void (*save_full)(void* ctx, const char* app_id, bool on);
+    const char* card_root;    /* 存储卡挂载后的位置 */
     bool (*lend_card)(void); /* 把存储卡交给电脑，此时没有打开的文件；失败时仍在本机 */
     void (*take_back_card)(void); /* 之后会重启 */
     void (*look_for_card)(void);  /* 重新调用 host_card */

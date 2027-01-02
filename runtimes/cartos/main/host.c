@@ -25,6 +25,14 @@
 #include "settings_manifest.h"
 #include "static_loader.h"
 #include "usb_disk.h"
+#if HOST_NETWORK
+#include "cart_weread_v1.h"
+#include "mod_weread.h"
+#include "mod_wifi.h"
+#include "network.h"
+#include "weread_manifest.h"
+#include "weread_net.h"
+#endif
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -41,10 +49,12 @@
 #define READER       "inkbook_reader"
 #define PLAYER       "music"
 #define LENDER       "disk"
+#define WEREAD       "weread"
 #define SERVICES     9u
 #define FONT_CACHE   KIB(256)
 #define LAYOUT_STACK KIB(24)
 #define AUDIO_STACK  KIB(24)
+#define WEREAD_STACK KIB(20) /* TLS 握手与整理章节 */
 #define CLEAR_EVERY  10u /* 攒够后等下一次操作才清残影 */
 #define CARTS        32u /* 存储卡上的应用数上限 */
 #define UI_PRIORITY  4u /* 高于 layout */
@@ -61,13 +71,17 @@ extern const cart_app_entry_t app_disk;
 extern const cart_app_entry_t app_inkbook_reader;
 extern const cart_app_entry_t app_music;
 extern const cart_app_entry_t app_settings;
+extern const cart_app_entry_t app_weread;
 static const cart_static_app_t apps[] = {
     {READER, inkbook_reader_name, &inkbook_reader_manifest, &app_inkbook_reader, true, inkbook_reader_icon},
+#if HOST_NETWORK
+    {WEREAD, weread_name, &weread_manifest, &app_weread, true, weread_icon},
+#endif
     {PLAYER, music_name, &music_manifest, &app_music, true, music_icon},
     {LENDER, disk_name, &disk_manifest, &app_disk, true, disk_icon},
     {"settings", settings_name, &settings_manifest, &app_settings, true, settings_icon}
 };
-static const cart_registry_t registry = {apps, 4u};
+static const cart_registry_t registry = {apps, sizeof(apps) / sizeof(apps[0])};
 
 static struct {
     host_cfg_t           cfg;
@@ -91,6 +105,15 @@ static struct {
     mod_settings_t      *settings;
     mod_timer_t         *timer;
     mod_power_t          power;
+#if HOST_NETWORK
+    cart_esp32_hal_t     weread_hal;
+    cart_esp32_worker_t  fetch;
+    cart_esp32_files_t   shelf;
+    mod_weread_t        *weread;
+    cart_service_t       weread_service;
+    mod_wifi_t           wifi;
+    bool                 fetch_paused;
+#endif
     cart_power_state_t   supply; /* 正在显示的 */
     cart_native_runner_t runner;
     cart_rv32vm_runner_t vm_runner;
@@ -125,6 +148,10 @@ static bool authorize(void *ctx, const char *app_id, const char *service, uint16
 {
     (void)ctx;
     (void)version;
+#if HOST_NETWORK
+    if (strcmp(service, CART_WIFI_SERVICE) == 0) return strcmp(app_id, "settings") == 0;
+    if (strcmp(service, CART_WEREAD_SERVICE) == 0) return strcmp(app_id, WEREAD) == 0;
+#endif
     if (strcmp(service, CART_FILES_SERVICE) == 0) return strcmp(app_id, PLAYER) == 0 || strcmp(app_id, READER) == 0;
     return strcmp(service, CART_DISK_SERVICE) != 0 || strcmp(app_id, LENDER) == 0;
 }
@@ -202,6 +229,57 @@ static void charge_font(void)
     must(cart_mem_commit(cart_host_memory(d.host), d.font_ticket, bytes), "font memory");
 }
 
+/* ---- 微信读书：自己的任务、文件与锁，也只在 470 上 ---- */
+
+#if HOST_NETWORK
+static bool weread_picture(void *ctx, const uint8_t *data, size_t len, uint16_t max, uint8_t *grey, uint16_t *side)
+{
+    (void)ctx;
+    return mod_ibreader_picture(d.reader, data, len, max, grey, side);
+}
+
+/* 先于阅读模块：它从这里取书。图片由阅读模块解码。 */
+static void create_weread(mod_ibreader_cfg_t *reader)
+{
+    const cart_sys_hal_t sys = large_heap(&d.weread_hal, d.task);
+    wr_hal_t net;
+    must(WereadNetCreate(&net) ? CART_OK : CART_ERR_NOMEM, "WeRead net");
+    const mod_weread_cfg_t cfg = {
+        .sys = &sys, .net = &net, .cancel = WereadNetCancel, .root = d.cfg.card_root,
+        .files = cart_esp32_files_interface(&d.shelf), .store = cart_esp32_store_interface(&d.shelf),
+        .notify = {cart_esp32_worker_notify, &d.fetch}, .picture = weread_picture
+    };
+    must(mod_weread_create(&cfg, &d.weread), "WeRead");
+    reader->books = mod_weread_books(d.weread);
+}
+
+static bool weread_busy(void) { return mod_weread_busy(d.weread); }
+static bool weread_still(void) { return d.fetch_paused; }
+static void weread_root(const char *root) { d.shelf.root = root; }
+
+/* 先结束请求，再等这一步做完。正在握手时等不到，由调用者决定是否继续。 */
+static void weread_hold(void)
+{
+    WereadNetHold(true);
+    d.fetch_paused = cart_esp32_worker_pause(&d.fetch, pdMS_TO_TICKS(PARK_MS));
+    if (d.fetch_paused) cart_esp32_files_suspend(&d.shelf);
+    else ESP_LOGW(TAG, "close: WeRead still at work");
+}
+
+static void weread_go_on(void)
+{
+    if (d.fetch_paused) cart_esp32_worker_resume(&d.fetch);
+    d.fetch_paused = false;
+    WereadNetHold(false);
+}
+#else
+static bool weread_busy(void) { return false; }
+static bool weread_still(void) { return true; }
+static void weread_root(const char *root) { (void)root; }
+static void weread_hold(void) { }
+static void weread_go_on(void) { }
+#endif
+
 /* ---- 停下读文件的任务，关闭文件 ---- */
 
 static void close_files(void)
@@ -209,6 +287,7 @@ static void close_files(void)
     const int64_t until = now_ms() + PARK_MS;
     while (!mod_audio_park(d.audio) && now_ms() < until) vTaskDelay(pdMS_TO_TICKS(10));
     (void)mod_audio_tick(d.audio);
+    weread_hold();
     mod_ibreader_hold(d.reader, true); /* 转换停在当前一步 */
     d.sound_paused = cart_esp32_worker_pause(&d.sound, pdMS_TO_TICKS(PARK_MS));
     d.layout_paused = cart_esp32_worker_pause(&d.layout, pdMS_TO_TICKS(PARK_MS));
@@ -227,6 +306,7 @@ static void resume_workers(void)
     if (d.layout_paused) cart_esp32_worker_resume(&d.layout);
     d.sound_paused = d.layout_paused = false;
     mod_ibreader_hold(d.reader, false);
+    weread_go_on();
 }
 
 /* ---- 借给电脑的存储卡 ---- */
@@ -247,8 +327,9 @@ static cart_err_t disk_lend(void *ctx)
 {
     (void)ctx;
     close_files();
-    if (d.sound_paused && d.layout_paused && d.cfg.lend_card()) {
+    if (d.sound_paused && d.layout_paused && weread_still() && d.cfg.lend_card()) {
         d.books.root = d.music.root = d.carts.root = NULL; /* 从此不再打开文件 */
+        weread_root(NULL);
         resume_workers();
         return CART_OK;
     }
@@ -312,6 +393,9 @@ static void create_modules(void)
         .notify = {cart_esp32_worker_notify, &d.layout}, .unix_s = unix_s, .random = random_id, .doc_bytes = KIB(1024)
     };
     if (d.cfg.device_id) memcpy(reader.device_id, d.cfg.device_id, sizeof(reader.device_id));
+#if HOST_NETWORK
+    create_weread(&reader);
+#endif
     must(mod_ibreader_create(&reader, &d.reader), "reader");
 
     const cart_sys_hal_t playing = large_heap(&d.audio_hal, NULL);
@@ -335,6 +419,10 @@ static void create_modules(void)
     mod_disk_init(&d.disk, &(mod_disk_port_t){.state = disk_state, .lend = disk_lend, .take_back = disk_take_back});
     mod_power_init(&d.power, &(mod_power_cfg_t){.sys = &sys, .read = d.cfg.read_supply});
     d.supply.percent = CART_POWER_NO_BATTERY;
+#if HOST_NETWORK
+    mod_wifi_init(&d.wifi, NetworkPort());
+    NetworkStart(wake_main, NULL);
+#endif
 }
 
 static void create_host(void)
@@ -376,11 +464,18 @@ static void create_host(void)
     const cart_service_t impls[] = {
         cart_ui_lvgl_service(d.ui), mod_timer_service(d.timer), mod_power_service(&d.power),
         mod_settings_service(d.settings), mod_ibreader_service(d.reader), mod_files_service(d.names),
-        mod_audio_service(d.audio), mod_disk_service(&d.disk)
+        mod_audio_service(d.audio), mod_disk_service(&d.disk),
+#if HOST_NETWORK
+        mod_wifi_service(&d.wifi)
+#endif
     };
     const size_t count = sizeof(impls) / sizeof(impls[0]);
     _Static_assert(sizeof(impls) / sizeof(impls[0]) <= SERVICES, "SERVICES");
     must(cart_profile_assemble(d.host, &cart_profile_paper, impls, count, d.service, SERVICES, NULL), "services");
+#if HOST_NETWORK
+    d.weread_service = mod_weread_service(d.weread);
+    must(cart_register_service(d.host, &d.weread_service, NULL), "WeRead service");
+#endif
     charge_font();
 }
 
@@ -398,6 +493,9 @@ void host_start(const host_cfg_t *cfg)
     create_host();
     must(cart_esp32_worker_start(&d.layout, "layout", LAYOUT_STACK, 3u, tskNO_AFFINITY, mod_ibreader_work, d.reader), "layout task");
     must(cart_esp32_worker_start(&d.sound, "audio", AUDIO_STACK, 10u, 1, mod_audio_work, d.audio), "audio task");
+#if HOST_NETWORK
+    must(cart_esp32_worker_start(&d.fetch, "weread", WEREAD_STACK, 3u, tskNO_AFFINITY, mod_weread_work, d.weread), "WeRead task");
+#endif
     must(cart_host_start(d.host, HOME, NULL, 0u), "desktop");
 }
 
@@ -435,6 +533,7 @@ void host_card(const host_card_t *card)
 {
     d.books.root = d.music.root = card ? card->files : NULL;
     d.carts.root = card ? card->apps : NULL;
+    weread_root(d.books.root);
     if (!card || d.source.ext) return;
     look_for_carts();
     /* 桌面只在启动时数应用。 */
@@ -553,7 +652,7 @@ static uint32_t tick_power(void)
 {
     const mod_power_rules_t rules = {
         .sleep_s = mod_settings_get(d.settings, CART_SETTING_SLEEP),
-        .busy = mod_audio_is_playing(d.audio) || host_card_lent() || mod_ibreader_busy(d.reader) /* 也在转换电子书时 */
+        .busy = mod_audio_is_playing(d.audio) || host_card_lent() || mod_ibreader_busy(d.reader) /* 也在转换电子书时 */ || weread_busy()
     };
     mod_power_due_t due;
     const uint32_t wait = mod_power_tick(&d.power, d.host, &rules, &due);
@@ -613,6 +712,9 @@ uint32_t host_step(void)
         }
     }
     if (mod_files_tick(d.names)) more = true;
+#if HOST_NETWORK
+    mod_wifi_tick(&d.wifi, d.host);
+#endif
     draw(&wait);
     const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power(),
                             mod_disk_tick(&d.disk, d.host),
@@ -637,4 +739,7 @@ void host_report(void)
              (unsigned)uxTaskGetStackHighWaterMark(d.layout.task), (unsigned)uxTaskGetStackHighWaterMark(d.sound.task),
              (unsigned)atomic_load(&d.eink.shown), (unsigned)atomic_load(&d.eink.failed), (unsigned)d.books.slowest_us,
              d.speaker ? (unsigned)atomic_load(&d.speaker->gaps) : 0u);
+#if HOST_NETWORK
+    ESP_LOGI(TAG, "stack left: weread %u", (unsigned)uxTaskGetStackHighWaterMark(d.fetch.task));
+#endif
 }

@@ -18,6 +18,7 @@
 
 #define TAG "WifiStation"
 #define WIFI_EVENT_CONNECTED BIT0
+#define WIFI_EVENT_TRIAL_ENDED BIT1  // TryConnect：已断开旧连接，或新连接失败
 #define MAX_RECONNECT_COUNT 5
 // esp_timer 单位为微秒；扫不到已存 AP 时隔多久再扫（勿写成 10*1000=10ms）
 constexpr uint64_t kScanRetryUs = 10ULL * 1000 * 1000;
@@ -259,11 +260,82 @@ esp_err_t WifiStation::Start() {
     return ESP_OK;
 }
 
+esp_err_t WifiStation::TryConnect(const std::string& ssid, const std::string& password, int timeout_ms,
+                                  uint8_t& reason) {
+    reason = 0;
+    if (ssid.empty()) return ESP_ERR_INVALID_ARG;
+    trial_reason_ = 0;
+    xEventGroupClearBits(event_group_, WIFI_EVENT_TRIAL_ENDED);
+    trial_ = Trial::Leaving;  // 先于启动，启动事件才不会开始扫描
+    esp_err_t err = Start();
+    const auto usable = [this] { return IsUserEnabled() && !lp_paused_ && station_netif_ != nullptr; };
+    if (err == ESP_OK && usable()) {
+        if (timer_handle_ != nullptr) esp_timer_stop(timer_handle_);
+        esp_wifi_scan_stop();
+        scanning_ = false;
+        // 没有连接时不会有断开事件，短等即可。
+        esp_wifi_disconnect();
+        xEventGroupWaitBits(event_group_, WIFI_EVENT_TRIAL_ENDED, pdTRUE, pdFALSE, pdMS_TO_TICKS(600));
+        xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED);
+        connect_queue_.clear();
+        ssid_ = ssid;
+        password_ = password;
+
+        wifi_config_t config = {};
+        memcpy(config.sta.ssid, ssid.data(), std::min(ssid.size(), sizeof(config.sta.ssid)));
+        memcpy(config.sta.password, password.data(), std::min(password.size(), sizeof(config.sta.password)));
+        ApplyApSelection(config);
+        const int64_t deadline = esp_timer_get_time() + int64_t{timeout_ms} * 1000;
+        err = ESP_FAIL;
+        // 握手偶尔会因干扰失败一次，第二次的结果才算数。
+        for (int attempt = 0; err == ESP_FAIL && attempt < 2; ++attempt) {
+            trial_ = Trial::Joining;
+            err = esp_wifi_set_config(WIFI_IF_STA, &config);
+            if (err == ESP_OK) err = esp_wifi_connect();
+            while (err == ESP_OK) {
+                const auto bits = xEventGroupWaitBits(event_group_, WIFI_EVENT_CONNECTED | WIFI_EVENT_TRIAL_ENDED,
+                                                      pdFALSE, pdFALSE, pdMS_TO_TICKS(200));
+                if (!usable()) {
+                    err = ESP_ERR_INVALID_STATE;
+                } else if (bits & WIFI_EVENT_CONNECTED) {
+                    break;
+                } else if (bits & WIFI_EVENT_TRIAL_ENDED) {
+                    xEventGroupClearBits(event_group_, WIFI_EVENT_TRIAL_ENDED);
+                    err = ESP_FAIL;
+                } else if (esp_timer_get_time() >= deadline) {
+                    err = ESP_ERR_TIMEOUT;
+                }
+            }
+        }
+        memset(&config, 0, sizeof(config));
+    } else if (err == ESP_OK) {
+        err = ESP_ERR_INVALID_STATE;
+    }
+    reconnect_count_ = 0;
+    if (err != ESP_OK) {
+        reason = trial_reason_;
+        ESP_LOGW(TAG, "operation=try_connect code=%d reason=%u", int(err), unsigned(reason));
+        // 不让失败的账号留作唤醒后的快速重连。
+        ssid_.clear();
+        password_.clear();
+        fast_reconnect_on_start_ = false;
+        reconnect_count_ = MAX_RECONNECT_COUNT;  // 下面的断开不触发重连，由定时器重新寻找
+        if (usable()) esp_wifi_disconnect();
+    }
+    trial_ = Trial::None;
+    if (err != ESP_OK && usable() && timer_handle_ != nullptr) {
+        esp_timer_stop(timer_handle_);
+        esp_timer_start_once(timer_handle_, 1000 * 1000);
+    }
+    return err;
+}
+
 esp_err_t WifiStation::BindStationEvents() {
     esp_timer_create_args_t timer_args = {
         .callback = [](void* arg) {
             auto* self = static_cast<WifiStation*>(arg);
-            if (!self->IsUserEnabled() || self->lp_paused_ || self->timer_handle_ == nullptr) {
+            if (!self->IsUserEnabled() || self->lp_paused_ || self->timer_handle_ == nullptr ||
+                self->trial_ != Trial::None) {
                 return;
             }
             self->scanning_ = true;
@@ -471,12 +543,26 @@ bool WifiStation::IsScanning() {
 }
 
 // Static event handler functions
-void WifiStation::WifiEventHandler(void* arg, esp_event_base_t /*event_base*/, int32_t event_id, void* /*event_data*/) {
+void WifiStation::WifiEventHandler(void* arg, esp_event_base_t /*event_base*/, int32_t event_id, void* event_data) {
     auto* this_ = static_cast<WifiStation*>(arg);
     wifi_mode_t mode = WIFI_MODE_NULL;
     if (!this_->IsUserEnabled() || this_->lp_paused_ || esp_wifi_get_mode(&mode) != ESP_OK || (mode & WIFI_MODE_STA) == 0) {
         if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
             xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
+        }
+        return;
+    }
+    if (const auto trial = this_->trial_.load(); trial != Trial::None) {
+        if (event_id == WIFI_EVENT_STA_START && this_->max_tx_power_ != 0) {
+            esp_wifi_set_max_tx_power(this_->max_tx_power_);
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            const auto reason = static_cast<wifi_event_sta_disconnected_t*>(event_data)->reason;
+            xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
+            // 迟到的旧连接断开事件不算新连接失败。
+            if (trial == Trial::Leaving || reason != WIFI_REASON_ASSOC_LEAVE) {
+                if (trial == Trial::Joining) this_->trial_reason_ = reason;
+                xEventGroupSetBits(this_->event_group_, WIFI_EVENT_TRIAL_ENDED);
+            }
         }
         return;
     }

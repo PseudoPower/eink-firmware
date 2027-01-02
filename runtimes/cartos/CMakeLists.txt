@@ -14,7 +14,8 @@ set(CARTOS_IBREADER_DIR "${FW_ROOT}/external/ibreader")
 set(CARTOS_STB_DIR "${FW_ROOT}/external/ibreader/third_party" CACHE PATH "" FORCE)
 set(CARTOS_MINIZ_DIR "${FW_ROOT}/external/inkbook/third_party" CACHE PATH "" FORCE)
 set(IBR_ESP_READER_ONLY ON CACHE BOOL "" FORCE)
-foreach(_dir IN ITEMS "${CARTOS_DIR}/cmake" "${CARTOS_CARTVM_DIR}" "${CARTOS_IBREADER_DIR}" "${FW_ROOT}/external/inkbook")
+foreach(_dir IN ITEMS "${CARTOS_DIR}/cmake" "${CARTOS_CARTVM_DIR}" "${CARTOS_IBREADER_DIR}" "${FW_ROOT}/external/inkbook"
+        "${FW_ROOT}/external/libweread/libweread")
     if(NOT EXISTS "${_dir}/CMakeLists.txt" AND NOT EXISTS "${_dir}/CartosEsp.cmake")
         message(FATAL_ERROR "Missing ${_dir}; initialize with git submodule update --init")
     endif()
@@ -29,7 +30,9 @@ set(EXTRA_COMPONENT_DIRS
     "${FW_ROOT}/external/ibreader"
     "${CARTOS_DIR}/ports/esp32"
     "${CARTOS_DIR}/ports/esp32_eink"
-    "${CARTOS_DIR}/ports/esp32_usb_disk")
+    "${CARTOS_DIR}/ports/esp32_usb_disk"
+    "${FW_ROOT}/components/esp-wifi-connect"
+    "${FW_ROOT}/external/libweread/libweread")
 set(COMPONENTS main)
 add_compile_options(-Wno-missing-field-initializers)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)

@@ -32,6 +32,14 @@ public:
     /** @brief 接管已取得 IP 的配网连接，成功后由常规 STA 管理驱动和网口。 */
     esp_err_t AdoptConnected(esp_netif_t* netif, const std::string& ssid);
 
+    /**
+     * @brief 用给出的账号连接一次，等到取得 IP 或失败；不读写已保存的网络。会断开当前连接。
+     * @param reason 失败时为驱动给出的断开原因，没有时为 0
+     * @return ESP_OK 已连接；ESP_FAIL 被拒绝或找不到；ESP_ERR_TIMEOUT 没有回应；ESP_ERR_INVALID_STATE 途中被关闭或暂停
+     * @note 不得与自身并发。失败后恢复为寻找已保存的网络。
+     */
+    esp_err_t TryConnect(const std::string& ssid, const std::string& password, int timeout_ms, uint8_t& reason);
+
     void Stop();
     /** @brief 设置并保存 Wi-Fi 用户开关；关闭后禁止后台自动恢复，保存失败时不切换 */
     esp_err_t SetUserEnabled(bool enabled);
@@ -88,6 +96,9 @@ private:
     std::atomic<bool> lp_paused_{false}; // 跨任务阻止暂停或停止后的后台连接
     std::atomic<bool> user_enabled_{true}; // 用户手动关闭优先于自动联网及待机恢复
     bool fast_reconnect_on_start_ = false; // LP resume：STA_START 直 connect，跳过扫网
+    enum class Trial : uint8_t { None, Leaving, Joining };
+    std::atomic<Trial> trial_{Trial::None}; // TryConnect 期间自动联网停下
+    std::atomic<uint8_t> trial_reason_{0};
     bool scanning_ = false; // 扫网中（未连上时相对关联/重连）
     std::string ssid_;
     std::string password_;

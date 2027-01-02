@@ -3,7 +3,7 @@
 `runtimes/cartos` 是与现有阅读固件并列的第二个固件。两者同仓，不共用构建目录。分区表按机型不同，见下表。默认构建仍是原来的固件。
 
 ```sh
-git submodule update --init external/cartos external/cartvm external/ibreader external/inkbook
+git submodule update --init external/cartos external/cartvm external/ibreader external/inkbook external/libweread
 python tools/firmware/build_board.py 470-cartos   # ESP32-S31
 python tools/firmware/build_board.py 397-cartos   # ESP32-S3
 ```
@@ -15,7 +15,7 @@ python tools/firmware/build_board.py 397-cartos   # ESP32-S3
 | `470-cartos` | `partitions/470-single.csv` | 一个，4480 KiB | 被覆盖，只能从电脑用备份恢复；10 MiB 的 `user_font` 保留 |
 | `397-cartos` | `partitions/16m.csv` | 两个，各 5 MiB | 保留在另一个槽，可以切回 |
 
-470 采用单槽是为了保留 ROM 字体：两个应用与这个字体分区放不进 16 MiB。界面与阅读都使用 `user_font` 中的字体，没有有效字体时使用自带的霞鹜臻楷。CartOS 还不能写入这个分区，字体须由旧固件或 `subset_ttf.py --rom-out` 写入。470 已能在真机上启动并画出桌面，397 尚未在真机上运行。
+470 采用单槽是为了保留 ROM 字体：两个应用与这个字体分区放不进 16 MiB。界面与阅读都使用 `user_font` 中的字体，没有有效字体时使用自带的霞鹜臻楷；自带的字体只含常用字，生僻字显示为方框。CartOS 还不能写入这个分区，字体须由旧固件或 `subset_ttf.py --rom-out` 写入。470 已能在真机上启动并画出桌面，397 尚未在真机上运行。
 
 ## 组成
 
@@ -25,8 +25,9 @@ python tools/firmware/build_board.py 397-cartos   # ESP32-S3
 | 墨水屏、触摸 | `components/eink_bsp`，经 CartOS 的 `ports/esp32_eink` |
 | 电源、待机、存储、按键采样 | 直接编译 `main/boards/common`、`main/infra`、`main/sysmgmt` 中的源码 |
 | 启动顺序 | `board_470.cc`、`board_397.cc`，与旧固件的板级构造一致，改动时两处都要核对 |
+| 无线网络、微信读书的网络请求 | `network.cc`、`weread_net.cc`，只用于 470；397 上为 `left_out/no_network.cc` |
 | `sysmgmt/` 对运行时的需求 | `hooks.cc` 实现 `RuntimeLifecycleHooks` |
-| 没有的部分 | `left_out/`：无线网络、写到卡上的日志、按键自定义、书籍资料整理 |
+| 没有的部分 | `left_out/`：写到卡上的日志、按键自定义、书籍资料整理 |
 
 旧固件的 `ui/`、`business/` 与 LVGL 适配都不编译。FatFS 与 NVS 的链接包装保留，待机前仍能排空读写。
 
@@ -81,7 +82,7 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 | 转换后的 EPUB | `.cartos/books`。第一次打开时逐章转换，全部完成后合并成一个 `.ikb`。删掉后下次打开会重新转换 |
 | 每本书读到哪里 | `cartos/user/<书籍标识>.ikp`。停止翻页 5 秒后写入，换章、关书、休眠和借出存储卡之前立即写入。按书的内容识别，改名不影响；书重新转换后按原文片段找回。删掉后从头打开。阅读和音乐的列表不显示根目录的 `cartos` |
 | 划线、笔记、书签 | `cartos/user/<书籍标识>.ikn`。按住文字后拖动来选择 |
-| 生词注释 | 词典放在 `cartos/dict/en-zh.ikd`，用 inkbook 的 `ecdict2ikd` 生成；没有它就没有注释和查词。认识的词记在 `cartos/user` |
+| 生词注释 | 词典放在 `cartos/dict/en-zh.ikd`，用 inkbook 的 `ecdict2ikd` 生成；没有它就没有注释和查词。认识与不认识的词、词组记在 `cartos/user/en.ikw`，变化 5 秒后写入，关书、休眠和借出存储卡之前立即写入 |
 | 应用 | `apps/*.cart` |
 
 ## 刷新与联调
@@ -90,6 +91,14 @@ python $IDF_PATH/components/app_update/otatool.py --port <串口> switch_ota_par
 
 在 `menuconfig` 中打开 `EINK_CARTOS_REMOTE` 后，可以从 USB 串口模拟点按与按键、取回画面，并在日志中看到每次输入到落墨的时间，命令见 `runtimes/cartos/main/remote.h`。发布版本须关闭。
 
+## 无线网络与微信读书
+
+只在 470 上提供。在设置的 Wi-Fi 页面中查找、输入密码、忘记网络。账号保存在 NVS 中，与旧固件共用，旧固件保存过的网络可以直接使用，两边都不写到存储卡。
+
+网络平时关闭，有应用要用时才连接，最后一次使用一分钟后断开。休眠前总会断开，正在进行的请求随之结束；唤醒后等到再有应用要用时才重新连接。连上后校准一次时间。
+
+微信读书的登录信息保存在设备的 NVS 中，书籍缓存在卡上。用法见 `external/cartos` 的 README。
+
 ## 尚未提供
 
-网络，因此也没有微信读书。桌面版已有微信读书，见 `external/cartos` 的 README。
+397 上的无线网络与微信读书。
