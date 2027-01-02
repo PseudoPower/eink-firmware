@@ -43,7 +43,7 @@
 #define FONT_CACHE   KIB(256)
 #define LAYOUT_STACK KIB(24)
 #define AUDIO_STACK  KIB(24)
-#define CLEAR_EVERY  10u
+#define CLEAR_EVERY  10u /* 攒够后等下一次操作才清残影 */
 #define CARTS        32u /* 存储卡上的应用数上限 */
 #define PARK_MS      2000
 #define GOODBYE_MS   8000 /* 重启前等提示画完 */
@@ -272,7 +272,7 @@ static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
     const cart_ui_lvgl_cfg_t ui = {
-        .sys = large, .panel = cart_eink_panel(&d.eink, (uint32_t)CART_UI_CAP_GRAY), .font = d.font,
+        .sys = large, .panel = cart_eink_panel(&d.eink, CART_UI_CAP_GRAY | CART_UI_CAP_TOUCH | CART_UI_CAP_SLOW), .font = d.font,
         .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source), .two_tone = true,
         .status_bar = true, .full = {.load = d.cfg.load_full, .save = d.cfg.save_full}
     };
@@ -427,6 +427,7 @@ static void key(uint32_t k)
 void host_home(void)
 {
     mod_power_used(&d.power);
+    cart_eink_used(&d.eink);
     if (mod_disk_is_lent(&d.disk)) {
         key(CART_KEY_BACK); /* 由应用先问一次 */
         return;
@@ -440,6 +441,7 @@ void host_home(void)
 void host_side_key(int way)
 {
     mod_power_used(&d.power);
+    cart_eink_used(&d.eink);
     if (d.stop != CART_STOP_NONE) return;
     if (cart_ui_lvgl_page_keys(d.ui)) {
         key(way > 0 ? CART_KEY_PREV : CART_KEY_NEXT); /* 上面的键是上一页 */
@@ -456,6 +458,7 @@ static void read_input(void)
     while (cart_eink_input_take(&d.input, &e)) {
         if (d.suspended || d.stop != CART_STOP_NONE) continue;
         mod_power_used(&d.power);
+        cart_eink_used(&d.eink);
         if (e.touch) {
             cart_ui_lvgl_pointer(d.ui, e.x, e.y, e.pressed);
             continue;
@@ -547,6 +550,7 @@ static void draw(uint32_t *wait)
 {
     if (!cart_eink_ready(&d.eink)) return; /* 刷新结束会唤醒主任务 */
     tick_status();
+    cart_eink_policy(&d.eink, cart_ui_lvgl_clear_every(d.ui));
     const uint32_t ui = cart_ui_lvgl_tick(d.ui);
     if (ui < *wait) *wait = ui;
     if (cart_eink_ready(&d.eink) && ui != 0u) atomic_store(&d.settled, true);
