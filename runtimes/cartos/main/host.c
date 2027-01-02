@@ -46,6 +46,7 @@
 #define AUDIO_STACK  KIB(24)
 #define CLEAR_EVERY  10u /* 攒够后等下一次操作才清残影 */
 #define CARTS        32u /* 存储卡上的应用数上限 */
+#define UI_PRIORITY  4u /* 高于 layout */
 #define PARK_MS      2000
 #define LINGER_MS    3000u /* 停止或暂停后功放再开这么久，换歌时不断电 */
 #define GOODBYE_MS   8000 /* 重启前等提示画完 */
@@ -206,6 +207,7 @@ static void close_files(void)
     const int64_t until = now_ms() + PARK_MS;
     while (!mod_audio_park(d.audio) && now_ms() < until) vTaskDelay(pdMS_TO_TICKS(10));
     (void)mod_audio_tick(d.audio);
+    mod_ibreader_hold(d.reader, true); /* 转换停在当前一步 */
     d.sound_paused = cart_esp32_worker_pause(&d.sound, pdMS_TO_TICKS(PARK_MS));
     d.layout_paused = cart_esp32_worker_pause(&d.layout, pdMS_TO_TICKS(PARK_MS));
     /* 仍在读文件的一方留着句柄，另一侧会等它，等不到就取消。 */
@@ -222,6 +224,7 @@ static void resume_workers(void)
     if (d.sound_paused) cart_esp32_worker_resume(&d.sound);
     if (d.layout_paused) cart_esp32_worker_resume(&d.layout);
     d.sound_paused = d.layout_paused = false;
+    mod_ibreader_hold(d.reader, false);
 }
 
 /* ---- 借给电脑的存储卡 ---- */
@@ -293,6 +296,7 @@ static void create_modules(void)
     const cart_sys_hal_t reading = large_heap(&d.reader_hal, d.task);
     const mod_ibreader_cfg_t reader = {
         .sys = &reading, .files = cart_esp32_files_interface(&d.books), .font = d.font, .two_tone = true,
+        .store = cart_esp32_store_interface(&d.books), .dirs = cart_esp32_dirs_interface(&d.books),
         .notify = {cart_esp32_worker_notify, &d.layout}, .doc_bytes = KIB(1024)
     };
     must(mod_ibreader_create(&reader, &d.reader), "reader");
@@ -371,6 +375,7 @@ void host_start(const host_cfg_t *cfg)
 {
     d.cfg = *cfg;
     d.task = xTaskGetCurrentTaskHandle();
+    vTaskPrioritySet(NULL, UI_PRIORITY); /* 转换一本书要几分钟，期间点按仍要立刻有反应 */
     cart_esp32_hal_init(&d.hal, d.task);
     (void)large_heap(&d.large, NULL);
     cart_source_init(&d.source, &registry, NULL, 0u);
@@ -535,7 +540,7 @@ static uint32_t tick_power(void)
 {
     const mod_power_rules_t rules = {
         .sleep_s = mod_settings_get(d.settings, CART_SETTING_SLEEP),
-        .busy = mod_audio_is_playing(d.audio) || host_card_lent()
+        .busy = mod_audio_is_playing(d.audio) || host_card_lent() || mod_ibreader_busy(d.reader) /* 也在转换电子书时 */
     };
     mod_power_due_t due;
     const uint32_t wait = mod_power_tick(&d.power, d.host, &rules, &due);
