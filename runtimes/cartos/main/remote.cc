@@ -2,12 +2,14 @@
 #include "runtime.h"
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <atomic>
 #include <driver/usb_serial_jtag.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "boards/common/input/input.h"
@@ -18,6 +20,44 @@ static constexpr const char* TAG = "Remote";
 static std::atomic<int64_t> s_input_us{0};
 static std::atomic<int64_t> s_begin_us{0};
 static bsp_input_event_cb_t s_touch;
+
+// 待机使串口断开，电脑重新打开时芯片复位，只有 RTC 内存里的日志留得下来。
+static constexpr uint32_t kKept = 12 * 1024, kMagic = 0x4c4f4731;
+static RTC_NOINIT_ATTR uint32_t s_kept_magic, s_kept_size;
+static RTC_NOINIT_ATTR char s_kept[kKept];
+static vprintf_like_t s_print;
+static portMUX_TYPE s_kept_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static int KeepLog(const char* format, va_list args) {
+    char line[160];
+    va_list copy;
+    va_copy(copy, args);
+    const int size = vsnprintf(line, sizeof(line), format, copy);
+    va_end(copy);
+    if (size > 0 && strstr(line, "wifi:") == nullptr) {
+        const uint32_t used = std::min<uint32_t>(size, sizeof(line) - 1);
+        portENTER_CRITICAL(&s_kept_lock);
+        if (s_kept_size + used <= kKept) {
+            memcpy(s_kept + s_kept_size, line, used);
+            s_kept_size += used;
+        }
+        portEXIT_CRITICAL(&s_kept_lock);
+    }
+    return s_print(format, args);
+}
+
+static void StandbyFor(int ms) {
+    static esp_timer_handle_t wake;
+    esp_timer_create_args_t args = {};
+    args.callback = [](void*) { CartosRuntimeHooks().standby_request_wake(); };
+    args.name = "remote_wake";
+    if (wake == nullptr && esp_timer_create(&args, &wake) != ESP_OK) return;
+    s_kept_size = 0;
+    s_kept_magic = kMagic;
+    if (s_print == nullptr) s_print = esp_log_set_vprintf(KeepLog);
+    esp_timer_start_once(wake, int64_t{ms} * 1000);
+    CartosRuntimeHooks().post_to_ui([](void*) { RuntimeEnterStandby(); }, nullptr, true);
+}
 
 void RemoteNoteInput() {
     int64_t none = 0;
@@ -100,8 +140,10 @@ static void Run(const char* line) {
         InputPostEvent(id, InputClick);
     } else if (sscanf(line, "z %d", &x) == 1) {
         vTaskDelay(pdMS_TO_TICKS(x));  // 串口被 U 盘占用前先排好后面的操作
-    } else if (line[0] == 'p') {
-        CartosRuntimeHooks().post_to_ui([](void*) { RuntimeEnterStandby(); }, nullptr, true);
+    } else if (sscanf(line, "p %d", &x) == 1) {
+        StandbyFor(x);
+    } else if (line[0] == 'l') {
+        if (s_kept_magic == kMagic && s_kept_size <= kKept) Send(s_kept, s_kept_size);
     } else if (line[0] == 's') {
         SendPicture();
     }
