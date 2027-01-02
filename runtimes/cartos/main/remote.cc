@@ -110,6 +110,15 @@ static void Touch(int x, int y, bool down) {
     s_touch(&event, nullptr);
 }
 
+static void CoverKey(bsp_key_t key, bool down) {
+    bsp_input_event_t event{};
+    event.type = BSP_INPUT_EVENT_KEY;
+    event.timestamp_us = esp_timer_get_time();
+    event.u.key.key = key;
+    event.u.key.pressed = down;
+    s_touch(&event, nullptr);
+}
+
 static void Run(const char* line) {
     int x = 0, y = 0, x2 = 0, y2 = 0;
     char key = 0;
@@ -132,12 +141,16 @@ static void Run(const char* line) {
         }
         vTaskDelay(pdMS_TO_TICKS(300));
         Touch(x2, y2, false);
-    } else if (sscanf(line, "k %c", &key) == 1) {
+    } else if (sscanf(line, "k %c %d", &key, &x) >= 1) {
         const InputKey id = key == 'u' ? InputKeyVolumeUp : key == 'd' ? InputKeyVolumeDown : InputKeyBoot;
         InputPostEvent(id, InputPressDown);
-        vTaskDelay(pdMS_TO_TICKS(60));
+        vTaskDelay(pdMS_TO_TICKS(x > 0 ? x : 60));
         InputPostEvent(id, InputPressUp);
-        InputPostEvent(id, InputClick);
+    } else if (sscanf(line, "c %c %d", &key, &x) >= 1) {
+        const bsp_key_t id = key == 'l' ? BSP_KEY_COVER_PREV : key == 'r' ? BSP_KEY_COVER_NEXT : BSP_KEY_COVER_HOME;
+        CoverKey(id, true);
+        vTaskDelay(pdMS_TO_TICKS(x > 0 ? x : 60));
+        CoverKey(id, false);
     } else if (sscanf(line, "z %d", &x) == 1) {
         vTaskDelay(pdMS_TO_TICKS(x));  // 串口被 U 盘占用前先排好后面的操作
     } else if (sscanf(line, "p %d", &x) == 1) {

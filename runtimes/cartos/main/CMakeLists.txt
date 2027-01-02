@@ -7,8 +7,10 @@ set(_requires
 # 无线网络与微信读书只在 470 上：397 的应用槽放不下。
 idf_build_get_property(_bsp BSP_BOARD)
 set(_network OFF)
+set(_keys OFF) # 用户可以改按键
 if(_bsp STREQUAL "metalio_eink4_plus")
     set(_network ON)
+    set(_keys ON)
     list(APPEND _requires esp-wifi-connect esp_wifi libweread lwip)
 endif()
 if(CMAKE_BUILD_EARLY_EXPANSION)
@@ -97,7 +99,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     BOARD_TYPE="${_board_type}" BOARD_NAME="${CMAKE_PROJECT_NAME}"
     # 何时休眠由 CartOS 的设置决定，电源策略自己的计时在此关闭（七天）。
     BOARD_IDLE_TO_STANDBY_SECONDS=604800
-    HOST_NETWORK=$<BOOL:${_network}>)
+    HOST_NETWORK=$<BOOL:${_network}>
+    HOST_KEYS=$<BOOL:${_keys}>)
 if(_network)
     idf_component_get_property(_wifi_connect esp-wifi-connect COMPONENT_LIB)
     target_include_directories(${_wifi_connect} PRIVATE "${_fw}/boards/${_board_type}")
@@ -131,7 +134,7 @@ set(_font_set --preset gb2312)
 set(_font_texts)
 if(_network)
     file(GLOB _font_texts CONFIGURE_DEPENDS "${CARTOS_DIR}/apps/*/*.[chj]*" "${CARTOS_DIR}/modules/*/*.[ch]"
-        "${CARTOS_DIR}/sdk/*/*.[ch]" "${CMAKE_CURRENT_LIST_DIR}/*.c*")
+        "${CARTOS_DIR}/sdk/*/*.[ch]" "${CARTOS_DIR}/hosts/common/*.c" "${CMAKE_CURRENT_LIST_DIR}/*.c*")
     list(FILTER _font_texts EXCLUDE REGEX "/modules/(mod_audio|ui_lvgl/conf)/")
     set(_font_set --preset gb2312-level1 --chars-from ${_font_texts})
 endif()

@@ -17,5 +17,5 @@ include(${CARTOS_DIR}/cmake/CartosEsp.cmake)
 cartos_esp_component(
     MODULES ${_modules}
     APPS ${_apps}
-    SRCS ${CARTOS_DIR}/ports/sim/cart_sim_pcm.c)
+    SRCS ${CARTOS_DIR}/ports/sim/cart_sim_pcm.c ${CARTOS_DIR}/hosts/common/paper_keys.c)
 target_include_directories(${COMPONENT_LIB} PUBLIC ${CARTOS_DIR}/ports/sim)

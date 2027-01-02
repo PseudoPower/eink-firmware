@@ -16,11 +16,13 @@
 #include "mod_disk.h"
 #include "mod_files.h"
 #include "mod_ibreader.h"
+#include "mod_keys.h"
 #include "mod_power.h"
 #include "mod_settings.h"
 #include "mod_timer.h"
 #include "music_manifest.h"
 #include "native_runner.h"
+#include "paper_keys.h"
 #include "rv32vm_runner.h"
 #include "settings_manifest.h"
 #include "static_loader.h"
@@ -50,7 +52,7 @@
 #define PLAYER       "music"
 #define LENDER       "disk"
 #define WEREAD       "weread"
-#define SERVICES     9u
+#define SERVICES     10u
 #define FONT_CACHE   KIB(256)
 #define LAYOUT_STACK KIB(24)
 #define AUDIO_STACK  KIB(24)
@@ -59,6 +61,7 @@
 #define CARTS        32u /* 存储卡上的应用数上限 */
 #define UI_PRIORITY  4u /* 高于 layout */
 #define PARK_MS      2000
+#define VOLUME_STEP  5
 #define LINGER_MS    3000u /* 停止或暂停后功放再开这么久，换歌时不断电 */
 #define GOODBYE_MS   8000 /* 重启前等提示画完 */
 
@@ -73,13 +76,13 @@ extern const cart_app_entry_t app_music;
 extern const cart_app_entry_t app_settings;
 extern const cart_app_entry_t app_weread;
 static const cart_static_app_t apps[] = {
-    {READER, inkbook_reader_name, &inkbook_reader_manifest, &app_inkbook_reader, true, inkbook_reader_icon},
+    {READER, inkbook_reader_name, &inkbook_reader_manifest, &app_inkbook_reader, true, inkbook_reader_icon, &inkbook_reader_scenes},
 #if HOST_NETWORK
-    {WEREAD, weread_name, &weread_manifest, &app_weread, true, weread_icon},
+    {WEREAD, weread_name, &weread_manifest, &app_weread, true, weread_icon, &weread_scenes},
 #endif
-    {PLAYER, music_name, &music_manifest, &app_music, true, music_icon},
-    {LENDER, disk_name, &disk_manifest, &app_disk, true, disk_icon},
-    {"settings", settings_name, &settings_manifest, &app_settings, true, settings_icon}
+    {PLAYER, music_name, &music_manifest, &app_music, true, music_icon, NULL},
+    {LENDER, disk_name, &disk_manifest, &app_disk, true, disk_icon, NULL},
+    {"settings", settings_name, &settings_manifest, &app_settings, true, settings_icon, NULL}
 };
 static const cart_registry_t registry = {apps, sizeof(apps) / sizeof(apps[0])};
 
@@ -104,6 +107,7 @@ static struct {
     mod_files_t         *names;
     mod_settings_t      *settings;
     mod_timer_t         *timer;
+    mod_keys_t          *keys;
     mod_power_t          power;
 #if HOST_NETWORK
     cart_esp32_hal_t     weread_hal;
@@ -152,6 +156,9 @@ static bool authorize(void *ctx, const char *app_id, const char *service, uint16
     if (strcmp(service, CART_WIFI_SERVICE) == 0) return strcmp(app_id, "settings") == 0;
     if (strcmp(service, CART_WEREAD_SERVICE) == 0) return strcmp(app_id, WEREAD) == 0;
 #endif
+    if (strcmp(service, CART_KEYS_SERVICE) == 0) { /* 两个阅读应用只用来判断有没有这一页设置 */
+        return strcmp(app_id, "settings") == 0 || strcmp(app_id, READER) == 0 || strcmp(app_id, WEREAD) == 0;
+    }
     if (strcmp(service, CART_FILES_SERVICE) == 0) return strcmp(app_id, PLAYER) == 0 || strcmp(app_id, READER) == 0;
     return strcmp(service, CART_DISK_SERVICE) != 0 || strcmp(app_id, LENDER) == 0;
 }
@@ -376,6 +383,20 @@ static uint64_t unix_s(void)
 /* 划线与笔记的标识。 */
 static void random_id(uint8_t *out, size_t n) { esp_fill_random(out, n); }
 
+/* 见“输入”一节。 */
+static const char *scene(void *ctx);
+static void act(void *ctx, uint32_t action);
+
+static void create_keys(const cart_sys_hal_t *sys)
+{
+    const mod_keys_cfg_t cfg = {
+        .sys = sys, .device = &paper_keys, .missing = paper_keys_missing(d.cfg.board->key_mask),
+        .changeable = HOST_KEYS, .light = bsp_has_cap(BSP_CAP_FRONTLIGHT), .scenes = cart_source_scenes(&d.source),
+        .scene = scene, .act = act, .load = d.cfg.load_keys, .save = d.cfg.save_keys
+    };
+    must(mod_keys_create(&cfg, &d.keys), "keys");
+}
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
@@ -416,6 +437,7 @@ static void create_modules(void)
     const mod_files_cfg_t names = {.sys = &large, .dirs = cart_esp32_dirs_interface(&d.music)};
     must(mod_files_create(&names, &d.names), "files");
     must(mod_timer_create(&sys, &d.timer), "timer");
+    create_keys(&large);
     mod_disk_init(&d.disk, &(mod_disk_port_t){.state = disk_state, .lend = disk_lend, .take_back = disk_take_back});
     mod_power_init(&d.power, &(mod_power_cfg_t){.sys = &sys, .read = d.cfg.read_supply});
     d.supply.percent = CART_POWER_NO_BATTERY;
@@ -465,6 +487,9 @@ static void create_host(void)
         cart_ui_lvgl_service(d.ui), mod_timer_service(d.timer), mod_power_service(&d.power),
         mod_settings_service(d.settings), mod_ibreader_service(d.reader), mod_files_service(d.names),
         mod_audio_service(d.audio), mod_disk_service(&d.disk),
+#if HOST_KEYS
+        mod_keys_service(d.keys),
+#endif
 #if HOST_NETWORK
         mod_wifi_service(&d.wifi)
 #endif
@@ -508,14 +533,19 @@ static void look_for_carts(void)
     if (!d.source.ext) return;
     d.source.icons = (uint8_t *)heap_caps_malloc(CARTS * CART_ICON_BYTES, caps); /* 没有也能用 */
     d.source.icon_side = CART_ICON_SIDE;
+#if HOST_KEYS
+    d.source.scenes = (cart_ext_scenes_t *)heap_caps_calloc(CARTS, sizeof(cart_ext_scenes_t), caps); /* 同上 */
+#endif
     d.source.cap = (uint16_t)CARTS;
     const cart_dir_api_t dirs = cart_esp32_dirs_interface(&d.carts);
     (void)cart_source_add_dir(&d.source, &d.card_loader, &dirs, "", true); /* 多数卡上没有这个目录 */
     if (d.source.count == 0u) {
         heap_caps_free(d.source.ext);
         heap_caps_free(d.source.icons);
+        heap_caps_free(d.source.scenes);
         d.source.ext = NULL;
         d.source.icons = NULL;
+        d.source.scenes = NULL;
         d.source.cap = 0u;
     } else if (d.source.count < d.source.cap) {
         cart_ext_app_t *ext = (cart_ext_app_t *)heap_caps_realloc(d.source.ext, d.source.count * sizeof(*ext), caps);
@@ -523,6 +553,10 @@ static void look_for_carts(void)
         if (d.source.icons) {
             uint8_t *icons = (uint8_t *)heap_caps_realloc(d.source.icons, d.source.count * CART_ICON_BYTES, caps);
             if (icons) d.source.icons = icons;
+        }
+        if (d.source.scenes) {
+            cart_ext_scenes_t *scenes = (cart_ext_scenes_t *)heap_caps_realloc(d.source.scenes, d.source.count * sizeof(*scenes), caps);
+            if (scenes) d.source.scenes = scenes;
         }
         d.source.cap = d.source.count;
     }
@@ -555,54 +589,83 @@ static void key(uint32_t k)
     if (ev.target_app_gen != 0u) (void)cart_post_event(d.host, &ev);
 }
 
-void host_home(void)
+static void go_home(void)
 {
-    mod_power_used(&d.power);
-    cart_eink_used(&d.eink);
     if (mod_disk_is_lent(&d.disk)) {
         key(CART_KEY_BACK); /* 由应用先问一次 */
         return;
     }
     const char *front = cart_host_app_id(d.host);
-    if (d.stop == CART_STOP_NONE && (!front || strcmp(front, HOME) != 0)) {
-        (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
-    }
+    if (!front || strcmp(front, HOME) != 0) (void)cart_host_request_switch(d.host, HOME, NULL, 0u);
 }
 
-void host_side_key(int way)
+static void change_volume(int way)
 {
-    mod_power_used(&d.power);
-    cart_eink_used(&d.eink);
-    if (d.stop != CART_STOP_NONE) return;
-    if (cart_ui_lvgl_page_keys(d.ui)) {
-        key(way > 0 ? CART_KEY_PREV : CART_KEY_NEXT); /* 上面的键是上一页 */
-        return;
-    }
-    const int to = (int)mod_audio_volume(d.audio) + 5 * way;
+    const int to = (int)mod_audio_volume(d.audio) + VOLUME_STEP * way;
     mod_audio_set_volume(d.audio, d.host, (uint8_t)(to < 0 ? 0 : to > 100 ? 100 : to));
     cart_ui_lvgl_level(d.ui, "音量", mod_audio_volume(d.audio));
 }
+
+static void change_light(int way)
+{
+    cart_ui_lvgl_level(d.ui, "前光", mod_settings_step(d.settings, d.host, CART_SETTING_LIGHT, way));
+}
+
+static const char *scene(void *ctx)
+{
+    (void)ctx;
+    return cart_ui_lvgl_scene(d.ui);
+}
+
+/* 待机与关机由电源策略执行，不从这里经过。 */
+static void act(void *ctx, uint32_t action)
+{
+    (void)ctx;
+    if (d.suspended || d.stop != CART_STOP_NONE) return;
+    mod_power_used(&d.power); /* 一直按着也算 */
+    cart_eink_used(&d.eink);
+    switch (action) {
+    case CART_ACTION_NONE:        break;
+    case CART_ACTION_HOME:        go_home(); break;
+    case CART_ACTION_VOLUME_UP:   change_volume(1); break;
+    case CART_ACTION_VOLUME_DOWN: change_volume(-1); break;
+    case CART_ACTION_LIGHT_UP:    change_light(1); break;
+    case CART_ACTION_LIGHT_DOWN:  change_light(-1); break;
+    default:
+        if (action <= CART_ACTION_SCENE_LAST) key(action);
+        break;
+    }
+}
+
+static bool listens(void)
+{
+    if (d.suspended || d.stop != CART_STOP_NONE) return false;
+    mod_power_used(&d.power);
+    cart_eink_used(&d.eink);
+    return true;
+}
+
+static void press(bsp_key_t k, host_press_t how, uint64_t at_us)
+{
+    if (k == BSP_KEY_POWER || !listens()) return;
+    if (how == HOST_KEY_DOWN) mod_keys_down(d.keys, (uint16_t)k, at_us);
+    else if (how == HOST_KEY_UP) mod_keys_up(d.keys, (uint16_t)k, at_us);
+    else mod_keys_long(d.keys, (uint16_t)k);
+}
+
+void host_key(bsp_key_t k, host_press_t how) { press(k, how, 0u); }
+void host_keys_cancel(void) { mod_keys_cancel(d.keys); }
 
 static void read_input(void)
 {
     cart_eink_event_t e;
     while (cart_eink_input_take(&d.input, &e)) {
-        if (d.suspended || d.stop != CART_STOP_NONE) continue;
-        mod_power_used(&d.power);
-        cart_eink_used(&d.eink);
-        if (e.touch) {
-            cart_ui_lvgl_pointer(d.ui, e.x, e.y, e.pressed);
+        if (!e.touch) {
+            press(e.key, e.pressed ? HOST_KEY_DOWN : HOST_KEY_UP, e.at_us);
             continue;
         }
-        if (!e.pressed) continue;
-        if (e.key == BSP_KEY_HOME || e.key == BSP_KEY_COVER_HOME) {
-            host_home();
-            continue;
-        }
-        uint32_t k = cart_eink_key(e.key);
-        /* 盖板左键在请求翻页键的界面是上一页，其他时候是返回。 */
-        if (e.key == BSP_KEY_COVER_PREV && !cart_ui_lvgl_page_keys(d.ui)) k = CART_KEY_BACK;
-        if (k != 0u) key(k);
+        if (!listens()) continue;
+        cart_ui_lvgl_pointer(d.ui, e.x, e.y, e.pressed);
     }
 }
 
@@ -631,6 +694,7 @@ void host_suspend(void)
     close_files();
     if (d.speaker) (void)cart_speaker_rest(d.speaker, true);
     d.suspended = true;
+    mod_keys_cancel(d.keys);
 }
 
 void host_resume(void)
@@ -720,7 +784,7 @@ uint32_t host_step(void)
 #endif
     draw(&wait);
     const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power(),
-                            mod_disk_tick(&d.disk, d.host),
+                            mod_disk_tick(&d.disk, d.host), mod_keys_tick(d.keys),
                             d.speaker ? cart_speaker_rest(d.speaker, false) : UINT32_MAX};
     for (size_t i = 0u; i < sizeof(due) / sizeof(due[0]); ++i) {
         if (due[i] < wait) wait = due[i];

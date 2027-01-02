@@ -49,24 +49,41 @@ static void OnInput(const bsp_input_event_t* event, void*) {
     host_input(event);
 }
 
+// 电源键不在这里：它的短按与长按由下面两个请求给出。
+static void PassKey(const InputEvent& event) {
+    const bsp_key_t key = event.key == InputKeyBoot         ? BSP_KEY_BOOT
+                          : event.key == InputKeyVolumeUp   ? BSP_KEY_VOL_UP
+                          : event.key == InputKeyVolumeDown ? BSP_KEY_VOL_DOWN
+                                                            : BSP_KEY_MAX;
+    if (key == BSP_KEY_MAX) {
+        return;
+    }
+    RemoteNoteInput();
+    switch (event.action) {
+        case InputPressDown: host_key(key, HOST_KEY_DOWN); break;
+        case InputPressUp:   host_key(key, HOST_KEY_UP); break;
+        case InputLongPress: host_key(key, HOST_KEY_LONG); break;
+        case InputCancel:    host_keys_cancel(); break;
+        default:             break;  // 单击与双击由 CartOS 从按下和松开中识别
+    }
+}
+
 static void ReadButtons() {
+    // 待机时与刚唤醒时排着的按键都不算数，唤醒本身由电源一侧处理。
+    static bool was_standby = false;
+    const bool standby = PowerLifecycleIsStandby();
+    const bool drop = standby || was_standby;
+    was_standby = standby;
     InputEvent event;
-    if (InputTakeOverflow()) {
+    if (InputTakeOverflow() || drop) {
         while (InputTakeEvent(&event)) {
         }
+        host_keys_cancel();
     }
     while (InputTakeEvent(&event)) {
-        if (event.action != InputClick || PowerLifecycleIsStandby()) {
-            continue;
-        }
-        RemoteNoteInput();
-        if (event.key == InputKeyBoot) {
-            host_home();
-        } else if (event.key == InputKeyVolumeUp || event.key == InputKeyVolumeDown) {
-            host_side_key(event.key == InputKeyVolumeUp ? 1 : -1);
-        }
+        PassKey(event);
     }
-    if (PowerLifecycleIsStandby()) {
+    if (standby) {
         return;
     }
     if (InputTakeShutdownRequest()) {
@@ -190,6 +207,29 @@ static void SaveFull(void*, const char* app_id, bool on) {
     }
 }
 
+// 用户改过的按键，十六进制。内容由 CartOS 校验，损坏时用默认的按键。
+static size_t LoadKeys(void*, uint8_t* buf, size_t cap) {
+    Settings settings("cartos", false);
+    const std::string text = settings.GetString("keys");
+    const size_t size = text.size() / 2;
+    if (text.size() % 2 != 0 || size > cap) return 0;
+    for (size_t i = 0; i < size; ++i) buf[i] = static_cast<uint8_t>(strtoul(text.substr(2 * i, 2).c_str(), nullptr, 16));
+    return size;
+}
+
+static void SaveKeys(void*, const uint8_t* buf, size_t size) {
+    std::string text;
+    text.reserve(2 * size);
+    for (size_t i = 0; i < size; ++i) {
+        text += "0123456789abcdef"[buf[i] >> 4];
+        text += "0123456789abcdef"[buf[i] & 15];
+    }
+    Settings settings("cartos", true);
+    if (!settings.SetString("keys", text) || !settings.Commit()) {
+        ESP_LOGE(TAG, "keys not kept");
+    }
+}
+
 // 阅读进度里的设备标识，为以后多台设备同步预留。第一次启动时随机生成。
 static const uint8_t* DeviceId() {
     static uint8_t id[16];
@@ -275,6 +315,8 @@ extern "C" void app_main(void) {
         .device_id = DeviceId(),
         .load_full = LoadFull,
         .save_full = SaveFull,
+        .load_keys = LoadKeys,
+        .save_keys = SaveKeys,
         .card_root = SD_MOUNT_POINT,
         .lend_card = CardLend,
         .take_back_card = CardTakeBack,

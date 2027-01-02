@@ -23,6 +23,8 @@ typedef struct {
     const uint8_t* device_id; /* 16 字节，随机且不变，写入阅读进度；NULL 为没有 */
     bool (*load_full)(void* ctx, const char* app_id, bool* on); /* 用户为应用选的全屏，没选过时返回 false */
     void (*save_full)(void* ctx, const char* app_id, bool on);
+    size_t (*load_keys)(void* ctx, uint8_t* buf, size_t cap); /* 用户改过的按键，没有时返回 0 */
+    void (*save_keys)(void* ctx, const uint8_t* buf, size_t size);
     const char* card_root;    /* 存储卡挂载后的位置 */
     bool (*lend_card)(void); /* 把存储卡交给电脑，此时没有打开的文件；失败时仍在本机 */
     void (*take_back_card)(void); /* 之后会重启 */
@@ -47,8 +49,10 @@ uint32_t host_step(void);
 bool host_running(void);
 
 void host_input(const bsp_input_event_t* event); /* 任意任务：触摸与盖板按键 */
-void host_home(void);
-void host_side_key(int way); /* 侧键：阅读时翻页，其他时候调音量 */
+/** 采样任务识别的实体按键。按下之后的事件应在下一次 host_step 之前全部给出，松手才不会被当成长按。 */
+typedef enum { HOST_KEY_DOWN, HOST_KEY_UP, HOST_KEY_LONG } host_press_t;
+void host_key(bsp_key_t key, host_press_t press);
+void host_keys_cancel(void); /* 松手可能已丢失：按住的键不再有作用 */
 
 /** 系统自己的整屏提示，title 为 NULL 时撤下并整屏重画。 */
 void host_notice(const char* title, const char* text);
