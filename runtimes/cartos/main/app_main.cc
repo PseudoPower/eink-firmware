@@ -125,6 +125,29 @@ static void SaveSetting(void*, uint32_t id, uint32_t value) {
     }
 }
 
+// NVS 的键最长 15 个字符，应用 ID 可以更长，所以用它的 FNV-1a 值。
+static std::string FullKey(const char* app_id) {
+    uint32_t hash = 2166136261u;
+    for (; *app_id != '\0'; ++app_id) {
+        hash = (hash ^ static_cast<uint8_t>(*app_id)) * 16777619u;
+    }
+    return "f" + std::to_string(hash);
+}
+
+static bool LoadFull(void*, const char* app_id, bool* on) {
+    Settings settings("cartos", false);
+    const int32_t value = settings.GetInt(FullKey(app_id), -1);
+    *on = value == 1;
+    return value >= 0;
+}
+
+static void SaveFull(void*, const char* app_id, bool on) {
+    Settings settings("cartos", true);
+    if (!settings.SetInt(FullKey(app_id), on ? 1 : 0) || !settings.Commit()) {
+        ESP_LOGE(TAG, "full screen of %s not kept", app_id);
+    }
+}
+
 static void InitNvs() {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -181,6 +204,8 @@ extern "C" void app_main(void) {
         .read_supply = ReadSupply,
         .load = LoadSetting,
         .save = SaveSetting,
+        .load_full = LoadFull,
+        .save_full = SaveFull,
         .sleep = RuntimeEnterStandby,
     };
     host_start(&cfg);

@@ -18,6 +18,8 @@ typedef struct {
     void (*read_supply)(void* ctx, cart_power_state_t* out);
     bool (*load)(void* ctx, uint32_t id, uint32_t* out); /* 设置项，见 cart_settings_v1.h */
     void (*save)(void* ctx, uint32_t id, uint32_t value);
+    bool (*load_full)(void* ctx, const char* app_id, bool* on); /* 用户为应用选的全屏，没选过时返回 false */
+    void (*save_full)(void* ctx, const char* app_id, bool on);
     void (*sleep)(void); /* 无操作时间已到设置值，或电量耗尽 */
 } host_cfg_t;
 

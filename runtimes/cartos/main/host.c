@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #define KIB(n)       ((uint32_t)(n) * 1024u)
 #define HOME         "launcher"
@@ -200,7 +201,8 @@ static void create_modules(void)
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
     const cart_ui_lvgl_cfg_t ui = {
         .sys = large, .panel = cart_eink_panel(&d.eink, (uint32_t)CART_UI_CAP_GRAY), .font = d.font,
-        .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source), .two_tone = true
+        .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source), .two_tone = true,
+        .status_bar = true, .full = {.load = d.cfg.load_full, .save = d.cfg.save_full}
     };
     must(cart_ui_lvgl_create(&ui, &d.ui), "interface");
 
@@ -484,9 +486,22 @@ static uint32_t tick_power(void)
     return wait;
 }
 
+/* 时钟没有设置过时不显示时间。 */
+static void tick_status(void)
+{
+    char name[96];
+    mod_audio_name(d.audio, name, sizeof(name));
+    cart_ui_lvgl_playing(d.ui, name);
+    struct tm t;
+    const time_t now = time(NULL);
+    const bool known = localtime_r(&now, &t) && t.tm_year >= 125; /* 2025 年起 */
+    cart_ui_lvgl_clock(d.ui, known ? t.tm_hour * 60 + t.tm_min : -1);
+}
+
 static void draw(uint32_t *wait)
 {
     if (!cart_eink_ready(&d.eink)) return; /* 刷新结束会唤醒主任务 */
+    tick_status();
     const uint32_t ui = cart_ui_lvgl_tick(d.ui);
     if (ui < *wait) *wait = ui;
     if (cart_eink_ready(&d.eink) && ui != 0u) atomic_store(&d.settled, true);
